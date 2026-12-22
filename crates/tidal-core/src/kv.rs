@@ -96,6 +96,7 @@ pub fn quantize_kv(x: &[f32], out: &mut [u8]) {
     }
 }
 
+#[cfg(test)]
 fn dequant_kv(p: &[u8], out: &mut [f32]) {
     for (g, o) in p.chunks_exact(KQ_GROUP).enumerate() {
         let s = f16::from_le_bytes([o[0], o[1]]).to_f32();
@@ -232,7 +233,6 @@ impl KvCache {
             let kh = h / rep;
             let qh = &q[h * hd..(h + 1) * hd];
             let mut scores = [0.0f32; ATTENTION_TILE];
-            let mut tmp = vec![0.0f32; hd];
             let gpb = hd / KG;
             // Keep the fast packed Q4 dot product and share its query sums across tiles.
             let qsum: Vec<f32> = if mode == KvMode::Q4 {
@@ -307,10 +307,17 @@ impl KvCache {
                             }
                         }
                         KvMode::Q4 => {
+                            // weight * (min + code * scale) = weight*min + (weight*scale) * code,
+                            // straight from the codes: no dequantized copy per position
                             let base = kh * gpb * KQ_GROUP;
-                            dequant_kv(&vs[base..base + gpb * KQ_GROUP], &mut tmp);
-                            for (out, &value) in o.iter_mut().zip(&tmp) {
-                                *out += weight * value;
+                            for (g, og) in o.chunks_exact_mut(KG).enumerate() {
+                                let r = &vs[base + g * KQ_GROUP..base + (g + 1) * KQ_GROUP];
+                                let ws = weight * f16::from_le_bytes([r[0], r[1]]).to_f32();
+                                let wm = weight * f16::from_le_bytes([r[2], r[3]]).to_f32();
+                                for (pair, &c) in og.chunks_exact_mut(2).zip(&r[4..KQ_GROUP]) {
+                                    pair[0] += wm + ws * (c & 15) as f32;
+                                    pair[1] += wm + ws * (c >> 4) as f32;
+                                }
                             }
                         }
                     }

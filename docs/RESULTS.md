@@ -368,6 +368,44 @@ Agent priority holds: 22–28% fewer SSD reads, mean perplexity within 0.4%, and
 agent 5% better, now in both modes. Forecast and restore again raise the top-2 refined share
 (77.5% to 82.4% and 82.1%) and cut total reads 8% and 12% at the same speed.
 
+## TierKV and Tidal lab (December 22)
+
+OLMoE-1B-7B, `--dense q4k --quant search` pack, this VM (4 threads, Linux, direct I/O),
+WikiText-2 test, context 512, prefix 64, 1,536 scored tokens, 300 MB refinement cache, top-2.
+Raw: [results/tierkv/](results/tierkv/). The perplexity level differs from the table above
+(different pack and token count); compare rows within this table only.
+
+| Policy | SSD budget | Perplexity | Candidates refined | SSD MB/token | Decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| LRU (default) | 25 MB | **10.16** | 72.6% | 21.3 | 17.5 |
+| freq, half-life 16 | 25 MB | 10.53 | 56.2% | 14.3 | 14.8 |
+| freq, half-life 64 | 25 MB | 10.71 | 55.6% | 5.3 | |
+| freq, half-life 512 | 25 MB | **10.63** | 52.5% | **1.95** | |
+| LRU | 5 MB | 11.16 | 45.0% | 4.7 | |
+| LRU | 2 MB | 11.44 | 32.4% | 1.6 | |
+
+Four agents, batched decode, 64 tokens each, `--mem-gb 3.0 --ctx 1024`: LRU 24.3 MB/token,
+61.7% of candidates refined, 29.4 tok/s; freq 10.3 MB/token (-58%), 45.5% refined, 30.9 tok/s
+(8,448 reads refused).
+
+Trace replay first ([tools/cachesim.py](../tools/cachesim.py), 3,000 recorded OLMoE tokens per
+workload, chat, code, prose and tool, no budget and no read latency) predicted that freq matches
+or beats recency on refined share with 1.5x to 20x fewer reads (300 MB, batch 1: 73.0% vs 69.9%;
+batch 4, 150 MB: 43% vs 0.1%, as LRU is swept by four agents' layers). The engine did not
+confirm the refined-share part: in real decode a miss read lands for the next token, and recency
+captures that reuse better than a 16-pass vote. The read reduction did carry over. So `freq`
+stays opt-in as a low-read mode for slow drives, battery or SSD wear.
+
+Attention, one decode query, OLMoE head shape (16 heads of 128), 4-bit KV, median of three
+interleaved runs ([examples/attnbench.rs](../crates/tidal-core/examples/attnbench.rs)):
+
+| Context | Before PR #13 | PR #13 tiled | + values from codes |
+|---|---:|---:|---:|
+| 4,096 | 5.3 ms | 5.4 ms | **4.1 ms** |
+| 32,768 | 44 to 57 ms | 82 ms | **49 ms** |
+
+Peak attention scratch per call fell from 514 KiB to under 2 KiB with PR #13; this keeps it.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that

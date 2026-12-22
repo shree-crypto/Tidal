@@ -615,8 +615,10 @@ impl Model {
         let cfg = &self.cfg;
         let h = cfg.hidden;
         let routes = self.route(l, x, n);
+        // routes are sorted by gate weight; the frequency policy votes only for the top few
+        let vote = self.store.vote_top();
         self.store
-            .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
+            .observe(l, routes.iter().flat_map(|r| r.iter().take(vote).copied()));
         for (t, r) in routes.iter().enumerate() {
             let u = &mut pc.usage[pc.sess[t]];
             for &(e, w) in r {

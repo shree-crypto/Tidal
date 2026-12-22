@@ -37,9 +37,11 @@
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
-//!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
-//!   --half-life 1024           gate-mass half-life in tokens (mass policy)
-//!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
+//!   --cache-policy lru|mass|freq  keep refinements by recency (default), decayed gate mass, or
+//!                              decayed use frequency with an admission screen (no read for an
+//!                              expert colder than every cached one)
+//!   --half-life H              mass: tokens (default 1024); freq: forward passes (default 16)
+//!   --prefetch-hot on|off      mass/freq policy: spend leftover budget on hot experts (default on)
 //!   --kv q4|f32                KV cache format (default q4)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
@@ -181,8 +183,11 @@ fn load_model(a: &Args) -> Result<Model> {
     )?;
     match a.s("cache-policy", "lru").as_str() {
         "mass" => m.store.track_mass(a.n("half-life", 1024.0f64)?),
+        "freq" => m
+            .store
+            .track_freq(a.n("half-life", 16.0f64)?, a.n("refine-top", 2usize)?),
         "lru" => {}
-        o => bail!("--cache-policy {o}: use mass or lru"),
+        o => bail!("--cache-policy {o}: use lru, mass or freq"),
     }
     let floor_mb: f64 = a.n("floor-mb", 0.0)?;
     if floor_mb > 0.0 {
@@ -918,6 +923,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "issued": st.issued.load(Relaxed), "lookahead_issued": st.lookahead_issued.load(Relaxed),
         "hot_issued": st.hot_issued.load(Relaxed), "cache_policy": a.s("cache-policy", "lru"),
         "evictions": eng.model.store.stats.evictions.load(Relaxed),
+        "refused_reads": eng.model.store.stats.refused.load(Relaxed),
         "pauses": ls.pauses, "kv_spill_mb": ls.spill_bytes as f64 / 1e6, "kv_restore_mb": ls.restore_bytes as f64 / 1e6,
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
