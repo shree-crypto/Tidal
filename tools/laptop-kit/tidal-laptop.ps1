@@ -39,6 +39,7 @@ function Fetch($url, $out){
 function Run-Tidal([string[]]$argv, $name){
   $out = Join-Path $Res "$name.json"; $err = Join-Path $Res "$name.err"
   $p = Start-Process $Tidal -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+  $null = $p.Handle # without this, Windows PowerShell leaves ExitCode empty and every run looks failed
   $peak = 0
   while(-not $p.HasExited){ Start-Sleep -Milliseconds 500; try { $p.Refresh(); if($p.PeakWorkingSet64 -gt $peak){ $peak = $p.PeakWorkingSet64 } } catch {} }
   $p.WaitForExit()
@@ -153,7 +154,7 @@ function Step-Bench {
   Run-Tidal ($c + $a4 + @('--tool-tokens','64')) 'b9-tool-plain' | Out-Null
   Run-Tidal ($c + $a4 + @('--tool-tokens','64','--forecast-slots','96')) 'b9-tool-forecast' | Out-Null
   Run-Tidal ($c + $a4 + @('--tool-tokens','64','--restore','on')) 'b9-tool-restore' | Out-Null
-  Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, top-2 refined {3:N0}%, peak RAM {4} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.cand_refined_pct,$j.peak_ram_GB) }
+  Get-Content (Join-Path $Res 'tidal.jsonl') -ErrorAction SilentlyContinue | ForEach-Object { $j = $_ | ConvertFrom-Json; Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, top-2 refined {3:N0}%, peak RAM {4} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.cand_refined_pct,$j.peak_ram_GB) }
 }
 
 function Step-Gpu {
