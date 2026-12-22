@@ -1,0 +1,6 @@
+{"agents":1,"blocks":20,"decode_ms_per_step":62.080883875,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"fused qkv","tok_per_s":16.10801808191878}
+{"agents":1,"blocks":20,"decode_ms_per_step":64.2246505,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"separate qkv","tok_per_s":15.570345532670514}
+{"agents":1,"blocks":20,"decode_ms_per_step":57.81301675,"mode":"Base","prefill_ms":null,"prefill_tokens":0,"set":"fused qkv","tok_per_s":17.29714268889108}
+{"agents":1,"blocks":20,"decode_ms_per_step":58.385014749999996,"mode":"Base","prefill_ms":null,"prefill_tokens":0,"set":"separate qkv","tok_per_s":17.127682578858987}
+{"agents":4,"blocks":12,"decode_ms_per_step":133.777023625,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"fused qkv","tok_per_s":29.900500785640798}
+{"agents":4,"blocks":12,"decode_ms_per_step":133.85774487499998,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"separate qkv","tok_per_s":29.88246966012545}

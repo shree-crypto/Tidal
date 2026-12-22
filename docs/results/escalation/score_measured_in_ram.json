@@ -1,0 +1,129 @@
+{
+ "tasks": 160,
+ "policies": {
+  "always-2bit": {
+   "correct": 95,
+   "undetected": 65,
+   "abstain": 0,
+   "secs": 476.87354702399983,
+   "q4_tokens": 0,
+   "correct_per_min": 11.95285424316718
+  },
+  "always-4bit": {
+   "correct": 128,
+   "undetected": 32,
+   "abstain": 0,
+   "secs": 495.6139777950001,
+   "q4_tokens": 7623,
+   "correct_per_min": 15.495930994861215
+  },
+  "2bit+checks": {
+   "correct": 95,
+   "undetected": 19,
+   "abstain": 46,
+   "secs": 476.87354702399983,
+   "q4_tokens": 0,
+   "correct_per_min": 11.95285424316718
+  },
+  "rules": {
+   "correct": 129,
+   "undetected": 23,
+   "abstain": 8,
+   "secs": 628.2647088689998,
+   "q4_tokens": 2382,
+   "correct_per_min": 12.319647897991157
+  },
+  "selective": {
+   "correct": 129,
+   "undetected": 23,
+   "abstain": 8,
+   "secs": 592.7013966719998,
+   "q4_tokens": 2507,
+   "correct_per_min": 13.058852304819702
+  },
+  "pod:0.5": {
+   "correct": 94,
+   "undetected": 66,
+   "abstain": 0,
+   "secs": 475.13428303700016,
+   "q4_tokens": 41,
+   "correct_per_min": 11.870328455252293
+  },
+  "pod:0.5+checks": {
+   "correct": 94,
+   "undetected": 18,
+   "abstain": 48,
+   "secs": 475.13428303700016,
+   "q4_tokens": 41,
+   "correct_per_min": 11.870328455252293
+  },
+  "pod:0.9": {
+   "correct": 109,
+   "undetected": 51,
+   "abstain": 0,
+   "secs": 506.538767702,
+   "q4_tokens": 349,
+   "correct_per_min": 12.911153927407831
+  },
+  "pod:0.9+checks": {
+   "correct": 109,
+   "undetected": 21,
+   "abstain": 30,
+   "secs": 506.538767702,
+   "q4_tokens": 349,
+   "correct_per_min": 12.911153927407831
+  },
+  "random@selective": {
+   "correct": 102.493,
+   "undetected": 18.117,
+   "abstain": 39.39,
+   "secs": 591.8337257962218,
+   "q4_tokens": 1768.755,
+   "correct_per_min": 10.390744461724577
+  }
+ },
+ "ci": {
+  "selective-rules:correct": [
+   0,
+   0,
+   0
+  ],
+  "selective-rules:undetected": [
+   0,
+   0,
+   0
+  ],
+  "selective-always-4bit:correct": [
+   1,
+   -7,
+   9
+  ],
+  "selective-always-4bit:undetected": [
+   -9,
+   -19,
+   0
+  ],
+  "selective-2bit+checks:correct": [
+   34,
+   24,
+   44
+  ],
+  "selective-2bit+checks:undetected": [
+   4,
+   1,
+   8
+  ],
+  "selective-always-2bit:correct": [
+   34,
+   24,
+   44
+  ],
+  "selective-always-2bit:undetected": [
+   -42,
+   -53,
+   -31
+  ]
+ },
+ "escalated": 46,
+ "gate_abstained": 1
+}

@@ -1,0 +1,26 @@
+# Mixtral parity, December 22 2026 (this VM, 4 vCPU, transformers 5.27.1, torch 2.16 CPU)
+# packs: tidal pack --dense bf16 (current main); reference: tools/parity/mixtral_ref.py
+# models: axolotl-ai-co/tiny-mixtral-30m (bf16), Isotonic/TinyMixtral-4x248M-MoE (f32, Apache-2.0)
+# text (64 tokens with both tokenizers, no special tokens): The Teesta river rises in the Himalaya of north Sikkim and flows south through Darjeeling into the plains of West Bengal, where it joins the Brahmaputra in Bangladesh. Its valley is known for tea gardens, cardamom and steep forested slopes.
+# tidal logits --pack PACK --text-in TEXT --mode full|base --prefill full|base --kv f32|q4 [--stepwise on]
+tiny-mixtral-30m full prefill: {"positions": 64, "top1_agree": 0.9375, "top10_overlap": 0.9953125, "last_max_abs_logit_diff": 0.06458067893981934, "last_kl": 9.297314248764467e-05}
+tiny-mixtral-30m full stepwise: {"positions": 64, "top1_agree": 0.9375, "top10_overlap": 0.9953125, "last_max_abs_logit_diff": 0.06458067893981934, "last_kl": 9.297314248764467e-05}
+tiny-mixtral-30m base prefill: {"positions": 64, "top1_agree": 0.984375, "top10_overlap": 0.9796875, "last_max_abs_logit_diff": 0.07449305057525635, "last_kl": 5.714307862649056e-05}
+tiny-mixtral-30m base stepwise: {"positions": 64, "top1_agree": 0.984375, "top10_overlap": 0.9796875, "last_max_abs_logit_diff": 0.07449305057525635, "last_kl": 5.714307862649056e-05}
+TinyMixtral-4x248M-MoE full prefill: {"positions": 64, "top1_agree": 0.953125, "top10_overlap": 0.9796875, "last_max_abs_logit_diff": 0.09547948837280273, "last_kl": 0.00017957870000198184}
+TinyMixtral-4x248M-MoE full stepwise: {"positions": 64, "top1_agree": 0.953125, "top10_overlap": 0.9796875, "last_max_abs_logit_diff": 0.09547948837280273, "last_kl": 0.00017957870000198184}
+TinyMixtral-4x248M-MoE base prefill: {"positions": 64, "top1_agree": 0.921875, "top10_overlap": 0.9609375, "last_max_abs_logit_diff": 0.1693929135799408, "last_kl": 0.0006651737172333789}
+TinyMixtral-4x248M-MoE base stepwise: {"positions": 64, "top1_agree": 0.921875, "top10_overlap": 0.9609375, "last_max_abs_logit_diff": 0.1693929135799408, "last_kl": 0.0006651737172333789}
+tiny-mixtral-30m full q4-KV: {"positions": 64, "top1_agree": 0.875, "top10_overlap": 0.8953125, "last_max_abs_logit_diff": 0.49980735778808594, "last_kl": 0.0024206693926427446}
+tiny-mixtral-30m for scale, reference exact 4-bit vs original experts: {"positions": 64, "top1_agree": 0.84375, "top10_overlap": 0.9, "last_max_abs_logit_diff": 0.7354788780212402, "last_kl": 0.006603859345061144}
+tiny-mixtral-30m for scale, reference base planes vs original experts: {"positions": 64, "top1_agree": 0.5625, "top10_overlap": 0.6328125, "last_max_abs_logit_diff": 2.367990255355835, "last_kl": 0.1441104439783285}
+TinyMixtral-4x248M-MoE full q4-KV: {"positions": 64, "top1_agree": 0.828125, "top10_overlap": 0.871875, "last_max_abs_logit_diff": 0.6767904758453369, "last_kl": 0.015624020591962197}
+TinyMixtral-4x248M-MoE for scale, reference exact 4-bit vs original experts: {"positions": 64, "top1_agree": 0.890625, "top10_overlap": 0.86875, "last_max_abs_logit_diff": 0.940086841583252, "last_kl": 0.006574032474394997}
+TinyMixtral-4x248M-MoE for scale, reference base planes vs original experts: {"positions": 64, "top1_agree": 0.484375, "top10_overlap": 0.5390625, "last_max_abs_logit_diff": 3.8537972569465637, "last_kl": 0.1834935832760847}
+
+# top-1 misses, exact 4-bit and base, f32 KV: (position, reference top1-top2 margin, Tidal margin, Tidal top1 == reference top2)
+tiny-mixtral-30m full [(5, 0.014, 0.022, True), (39, 0.013, 0.045, True), (53, 0.022, 0.001, True), (63, 0.0, 0.002, True)]
+tiny-mixtral-30m base [(20, 0.003, 0.032, True)]
+TinyMixtral-4x248M-MoE full [(18, 0.065, 0.078, True), (41, 0.218, 1.684, True), (48, 0.022, 0.011, True)]
+TinyMixtral-4x248M-MoE base [(18, 0.006, 0.326, False), (20, 0.017, 0.038, True), (37, 0.058, 0.097, True), (40, 0.314, 0.554, False), (56, 0.039, 0.086, True)]
+# tiny random Mixtral (tools/parity/mixtral_tiny.py, cargo test --release -p tidal-cli --test parity -- --ignored): exact 4-bit top-1 1.000 KL 2.20e-5; base top-1 1.000 KL 2.13e-5; same run, tiny Qwen3-MoE: 0.975 KL 3.74e-5 and 0.975 KL 3.30e-5

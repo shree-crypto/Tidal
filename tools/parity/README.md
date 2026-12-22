@@ -18,6 +18,22 @@ writes a random checkpoint with `qwen3_tiny_make.py`, gets reference logits from
 with `tidal logits` for exact 4-bit (`--mode full`) and base planes (`--mode base --prefill base`).
 It expects the same top-1 token at 95% of positions or more and a last-position KL below 0.001.
 
+The same test also checks a tiny random Mixtral (`mixtral_tiny.py make`, then `ref full|base`),
+written in the Hugging Face hub layout (`block_sparse_moe.experts.E.w1/w2/w3`) that real Mixtral
+checkpoints use.
+
+## Small Mixtral checkpoints (run by hand)
+
+`mixtral_ref.py` loads a whole Mixtral in f32, so use it for checkpoints that fit in RAM, such as
+`axolotl-ai-co/tiny-mixtral-30m` or `Isotonic/TinyMixtral-4x248M-MoE`:
+
+```
+tidal pack --src MODEL_DIR --out PACK --dense bf16
+python3 tools/parity/mixtral_ref.py MODEL_DIR --text "..." --mode full --out ref_full.json
+tidal logits --pack PACK --text-in "..." --mode full --kv f32 --out eng_full.json
+python3 tools/parity/compare.py ref_full.json eng_full.json
+```
+
 ## OLMoE-1B-7B (real checkpoint, run by hand)
 
 ```

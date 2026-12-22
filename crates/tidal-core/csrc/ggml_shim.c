@@ -18,6 +18,8 @@ float ggml_table_f32_e8m0_half[1 << 8];
 float ggml_table_f32_ue4m3[1 << 8];
 float ggml_table_f32_f8_e4m3[1 << 8];
 
+#ifndef TIDAL_FULL_GGML
+// With a GPU backend the whole ggml core (ggml.c) is linked and supplies these.
 void ggml_abort(const char *file, int line, const char *fmt, ...) {
     fprintf(stderr, "ggml abort at %s:%d: ", file, line);
     va_list a;
@@ -56,6 +58,8 @@ const char *ggml_type_name(enum ggml_type t) {
     default: return "?";
     }
 }
+
+#endif
 
 void tidal_ggml_init(void) {
     for (int i = 0; i < (1 << 16); ++i) {

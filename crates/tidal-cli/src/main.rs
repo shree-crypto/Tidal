@@ -14,12 +14,27 @@
 //!                [--priority on] [--fg-share 0.75]  (agent 0 is waited on and gets that share of the budget)
 //!                [--tool-tokens N]  (on resume, prefill N tokens of tool output before decoding)
 //!                [--restore on] [--restore-slots 256] [--restore-lead 2] [--restore-protect 64]
-//!                [--power-aware on] [--power-every 32]
+//!                [--power-aware on] [--power-every 32] [--priority-floor 0.5]  (starvation cap)
+//!                [--pause-jitter J] [--pause-sync on] [--kv-lead L]  (missed and overlapping returns; deadline-aware KV restore)
+//!                --ctx must cover the prompt and generated tokens of each agent.
+//!                decode_tok_s times model calls. decode_wall_tok_s includes scheduling and KV spill/restore.
+//!                Expert read totals include background reads completed during the phase's reported drain time.
+//!   tidal serve  --pack DIR [--port 8080] [--slots 4] [--queue 16] [--ctx 4096] [--max-tokens 512]
+//!                [--deadline-s 600] [--mem-gb G] [--lending on|off] [run options]
+//!                [--chat-template FILE] [--alias NAME]
+//!                local HTTP server: GET /health, POST /completion (llama.cpp format),
+//!                POST /v1/chat/completions, GET /v1/models (OpenAI format); see docs/SERVER.md
+//!   tidal tasks  --pack DIR --tasks FILE.jsonl --prompt-file FILE --out FILE.jsonl [--max-tokens 64]
+//!                [--pod 0.5,0.8] [--limit N]  (tool-call tasks: 2-bit, 4-bit, selective escalation and
+//!                per-step escalation on uncertainty; score with tools/tasks/score.py)
+//!   tidal gen    --pack DIR --prompts FILE.jsonl --out FILE.jsonl [--prefix-cache on] [run options]
+//!                (greedy completions of {id, prompt, max_tokens, stop} lines, with timings)
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
-//!   tidal devices --gpu              (GPUs that --gpu on can use; builds with --features gpu)
+//!   tidal devices --gpu              (GPUs that --gpu on can use; builds with a GPU feature)
+//!   tidal version                    (also --version; which build this is)
 //!
 //! run options:
 //!   --mode tidal|base|full     decode precision (default tidal)
@@ -36,9 +51,11 @@
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
-//!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
-//!   --half-life 1024           gate-mass half-life in tokens (mass policy)
-//!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
+//!   --cache-policy lru|mass|freq  keep refinements by recency (default), decayed gate mass, or
+//!                              decayed use frequency with an admission screen (no read for an
+//!                              expert colder than every cached one)
+//!   --half-life H              mass: tokens (default 1024); freq: forward passes (default 16)
+//!   --prefetch-hot on|off      mass/freq policy: spend leftover budget on hot experts (default on)
 //!   --kv q4|f32                KV cache format (default q4)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
@@ -46,16 +63,24 @@
 //!   --direct on|off            unbuffered SSD reads (default on)
 //!   --threads N                compute threads (default: all cores)
 //!   --pjrt PLUGIN.so           run dense matmuls on a PJRT accelerator (builds with --features pjrt)
-//!   --gpu on|off               run experts on the GPU through Vulkan/DirectX 12/Metal (builds with
-//!                              --features gpu); base planes are copied to GPU memory
-//!   --gpu-slots 128            refinement planes kept on the GPU (OLMoE: about 1.5 MB each)
+//!   --gpu on|off               run experts on the GPU (builds with --features vulkan or cuda:
+//!                              llama.cpp's ggml GPU code; or --features gpu: Tidal's wgpu shaders)
+//!   --gpu-backend auto|ggml|wgpu  which GPU code to use when both are built (auto: ggml)
+//!   --gpu-slots 128            experts kept on the GPU. ggml: converted experts, at least one
+//!                              layer's worth (OLMoE: 3.9 MB each); wgpu: refinement planes
+//!                              (1.5 MB each), base planes always on the GPU
 //!   --gpu-share 1.0            share of expert work sent to the GPU; the CPU runs the rest at the
 //!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
+
+mod http;
+mod server;
 
 use tidal_core::{kv, model, pack, profile, quant, sched};
+
+mod tasks;
 
 use anyhow::{bail, Context, Result};
 use kv::KvMode;
@@ -144,6 +169,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
             .context("--refine-rank must be gate or profile")?,
         use_resident: a.on("use-resident", true),
         priority: Vec::new(),
+        priority_floor: a.n("priority-floor", 0.0f32)?,
         forecast_slots: a.n("forecast-slots", 0usize)?,
         forecast_tokens: a.n("forecast-tokens", 64usize)?,
         prefill_tail,
@@ -154,21 +180,34 @@ fn kv_mode(a: &Args) -> Result<KvMode> {
     KvMode::parse(&a.s("kv", "q4")).context("--kv must be q4 or f32")
 }
 
+fn bytes_arg(a: &Args, key: &str, default: f64, unit: f64) -> Result<usize> {
+    let amount = a.n(key, default)?;
+    let bytes = amount * unit;
+    anyhow::ensure!(
+        amount.is_finite() && amount >= 0.0 && bytes < usize::MAX as f64,
+        "--{key} must be a finite, nonnegative size representable in bytes"
+    );
+    Ok(bytes as usize)
+}
+
 fn load_model(a: &Args) -> Result<Model> {
     let dir = PathBuf::from(a.req("pack")?);
-    let cache_mb: f64 = a.n("cache-mb", 1024.0)?;
+    let cache_bytes = bytes_arg(a, "cache-mb", 1024.0, 1e6)?;
     // `m` is only mutated when the pjrt feature attaches an accelerator
     #[allow(unused_mut)]
     let mut m = Model::load(
         &dir,
-        (cache_mb * 1e6) as usize,
+        cache_bytes,
         a.n("readers", 4usize)?,
         a.on("direct", true),
     )?;
     match a.s("cache-policy", "lru").as_str() {
         "mass" => m.store.track_mass(a.n("half-life", 1024.0f64)?),
+        "freq" => m
+            .store
+            .track_freq(a.n("half-life", 16.0f64)?, a.n("refine-top", 2usize)?),
         "lru" => {}
-        o => bail!("--cache-policy {o}: use mass or lru"),
+        o => bail!("--cache-policy {o}: use lru, mass or freq"),
     }
     let floor_mb: f64 = a.n("floor-mb", 0.0)?;
     if floor_mb > 0.0 {
@@ -210,13 +249,16 @@ fn load_model(a: &Args) -> Result<Model> {
         );
     }
     if a.on("gpu", false) {
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu-any")]
         {
-            eprintln!("gpu: {}", m.enable_gpu(a.n("gpu-slots", 128usize)?)?);
+            let b = a.s("gpu-backend", "auto");
+            eprintln!("gpu: {}", m.enable_gpu(&b, a.n("gpu-slots", 128usize)?)?);
             m.gpu_share = a.n("gpu-share", 1.0f32)?;
         }
-        #[cfg(not(feature = "gpu"))]
-        bail!("--gpu on: this build has no GPU support (build with --features gpu)");
+        #[cfg(not(feature = "gpu-any"))]
+        bail!(
+            "--gpu on: this build has no GPU support (build with --features vulkan, cuda or gpu)"
+        );
     }
     if let Some(p) = a.get("pjrt") {
         #[cfg(all(feature = "pjrt", target_os = "linux"))]
@@ -297,8 +339,18 @@ fn main() -> Result<()> {
         "ppl" => cmd_ppl(&a),
         "logits" => cmd_logits(&a),
         "bench" => cmd_bench(&a),
+        "tasks" => cmd_tasks(&a),
+        "gen" => cmd_gen(&a),
         "devices" => cmd_devices(&a),
         "power" => cmd_power(&a),
+        "serve" => server::cmd_serve(&a),
+        "version" | "-V" | "--version" => {
+            // release.yml sets TIDAL_VERSION for the programs GitHub builds
+            let v = option_env!("TIDAL_VERSION")
+                .unwrap_or(concat!(env!("CARGO_PKG_VERSION"), " (built from source)"));
+            println!("tidal {v}");
+            Ok(())
+        }
         "help" | "-h" | "--help" => {
             println!("{}", usage());
             Ok(())
@@ -321,6 +373,58 @@ fn usage() -> String {
         .join("\n")
 }
 
+fn cmd_tasks(a: &Args) -> Result<()> {
+    let m = load_model(a)?;
+    let tk = tokenizer(Path::new(&a.req("pack")?))?;
+    let prompt = std::fs::read_to_string(a.req("prompt-file")?)?;
+    let mut tasks: Vec<serde_json::Value> = std::fs::read_to_string(a.req("tasks")?)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    tasks.truncate(a.n("limit", usize::MAX)?);
+    let taus: Vec<f32> = match a.get("pod") {
+        Some(s) if !s.is_empty() => s
+            .split(',')
+            .map(|x| x.trim().parse())
+            .collect::<Result<_, _>>()?,
+        _ => Vec::new(),
+    };
+    let r = tasks::Runner {
+        m: &m,
+        tk: &tk,
+        kv: kv_mode(a)?,
+        max_tokens: a.n("max-tokens", 64usize)?,
+        base: run_opts(a)?,
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
+    tasks::run(&r, &prompt, &tasks, &taus, &mut out)
+}
+
+fn cmd_gen(a: &Args) -> Result<()> {
+    let mut m = load_model(a)?;
+    let kv = kv_mode(a)?;
+    if a.on("prefix-cache", true) {
+        m.enable_prefix_cache(kv, a.n("prefix-blocks", 4096usize)?);
+    }
+    let tk = tokenizer(Path::new(&a.req("pack")?))?;
+    let opts = run_opts(a)?;
+    let prompts: Vec<serde_json::Value> = std::fs::read_to_string(a.req("prompts")?)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let r = tasks::Runner {
+        m: &m,
+        tk: &tk,
+        kv,
+        max_tokens: 64,
+        base: opts,
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
+    tasks::gen(&r, &prompts, &mut out)
+}
+
 fn cmd_run(a: &Args) -> Result<()> {
     let m = load_model(a)?;
     let opts = run_opts(a)?;
@@ -329,7 +433,7 @@ fn cmd_run(a: &Args) -> Result<()> {
     let n: usize = a.n("n", 64)?;
     let mut s = m.new_session(kv_mode(a)?);
     let t0 = Instant::now();
-    let mut logits = m.forward(&mut s, &ids, &opts, false);
+    let mut logits = m.prefill(&mut s, &ids, &opts, false);
     let tp = t0.elapsed().as_secs_f64();
     let b0 = m.store.stats.bytes_read.load(Relaxed);
     let mut out = Vec::new();
@@ -384,7 +488,7 @@ fn cmd_logits(a: &Args) -> Result<()> {
         }
         all
     } else {
-        m.forward(&mut s, &ids, &opts, true)
+        m.prefill(&mut s, &ids, &opts, true)
     };
     let n = ids.len();
     let rows: Vec<serde_json::Value> = (0..n)
@@ -457,7 +561,7 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         let mut s = m.new_session(kv);
         let pb = m.store.stats.bytes_read.load(Relaxed);
         let tp = Instant::now();
-        let mut logits = m.forward(&mut s, &chunk[..prefix], &opts, false);
+        let mut logits = m.prefill(&mut s, &chunk[..prefix], &opts, false);
         pre_s += tp.elapsed().as_secs_f64();
         pre_tokens += prefix;
         pre_bytes += m.store.stats.bytes_read.load(Relaxed) - pb;
@@ -510,9 +614,9 @@ const PROMPTS: [&str; 8] = [
 
 fn cmd_devices(a: &Args) -> Result<()> {
     if a.on("gpu", false) {
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu-any")]
         {
-            let list = tidal_core::gpu::adapters();
+            let list = tidal_core::experts_gpu::adapters();
             if list.is_empty() {
                 bail!("no GPU found (a Vulkan, DirectX 12 or Metal driver is needed)");
             }
@@ -521,8 +625,8 @@ fn cmd_devices(a: &Args) -> Result<()> {
             }
             return Ok(());
         }
-        #[cfg(not(feature = "gpu"))]
-        bail!("this build has no GPU support (build with --features gpu)");
+        #[cfg(not(feature = "gpu-any"))]
+        bail!("this build has no GPU support (build with --features vulkan, cuda or gpu)");
     }
     cmd_devices_pjrt(a)
 }
@@ -541,6 +645,14 @@ fn cmd_devices_pjrt(_a: &Args) -> Result<()> {
 }
 
 /// A long, fixed agent system prompt, so several agents share a real prefix.
+fn latency_percentile(sorted_ms: &[f64], quantile: f64) -> Option<f64> {
+    let end = sorted_ms.len().checked_sub(1)?;
+    let rank = quantile * end as f64;
+    let low = rank.floor() as usize;
+    let high = rank.ceil() as usize;
+    Some(sorted_ms[low] + (sorted_ms[high] - sorted_ms[low]) * rank.fract())
+}
+
 fn system_prompt() -> String {
     let tools = [
         ("search_web", "query: string", "Searches the web and returns the ten best results with titles, links and short excerpts."),
@@ -608,21 +720,64 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let tokens: usize = a.n("tokens", 64)?;
     let pause_every: usize = a.n("pause-every", 16)?;
     let pause_len: usize = a.n("pause-len", 8)?;
+    // tool returns that miss their prediction: each pause lasts pause_len plus an offset in
+    // [-jitter, +jitter] (deterministic), while restore and KV prefetch plan for pause_len
+    let jitter: usize = a.n("pause-jitter", 0)?;
+    // all agents pause and return at the same steps (overlapping returns)
+    let pause_sync = a.on("pause-sync", false);
+    // deadline-aware KV restore: read a paused agent's KV back this many steps before it is
+    // expected back (0: at resume, as before)
+    let kv_lead: usize = a.n("kv-lead", 0)?;
     let lending = a.on("lending", true);
     let ctx: usize = a.n("ctx", 4096)?;
     let kv = kv_mode(a)?;
-    let mem_gb: f64 = a.n("mem-gb", 0.0)?;
-    let reserve = (a.n("reserve-mb", 300.0f64)? * 1e6) as usize;
-    let budget = if mem_gb > 0.0 {
-        (mem_gb * 1e9) as usize
+    let sys = if shared_prefix {
+        system_prompt()
+    } else {
+        String::new()
+    };
+    let prompts: Vec<Vec<u32>> = (0..n_agents)
+        .map(|i| {
+            let ids = encode(&tk, &format!("{sys}{}", PROMPTS[i % PROMPTS.len()]))?;
+            anyhow::ensure!(!ids.is_empty(), "agent {i} has an empty prompt");
+            let context = ids
+                .len()
+                .checked_add(tokens)
+                .context("context length overflow")?;
+            anyhow::ensure!(
+                context <= ctx,
+                "agent {i} needs {context} context tokens, exceeding --ctx {ctx}"
+            );
+            anyhow::ensure!(
+                context <= m.cfg.max_ctx,
+                "agent {i} needs {context} context tokens, exceeding model limit {}",
+                m.cfg.max_ctx
+            );
+            Ok(ids)
+        })
+        .collect::<Result<_>>()?;
+    let explicit_budget = bytes_arg(a, "mem-gb", 0.0, 1e9)?;
+    let reserve = bytes_arg(a, "reserve-mb", 300.0, 1e6)?;
+    let budget = if explicit_budget > 0 {
+        explicit_budget
     } else {
         // no budget given: size it so the cache gets --cache-mb with all agents active
-        let kvb = n_agents * ctx * m.new_session(kv).kv.bytes_per_token();
-        m.dense_bytes()
-            + m.store.base_bytes_total()
-            + reserve
-            + kvb
-            + (a.n("cache-mb", 1024.0f64)? * 1e6) as usize
+        let kv_per_token = m.new_session(kv).kv.bytes_per_token();
+        let kv_bytes = n_agents
+            .checked_mul(ctx)
+            .and_then(|tokens| tokens.checked_mul(kv_per_token))
+            .context("KV reservation exceeds the addressable byte range")?;
+        let cache_bytes = bytes_arg(a, "cache-mb", 1024.0, 1e6)?;
+        [
+            m.dense_bytes(),
+            m.store.base_bytes_total(),
+            reserve,
+            kv_bytes,
+            cache_bytes,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .context("bench memory budget exceeds the addressable byte range")?
     };
     let spill = PathBuf::from(a.s("spill-dir", &default_spill_dir().display().to_string()));
     let mut eng = sched::Engine::new(
@@ -655,33 +810,31 @@ fn cmd_bench(a: &Args) -> Result<()> {
         eng.kv_reserve as f64 / 1e6,
         lending
     );
-    // prefill every agent, then reset counters
-    let tp = Instant::now();
-    let mut last: Vec<Vec<f32>> = Vec::new();
-    let mut ptoks = 0;
+    // Time prompt forward passes and prefix reuse. Wait for speculative reads before
+    // taking the prefill I/O snapshot, and report the wait separately.
+    let prefill_start_bytes = eng.model.store.stats.bytes_read.load(Relaxed);
+    let ptoks: usize = prompts.iter().map(Vec::len).sum();
+    let mut last = Vec::with_capacity(n_agents);
     let mut reused = 0;
-    let sys = if shared_prefix {
-        system_prompt()
-    } else {
-        String::new()
-    };
-    for i in 0..n_agents {
-        let ids = encode(&tk, &format!("{sys}{}", PROMPTS[i % PROMPTS.len()]))?;
-        ptoks += ids.len();
+    let tp = Instant::now();
+    for (i, ids) in prompts.iter().enumerate() {
         anyhow::ensure!(
             eng.reserve_for(i, ids.len()),
             "--mem-gb is too small for the agents' prompts"
         );
         let sess = &mut eng.agents[i].sess;
-        let r = eng.model.reuse_prefix(sess, &ids);
+        let r = eng.model.reuse_prefix(sess, ids);
         reused += r;
-        last.push(eng.model.forward(sess, &ids[r..], &opts, false));
+        last.push(eng.model.prefill(sess, &ids[r..], &opts, false));
     }
     eng.rebalance();
     let prefill_s = tp.elapsed().as_secs_f64();
-    let kv_private_after_prefill: usize = eng.agents.iter().map(|g| g.sess.kv.bytes()).sum();
-    let prefill_mb = eng.model.store.stats.bytes_read.load(Relaxed) as f64 / 1e6;
+    let t_drain = Instant::now();
     eng.model.store.drain();
+    let prefill_drain_s = t_drain.elapsed().as_secs_f64();
+    let kv_private_after_prefill: usize = eng.agents.iter().map(|g| g.sess.kv.bytes()).sum();
+    let prefill_mb =
+        (eng.model.store.stats.bytes_read.load(Relaxed) - prefill_start_bytes) as f64 / 1e6;
     eng.model.stats.reset();
     for g in eng.agents.iter_mut() {
         g.sess.cand_uses = 0;
@@ -722,11 +875,16 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let b0 = eng.model.store.stats.bytes_read.load(Relaxed);
     let mut produced = vec![0usize; n_agents];
     let mut resume_at = vec![0usize; n_agents];
+    let mut expect_at = vec![0usize; n_agents];
+    let mut pause_no = vec![0usize; n_agents];
+    let (mut resume_s, mut resume_n, mut early, mut late) = (0f64, 0usize, 0usize, 0usize);
+    let e0 = tidal_core::power::energy_j();
     let mut step = 0usize;
     let mut cap_sum = 0f64;
     let mut cap_n = 0f64;
     let td = Instant::now();
     let mut dec_s = 0f64;
+    let mut forward_ms: Vec<f64> = Vec::new();
     let mut outs: Vec<Vec<u32>> = vec![Vec::new(); n_agents];
     let batch = a.on("batch", false);
     let mut kv_waits = 0usize;
@@ -736,11 +894,18 @@ fn cmd_bench(a: &Args) -> Result<()> {
         }
         // resume agents whose pause is over; restore working sets of those about to resume
         for i in 0..n_agents {
-            if restore && eng.agents[i].paused && step + restore_lead == resume_at[i] {
+            if restore && eng.agents[i].paused && step + restore_lead == expect_at[i] {
                 eng.prepare_resume(i);
             }
+            if kv_lead > 0 && eng.agents[i].paused && step + kv_lead >= expect_at[i] {
+                eng.prefetch_kv(i)?;
+            }
             if eng.agents[i].paused && step >= resume_at[i] {
+                // time until the agent can decode again (KV restore unless prefetched)
+                let tr = Instant::now();
                 eng.resume(i)?;
+                resume_s += tr.elapsed().as_secs_f64();
+                resume_n += 1;
                 if tool_tokens > 0 && produced[i] < tokens && !eng.reserve_for(i, tool_tokens) {
                     // no RAM for the tool output's KV yet: hold the agent back a step
                     eng.pause(i)?;
@@ -755,7 +920,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
                         eng.model.store.stats.bytes_read.load(Relaxed),
                     );
                     let sess = &mut eng.agents[i].sess;
-                    last[i] = eng.model.forward(sess, &tool_ids[i], &opts, false);
+                    last[i] = eng.model.prefill(sess, &tool_ids[i], &opts, false);
                     tool_s += ts.elapsed().as_secs_f64();
                     tool_bytes += eng.model.store.stats.bytes_read.load(Relaxed) - tb;
                     tool_n += 1;
@@ -774,7 +939,13 @@ fn cmd_bench(a: &Args) -> Result<()> {
             "out of RAM for KV: every active agent is waiting for a page"
         );
         eng.rebalance();
-        let wsum: f64 = active.iter().map(|&i| weights[i]).sum::<f64>().max(1e-12);
+        let shares = model::split_shares(
+            &weights,
+            &(0..n_agents)
+                .map(|i| active.contains(&i))
+                .collect::<Vec<_>>(),
+            opts.priority_floor as f64,
+        );
         if batch && !active.is_empty() {
             // one forward pass for every active agent (continuous batching)
             let toks: Vec<(usize, u32)> = active
@@ -800,6 +971,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
             let ts = Instant::now();
             let out = model.forward_batch(&mut sess, &toks, &o, false);
             dec_s += ts.elapsed().as_secs_f64();
+            forward_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
             for (k, &i) in active.iter().enumerate() {
                 outs[i].push(toks[k].1);
                 last[i] = out[k].clone();
@@ -815,13 +987,14 @@ fn cmd_bench(a: &Args) -> Result<()> {
                 let mut o = opts.clone();
                 if priority {
                     // this agent's share of the step's budget (B per active agent in total)
-                    o.budget_bytes = (opts.budget_bytes as f64 * active.len() as f64 * weights[i]
-                        / wsum) as usize;
+                    o.budget_bytes =
+                        (opts.budget_bytes as f64 * active.len() as f64 * shares[i]) as usize;
                 }
                 let ts = Instant::now();
                 let sess = &mut eng.agents[i].sess;
                 last[i] = eng.model.forward(sess, &[t], &o, false);
                 dec_s += ts.elapsed().as_secs_f64();
+                forward_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
                 produced[i] += 1;
                 cap_sum += eng.model.store.capacity() as f64;
                 cap_n += 1.0;
@@ -834,16 +1007,41 @@ fn cmd_bench(a: &Args) -> Result<()> {
         for &i in &active {
             if pause_every > 0
                 && pause_len > 0
-                && (produced[i] + i * pause_every / n_agents.max(1)).is_multiple_of(pause_every)
+                && (produced[i]
+                    + if pause_sync {
+                        0
+                    } else {
+                        i * pause_every / n_agents.max(1)
+                    })
+                .is_multiple_of(pause_every)
                 && produced[i] < tokens
             {
                 eng.pause(i)?;
-                resume_at[i] = step + pause_len;
+                expect_at[i] = step + pause_len;
+                let off = if jitter > 0 {
+                    // deterministic offset in [-jitter, +jitter]
+                    let h = (i * 7919 + pause_no[i] * 104_729) % (2 * jitter + 1);
+                    h as isize - jitter as isize
+                } else {
+                    0
+                };
+                pause_no[i] += 1;
+                early += (off < 0) as usize;
+                late += (off > 0) as usize;
+                resume_at[i] = (expect_at[i] as isize + off).max(step as isize + 1) as usize;
             }
         }
         step += 1;
     }
     let wall = td.elapsed().as_secs_f64();
+    let t_drain = Instant::now();
+    eng.model.store.drain();
+    let decode_drain_s = t_drain.elapsed().as_secs_f64();
+    forward_ms.sort_unstable_by(f64::total_cmp);
+    let joules = match (e0, tidal_core::power::energy_j()) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
+    };
     let st = &eng.model.stats;
     let dec = st.decode_tokens.load(Relaxed) as f64;
     let ssd = (eng.model.store.stats.bytes_read.load(Relaxed) - b0) as f64;
@@ -864,6 +1062,15 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "kv_private_mb_end": eng.agents.iter().map(|g| g.sess.kv.bytes()).sum::<usize>() as f64 / 1e6,
         "kv_shared_pool_mb": eng.model.prefix.as_ref().map_or(0.0, |p| p.lock().bytes() as f64 / 1e6),
         "decode_tokens": dec, "decode_s": dec_s, "decode_tok_s": dec / dec_s.max(1e-9), "wall_s": wall,
+        "decode_wall_tok_s": dec / wall.max(1e-9), "decode_drain_s": decode_drain_s,
+        "decode_forward_calls": forward_ms.len(),
+        "decode_forward_p50_ms": latency_percentile(&forward_ms, 0.50),
+        "decode_forward_p95_ms": latency_percentile(&forward_ms, 0.95),
+        "decode_forward_p99_ms": latency_percentile(&forward_ms, 0.99),
+        "prefill_drain_s": prefill_drain_s, "ctx": ctx,
+        "pause_every": pause_every, "pause_len": pause_len,
+        "prefill_mode": if opts.prefill_full || opts.decode == Precision::Full { "full" } else { "decode" },
+        "ssd_wall_read_mb_s": ssd / 1e6 / (wall + decode_drain_s).max(1e-9),
         "ssd_mb_per_token": ssd / 1e6 / dec.max(1.0),
         "ssd_read_mb_s": ssd / 1e6 / dec_s.max(1e-9),
         "cand_refined_pct": 100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
@@ -872,11 +1079,12 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "hot_issued": st.hot_issued.load(Relaxed), "cache_policy": a.s("cache-policy", "lru"),
         "evictions": eng.model.store.stats.evictions.load(Relaxed),
         "kv_account": a.s("kv-account", "reserve"), "kv_waits": kv_waits,
+        "refused_reads": eng.model.store.stats.refused.load(Relaxed),
         "pauses": ls.pauses, "kv_spill_mb": ls.spill_bytes as f64 / 1e6, "kv_restore_mb": ls.restore_bytes as f64 / 1e6,
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
         "threads": rayon::current_num_threads(),
-        "gpu": gpu_info(&eng.model), "gpu_slot_misses": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
+        "gpu": gpu_info(&eng.model), "gpu_uploads": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
         "priority": priority, "fg_share": if priority { fg_share } else { 0.0 },
         "cand_refined_pct_per_agent": per_agent,
         "forced": forced.is_some(),
@@ -890,6 +1098,12 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "restore": restore, "restore_slots": eng.restore_slots, "ws_restore_reads": ls.ws_restore_reads,
         "floor_mb": eng.model.store.pinned_bytes() as f64 / 1e6,
         "power_aware": gov.is_some(),
+        "power_scale_changes": gov.as_ref().map_or(0, |g| g.changes),
+        "priority_floor": opts.priority_floor,
+        "pause_jitter": jitter, "pause_sync": pause_sync, "early_returns": early, "late_returns": late,
+        "kv_lead": kv_lead, "kv_prefetches": ls.kv_prefetches,
+        "resumes": resume_n, "resume_stall_ms_each": 1e3 * resume_s / resume_n.max(1) as f64,
+        "joules": joules, "joules_per_token": joules.map(|j| j / dec.max(1.0)),
         "power_scale_last": gov.as_ref().map_or(1.0, |g| g.last.1),
     });
     println!("{}", res);
@@ -942,6 +1156,7 @@ fn power_cfg(a: &Args) -> Result<tidal_core::power::PowerCfg> {
         temp_soft: a.n("ssd-temp-soft", d.temp_soft)?,
         temp_hard: a.n("ssd-temp-hard", d.temp_hard)?,
         min_scale: a.n("heat-min-scale", d.min_scale)?,
+        hysteresis_c: a.n("ssd-temp-hysteresis", d.hysteresis_c)?,
     })
 }
 
@@ -967,19 +1182,19 @@ fn default_spill_dir() -> PathBuf {
     std::env::temp_dir().join(format!("tidal-spill-{}", user.unwrap_or_default()))
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu-any")]
 fn gpu_info(m: &Model) -> Option<String> {
-    m.gpu.as_ref().map(|g| g.info.clone())
+    m.gpu.as_ref().map(|g| g.info().to_owned())
 }
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(feature = "gpu-any"))]
 fn gpu_info(_m: &Model) -> Option<String> {
     None
 }
-#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu-any")]
 fn gpu_misses(m: &Model) -> u64 {
-    m.gpu.as_ref().map_or(0, |g| g.slot_misses.load(Relaxed))
+    m.gpu.as_ref().map_or(0, |g| g.uploads())
 }
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(feature = "gpu-any"))]
 fn gpu_misses(_m: &Model) -> u64 {
     0
 }
