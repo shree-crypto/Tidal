@@ -12,6 +12,8 @@
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
 //!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
+//!                [--kv-account reserve|used]  (used: charge each agent its KV pages, not --ctx; the cache
+//!                                             gets the rest and shrinks as sessions grow)
 //!                [--priority on] [--fg-share 0.75]  (agent 0 is waited on and gets that share of the budget)
 //!                [--tool-tokens N]  (on resume, prefill N tokens of tool output before decoding)
 //!                [--restore on] [--restore-slots 256] [--restore-lead 2] [--restore-protect 64]
@@ -879,6 +881,11 @@ fn cmd_bench(a: &Args) -> Result<()> {
         a.n("guard", 0.25f64)?,
         spill,
     )?;
+    eng.kv_used = match a.s("kv-account", "reserve").as_str() {
+        "reserve" => false,
+        "used" => true,
+        o => bail!("--kv-account {o}: use reserve or used"),
+    };
     if restore {
         eng.restore_slots = a.n("restore-slots", 256usize)?;
         eng.restore_protect = a.n("restore-protect", 64u64)?;
@@ -900,12 +907,17 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let mut last = Vec::with_capacity(n_agents);
     let mut reused = 0;
     let tp = Instant::now();
-    for (agent, ids) in eng.agents.iter_mut().zip(&prompts) {
-        let sess = &mut agent.sess;
+    for (i, ids) in prompts.iter().enumerate() {
+        anyhow::ensure!(
+            eng.reserve_for(i, ids.len()),
+            "--mem-gb is too small for the agents' prompts"
+        );
+        let sess = &mut eng.agents[i].sess;
         let r = eng.model.reuse_prefix(sess, ids);
         reused += r;
         last.push(eng.model.prefill(sess, &ids[r..], &opts, false));
     }
+    eng.rebalance();
     let prefill_s = tp.elapsed().as_secs_f64();
     let t_drain = Instant::now();
     eng.model.store.drain();
@@ -965,6 +977,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let mut forward_ms: Vec<f64> = Vec::new();
     let mut outs: Vec<Vec<u32>> = vec![Vec::new(); n_agents];
     let batch = a.on("batch", false);
+    let mut kv_waits = 0usize;
     while produced.iter().any(|&p| p < tokens) {
         if let Some(g) = &mut gov {
             opts.budget_bytes = g.budget(0);
@@ -983,6 +996,13 @@ fn cmd_bench(a: &Args) -> Result<()> {
                 eng.resume(i)?;
                 resume_s += tr.elapsed().as_secs_f64();
                 resume_n += 1;
+                if tool_tokens > 0 && produced[i] < tokens && !eng.reserve_for(i, tool_tokens) {
+                    // no RAM for the tool output's KV yet: hold the agent back a step
+                    eng.pause(i)?;
+                    resume_at[i] = step + 1;
+                    kv_waits += 1;
+                    continue;
+                }
                 if tool_tokens > 0 && produced[i] < tokens {
                     // the tool's output arrives: prefill it (this is where a person waits)
                     let (ts, tb) = (
@@ -997,9 +1017,18 @@ fn cmd_bench(a: &Args) -> Result<()> {
                 }
             }
         }
-        let active: Vec<usize> = (0..n_agents)
+        let mut active: Vec<usize> = (0..n_agents)
             .filter(|&i| !eng.agents[i].paused && produced[i] < tokens)
             .collect();
+        // backpressure: an agent whose next KV page does not fit even with an empty cache waits
+        let before = active.len();
+        active.retain(|&i| eng.reserve_for(i, 1));
+        kv_waits += before - active.len();
+        anyhow::ensure!(
+            !active.is_empty() || before == 0,
+            "out of RAM for KV: every active agent is waiting for a page"
+        );
+        eng.rebalance();
         let shares = model::split_shares(
             &weights,
             &(0..n_agents)
@@ -1139,6 +1168,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "issued": st.issued.load(Relaxed), "lookahead_issued": st.lookahead_issued.load(Relaxed),
         "hot_issued": st.hot_issued.load(Relaxed), "cache_policy": a.s("cache-policy", "lru"),
         "evictions": eng.model.store.stats.evictions.load(Relaxed),
+        "kv_account": a.s("kv-account", "reserve"), "kv_waits": kv_waits,
         "refused_reads": eng.model.store.stats.refused.load(Relaxed),
         "pauses": ls.pauses, "kv_spill_mb": ls.spill_bytes as f64 / 1e6, "kv_restore_mb": ls.restore_bytes as f64 / 1e6,
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,

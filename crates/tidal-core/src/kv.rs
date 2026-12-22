@@ -68,9 +68,81 @@ pub struct KvCache {
     /// read-only prefix blocks shared with other sessions (see `PrefixPool`)
     shared: Vec<Arc<KvBlock>>,
     shared_hashes: Vec<u64>,
-    /// private K/V per layer for positions shared_len()..len
-    k: Vec<Vec<u8>>,
-    v: Vec<Vec<u8>>,
+    /// private K/V per layer for positions shared_len()..len, in pages of [`BLOCK`] tokens
+    k: Vec<Pages>,
+    v: Vec<Pages>,
+}
+
+/// One layer's private K (or V), stored in pages of [`BLOCK`] tokens allocated one at a time,
+/// as vLLM's PagedAttention does for its KV blocks: memory grows a page at a time instead of
+/// doubling, a full page moves to the prefix pool without a copy, and truncation frees whole
+/// pages.
+#[derive(Clone, Default)]
+struct Pages {
+    pages: Vec<Vec<u8>>,
+    /// bytes in use (a whole number of tokens)
+    len: usize,
+}
+
+impl Pages {
+    /// Room for the next token's `tb` bytes, allocating a page when the last one is full.
+    fn push(&mut self, tb: usize) -> &mut [u8] {
+        let pb = BLOCK * tb;
+        if self.len.is_multiple_of(pb) {
+            self.pages.push(Vec::with_capacity(pb));
+        }
+        self.len += tb;
+        let p = self.pages.last_mut().unwrap();
+        let at = p.len();
+        p.resize(at + tb, 0);
+        &mut p[at..at + tb]
+    }
+    /// Bytes of token `t` (`tb` bytes per token).
+    #[inline]
+    fn at(&self, t: usize, tb: usize) -> &[u8] {
+        let pb = BLOCK * tb;
+        let o = t * tb;
+        &self.pages[o / pb][o % pb..o % pb + tb]
+    }
+    /// Keep the first `n` bytes (a whole number of tokens); frees pages past them.
+    fn truncate(&mut self, n: usize, tb: usize) {
+        let pb = BLOCK * tb;
+        self.pages.truncate(n.div_ceil(pb));
+        if let Some(p) = self.pages.last_mut() {
+            p.truncate(n - (n.div_ceil(pb) - 1) * pb);
+        }
+        self.len = n.min(self.len);
+    }
+    /// Bytes allocated (full pages, including the unused end of the last one).
+    fn capacity(&self) -> usize {
+        self.pages.iter().map(|p| p.capacity()).sum()
+    }
+    /// The bytes in use, page by page.
+    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+        self.pages.iter().map(|p| p.as_slice())
+    }
+    /// Pages holding a copy of `b` (a whole number of tokens).
+    fn from_bytes(b: &[u8], tb: usize) -> Self {
+        let pages: Vec<Vec<u8>> = b
+            .chunks(BLOCK * tb)
+            .map(|c| {
+                let mut p = Vec::with_capacity(BLOCK * tb);
+                p.extend_from_slice(c);
+                p
+            })
+            .collect();
+        Self {
+            pages,
+            len: b.len(),
+        }
+    }
+    /// Remove and return the first page, which must be full.
+    fn pop_front(&mut self, tb: usize) -> Vec<u8> {
+        let p = self.pages.remove(0);
+        debug_assert_eq!(p.len(), BLOCK * tb);
+        self.len -= p.len();
+        p
+    }
 }
 
 /// Quantise one K or V vector to 4-bit groups (codes q with x ~= min + q * scale).
@@ -124,8 +196,8 @@ impl KvCache {
             len: 0,
             shared: Vec::new(),
             shared_hashes: Vec::new(),
-            k: vec![Vec::new(); layers],
-            v: vec![Vec::new(); layers],
+            k: vec![Pages::default(); layers],
+            v: vec![Pages::default(); layers],
         }
     }
 
@@ -147,7 +219,8 @@ impl KvCache {
             .checked_bytes_per_token(self.layers, self.kv_dim)
             .expect("KV bytes per token overflow")
     }
-    /// Private bytes held by this session (shared prefix blocks are counted by the pool).
+    /// Private bytes held by this session (shared prefix blocks are counted by the pool):
+    /// whole pages of [`BLOCK`] tokens, so at most one partly used page per layer for K and V.
     pub fn bytes(&self) -> usize {
         self.k
             .iter()
@@ -156,19 +229,24 @@ impl KvCache {
             .sum()
     }
 
+    /// Private bytes this session needs to hold `extra` more positions (whole pages).
+    pub fn bytes_with(&self, extra: usize) -> usize {
+        let private = self.len - self.shared_len() + extra;
+        private.div_ceil(BLOCK) * BLOCK * self.bytes_per_token()
+    }
+
     /// Append K and V of the next position to `layer`'s private storage. Does not change `len`.
     pub fn push(&mut self, layer: usize, k: &[f32], v: &[f32]) {
         let tb = self.tok_bytes();
         for (store, x) in [(&mut self.k[layer], k), (&mut self.v[layer], v)] {
-            let at = store.len();
-            store.resize(at + tb, 0);
+            let slot = store.push(tb);
             match self.mode {
                 KvMode::F32 => {
                     for (i, f) in x.iter().enumerate() {
-                        store[at + 4 * i..at + 4 * i + 4].copy_from_slice(&f.to_le_bytes());
+                        slot[4 * i..4 * i + 4].copy_from_slice(&f.to_le_bytes());
                     }
                 }
-                KvMode::Q4 => quantize_kv(x, &mut store[at..at + tb]),
+                KvMode::Q4 => quantize_kv(x, slot),
             }
         }
     }
@@ -183,14 +261,14 @@ impl KvCache {
             let rem = n - keep * BLOCK;
             let blk = self.shared[keep].clone();
             for l in 0..self.layers {
-                self.k[l] = blk.k[l][..rem * tb].to_vec();
-                self.v[l] = blk.v[l][..rem * tb].to_vec();
+                self.k[l] = Pages::from_bytes(&blk.k[l][..rem * tb], tb);
+                self.v[l] = Pages::from_bytes(&blk.v[l][..rem * tb], tb);
             }
             self.shared.truncate(keep);
             self.shared_hashes.truncate(keep);
         } else {
             for s in self.k.iter_mut().chain(self.v.iter_mut()) {
-                s.truncate((n - sl) * tb);
+                s.truncate((n - sl) * tb, tb);
             }
         }
         self.len = n;
@@ -203,8 +281,7 @@ impl KvCache {
             let o = (t % BLOCK) * tb;
             &self.shared[t / BLOCK].k[layer][o..o + tb]
         } else {
-            let o = (t - sl) * tb;
-            &self.k[layer][o..o + tb]
+            self.k[layer].at(t - sl, tb)
         }
     }
 
@@ -215,8 +292,7 @@ impl KvCache {
             let o = (t % BLOCK) * tb;
             &self.shared[t / BLOCK].v[layer][o..o + tb]
         } else {
-            let o = (t - sl) * tb;
-            &self.v[layer][o..o + tb]
+            self.v[layer].at(t - sl, tb)
         }
     }
 
@@ -334,7 +410,7 @@ impl KvCache {
     pub fn spill(&mut self, path: &Path) -> Result<usize> {
         let n = self.write_snapshot(path, false)?;
         for s in self.k.iter_mut().chain(self.v.iter_mut()) {
-            *s = Vec::new();
+            *s = Pages::default();
         }
         Ok(n)
     }
@@ -355,9 +431,11 @@ impl KvCache {
         let mut n = 0;
         f.write_all(&(self.len as u64).to_le_bytes())?;
         for s in self.k.iter().chain(self.v.iter()) {
-            f.write_all(&(s.len() as u64).to_le_bytes())?;
-            f.write_all(s)?;
-            n += s.len();
+            f.write_all(&(s.len as u64).to_le_bytes())?;
+            for c in s.chunks() {
+                f.write_all(c)?;
+            }
+            n += s.len;
         }
         let f = f.into_inner().map_err(|e| e.into_error())?;
         if durable {
@@ -405,7 +483,7 @@ impl KvCache {
             let mut v = vec![0u8; l];
             f.read_exact(&mut v)?;
             n += l;
-            kv.push(v);
+            kv.push(Pages::from_bytes(&v, self.tok_bytes()));
         }
         let v = kv.split_off(self.layers);
         self.k = kv;
@@ -545,7 +623,6 @@ impl PrefixPool {
             return;
         }
         let tb = kv.tok_bytes();
-        let bb = BLOCK * tb;
         while kv.len - kv.shared_len() >= BLOCK && tokens.len() >= kv.shared_len() + BLOCK {
             let start = kv.shared_len();
             let parent = kv.shared_hashes.last().copied().unwrap_or(0);
@@ -556,14 +633,18 @@ impl PrefixPool {
             let blk = match self.map.get_mut(&h) {
                 Some((b, used)) if b.parent == parent && b.toks == toks => {
                     *used = clock;
+                    // identical block already shared: free this session's copy
+                    for x in kv.k.iter_mut().chain(kv.v.iter_mut()) {
+                        x.pop_front(tb);
+                    }
                     b.clone()
                 }
                 // a different block under the same hash: keep this session's KV private
                 Some(_) => break,
                 None => {
                     let b = Arc::new(KvBlock {
-                        k: kv.k.iter().map(|x| x[..bb].to_vec()).collect(),
-                        v: kv.v.iter().map(|x| x[..bb].to_vec()).collect(),
+                        k: kv.k.iter_mut().map(|x| x.pop_front(tb)).collect(),
+                        v: kv.v.iter_mut().map(|x| x.pop_front(tb)).collect(),
                         parent,
                         toks: toks.to_vec(),
                     });
@@ -571,9 +652,6 @@ impl PrefixPool {
                     b
                 }
             };
-            for x in kv.k.iter_mut().chain(kv.v.iter_mut()) {
-                x.drain(..bb);
-            }
             kv.shared.push(blk);
             kv.shared_hashes.push(h);
         }

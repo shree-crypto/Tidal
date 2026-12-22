@@ -68,6 +68,10 @@ pub struct Engine {
     pub restore_slots: usize,
     /// How many engine tokens restored refinements stay protected from eviction.
     pub restore_protect: u64,
+    /// Charge each agent the KV pages it holds (plus the page its next token needs) instead of a
+    /// fixed `kv_reserve`, so the refinement cache gets the RAM short sessions do not use, and
+    /// shrinks as sessions grow. Call [`Engine::rebalance`] after each step.
+    pub kv_used: bool,
 }
 
 impl Engine {
@@ -135,6 +139,7 @@ impl Engine {
             stats: LendStats::default(),
             restore_slots: 0,
             restore_protect: 64,
+            kv_used: false,
         };
         let cap = e.cache_capacity();
         e.model.store.set_capacity(cap);
@@ -143,22 +148,63 @@ impl Engine {
 
     /// RAM left for refinement planes under the current pause state.
     pub fn cache_capacity(&self) -> usize {
-        let mut available = self
-            .budget
-            .saturating_sub(self.model.dense_bytes())
-            .saturating_sub(self.model.store.base_bytes_total())
-            .saturating_sub(self.model.store.pinned_bytes())
-            .saturating_sub(self.runtime_reserve);
-        let guarded = ((self.kv_reserve as f64 * self.guard).ceil() as usize).min(self.kv_reserve);
-        for a in &self.agents {
-            let reserved = if a.paused && self.lending && !a.kv_ready {
-                guarded
-            } else {
-                self.kv_reserve
-            };
-            available = available.saturating_sub(reserved);
+        self.capacity_with(None)
+    }
+
+    fn fixed_bytes(&self) -> usize {
+        self.model.dense_bytes()
+            + self.model.store.base_bytes_total()
+            + self.model.store.pinned_bytes()
+            + self.runtime_reserve
+    }
+
+    /// KV bytes charged for agent `i`, as if it were about to run `extra` more tokens.
+    fn kv_charge(&self, i: usize, extra: usize) -> f64 {
+        let a = &self.agents[i];
+        let full = if self.kv_used {
+            a.sess.kv.bytes_with(extra.max(1)) as f64
+        } else {
+            self.kv_reserve as f64
+        };
+        // a lent reservation holds back only the guard, until its KV is back in RAM
+        if a.paused && self.lending && !a.kv_ready {
+            (full * self.guard).ceil().min(full)
+        } else {
+            full
         }
-        available
+    }
+
+    /// Cache capacity with agent `grow.0` charged for `grow.1` more tokens.
+    fn capacity_with(&self, grow: Option<(usize, usize)>) -> usize {
+        let kv: f64 = (0..self.agents.len())
+            .map(|i| match grow {
+                Some((g, extra)) if g == i => self.kv_charge(i, extra),
+                _ => self.kv_charge(i, 1),
+            })
+            .sum();
+        self.budget.saturating_sub(self.fixed_bytes() + kv as usize)
+    }
+
+    /// Re-size the refinement cache to what the agents' KV leaves (needed with `kv_used` after
+    /// every step, because the KV grows a page at a time; a no-op change otherwise).
+    pub fn rebalance(&mut self) {
+        let cap = self.cache_capacity();
+        self.model.store.set_capacity(cap);
+    }
+
+    /// Make room in the budget for agent `i` to run `extra` more tokens (a tool result's
+    /// prefill), shrinking the cache first. Returns false, changing nothing, if its KV would not
+    /// fit even with an empty cache: the caller should hold the agent back (backpressure).
+    pub fn reserve_for(&mut self, i: usize, extra: usize) -> bool {
+        let kv: f64 = (0..self.agents.len())
+            .map(|j| self.kv_charge(j, if j == i { extra } else { 1 }))
+            .sum();
+        if self.fixed_bytes() + kv as usize > self.budget {
+            return false;
+        }
+        let cap = self.capacity_with(Some((i, extra)));
+        self.model.store.set_capacity(cap);
+        true
     }
 
     fn spill_path(&self, i: usize) -> PathBuf {
