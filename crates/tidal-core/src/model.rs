@@ -328,6 +328,9 @@ pub struct Model {
     /// Refinement counters.
     pub stats: ModelStats,
     names: BTreeMap<String, DenseRec>,
+    /// The pack's folder, for reading tensors again in their stored layout.
+    #[cfg(feature = "ggml-gpu")]
+    dir: std::path::PathBuf,
     scratch: parking_lot::Mutex<Scratch>,
     /// shared prefix KV blocks across sessions (vLLM-style prefix caching), if enabled
     pub prefix: Option<parking_lot::Mutex<crate::kv::PrefixPool>>,
@@ -602,6 +605,8 @@ impl Model {
             stats: ModelStats::default(),
             rate: parking_lot::Mutex::new(RateState::default()),
             names,
+            #[cfg(feature = "ggml-gpu")]
+            dir: dir.to_path_buf(),
             scratch: Default::default(),
             prefix: None,
             offload: None,
@@ -673,6 +678,9 @@ impl Model {
             self.layers == (0..c.layers),
             "the GPU forward pass needs every layer of the model in this process"
         );
+        // the graph reads the pack's row layout, not the CPU's interleaved panels
+        self.store.use_panels(false);
+        let c = &self.cfg;
         let shape = GraphShape {
             vocab: c.vocab,
             hidden: c.hidden,
@@ -694,6 +702,11 @@ impl Model {
             quant::base_bytes(c.inter, c.hidden),
             quant::base_bytes(c.hidden, c.inter),
         ];
+        let gg_ty = |gt: crate::ggml::GgType| match gt {
+            crate::ggml::GgType::Q8_0 => ty::Q8_0,
+            crate::ggml::GgType::Q4K => ty::Q4_K,
+            crate::ggml::GgType::Q6K => ty::Q6_K,
+        };
         let dense = |name: &str| -> Option<GpuWeight<'_>> {
             if !self.names.contains_key(name) {
                 return None;
@@ -709,14 +722,21 @@ impl Model {
                         std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4)
                     }),
                 ),
-                Dense::Gg(gt, w) => (
-                    match gt {
-                        crate::ggml::GgType::Q8_0 => ty::Q8_0,
-                        crate::ggml::GgType::Q4K => ty::Q4_K,
-                        crate::ggml::GgType::Q6K => ty::Q6_K,
-                    },
-                    Cow::Borrowed(w),
-                ),
+                Dense::Gg(gt, w) => (gg_ty(gt), Cow::Borrowed(w)),
+                // interleaved for the CPU's panel kernels: read the stored ggml blocks again
+                Dense::Panel(gt, _) => {
+                    let r = &self.meta.dense[name];
+                    let mut b = vec![0u8; r.bytes];
+                    let read = std::fs::File::open(self.dir.join("dense.bin")).and_then(|mut f| {
+                        use std::io::{Read, Seek};
+                        f.seek(std::io::SeekFrom::Start(r.offset as u64))?;
+                        f.read_exact(&mut b)
+                    });
+                    if let Err(e) = read {
+                        panic!("read {name} from dense.bin again: {e}");
+                    }
+                    (gg_ty(gt), Cow::Owned(b))
+                }
                 // Tidal's own formats and f32 matrices: ggml Q8_0 on the GPU, a kernel path real
                 // packs (Q4_K, Q6_K, Q8_0) use too (suspected: ggml's f16 and f32 matmuls with
                 // cooperative matrices gave wrong rows past the eighth token on CI's lavapipe)
