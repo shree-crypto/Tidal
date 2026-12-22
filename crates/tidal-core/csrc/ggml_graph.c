@@ -33,6 +33,7 @@ typedef struct tt_ctx {
     struct ggml_tensor ** w;         // [(layers + 1) * TT_KINDS]
     struct ggml_tensor ** kc, ** vc; // per layer [kv_dim, ctx * sessions] F16
     ggml_gallocr_t alloc;
+    ggml_backend_buffer_t pin;       // pinned host staging for inputs and outputs (may be NULL)
     int checked;                     // graph ops checked against the backend
     char name[256];
 } tt_ctx;
@@ -99,17 +100,6 @@ int tt_set(tt_ctx * c, int32_t layer, int32_t kind, const void * data, size_t of
     ggml_backend_tensor_set(t, data, offset, n);
     return 0;
 }
-
-// queue a copy into a weight (an expert's slice of a bank); `data` must stay valid until the next
-// tt_eval or tt_sync returns
-int tt_set_async(tt_ctx * c, int32_t layer, int32_t kind, const void * data, size_t offset, size_t n) {
-    struct ggml_tensor * t = c->w[layer * TT_KINDS + kind];
-    if (!t || offset + n > ggml_nbytes(t)) return -1;
-    ggml_backend_tensor_set_async(c->backend, t, data, offset, n);
-    return 0;
-}
-
-void tt_sync(tt_ctx * c) { ggml_backend_synchronize(c->backend); }
 
 static struct ggml_tensor * W(tt_ctx * c, int64_t l, int k) { return c->w[l * TT_KINDS + k]; }
 
@@ -225,26 +215,46 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     }
     if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { tt_err(err, errlen, "GPU memory for activations is too small"); rc = -2; goto done; }
     {
-        int32_t * pos = malloc(sizeof(int32_t) * (size_t)n);
+        // Copies from ordinary memory make ggml's Vulkan backend wait on each one (it stages
+        // them through one shared buffer), so inputs and outputs go through pinned host memory:
+        // then the copies, the graph and the read-backs queue up and the batch waits once.
+        size_t o_x = 0, o_row = o_x + ggml_nbytes(tx), o_pos = o_row + ggml_nbytes(trow),
+               o_mask = o_pos + ggml_nbytes(tpos), o_sel = GGML_PAD(o_mask + ggml_nbytes(tmask), 64),
+               o_w = o_sel + (size_t)f->layers * n * K * sizeof(int32_t),
+               o_lg = o_w + (size_t)f->layers * n * K * sizeof(float),
+               total = o_lg + (out ? ggml_nbytes(out) : 0);
+        if (!c->pin || ggml_backend_buffer_get_size(c->pin) < total) {
+            if (c->pin) ggml_backend_buffer_free(c->pin);
+            ggml_backend_buffer_type_t ht = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(c->backend));
+            c->pin = ht ? ggml_backend_buft_alloc_buffer(ht, total + total / 2) : NULL;
+        }
+        uint8_t * heap = NULL;
+        uint8_t * b = c->pin ? (uint8_t *)ggml_backend_buffer_get_base(c->pin) : (heap = malloc(total));
+        memcpy(b + o_x, x, ggml_nbytes(tx));
+        memcpy(b + o_row, rows, ggml_nbytes(trow));
+        int32_t * pos = (int32_t *)(b + o_pos);
         for (int i = 0; i < n; i++) pos[i] = (int32_t)(rows[i] - kv_off);
-        ggml_backend_tensor_set_async(c->backend, tx, x, 0, ggml_nbytes(tx));
-        ggml_backend_tensor_set_async(c->backend, trow, rows, 0, ggml_nbytes(trow));
-        ggml_backend_tensor_set_async(c->backend, tpos, pos, 0, ggml_nbytes(tpos));
-        ggml_backend_tensor_set_async(c->backend, tmask, mask, 0, ggml_nbytes(tmask));
+        memcpy(b + o_mask, mask, ggml_nbytes(tmask));
+        ggml_backend_tensor_set_async(c->backend, tx, b + o_x, 0, ggml_nbytes(tx));
+        ggml_backend_tensor_set_async(c->backend, trow, b + o_row, 0, ggml_nbytes(trow));
+        ggml_backend_tensor_set_async(c->backend, tpos, b + o_pos, 0, ggml_nbytes(tpos));
+        ggml_backend_tensor_set_async(c->backend, tmask, b + o_mask, 0, ggml_nbytes(tmask));
         if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) {
             ggml_backend_synchronize(c->backend);
-            free(pos); tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done;
+            free(heap); tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done;
         }
         for (int64_t l = 0; l < f->layers; l++) {
-            ggml_backend_tensor_get_async(c->backend, osel[l], sel + l * n * K, 0, ggml_nbytes(osel[l]));
-            ggml_backend_tensor_get_async(c->backend, ow[l], wts + l * n * K, 0, ggml_nbytes(ow[l]));
+            ggml_backend_tensor_get_async(c->backend, osel[l], b + o_sel + (size_t)l * n * K * sizeof(int32_t), 0, ggml_nbytes(osel[l]));
+            ggml_backend_tensor_get_async(c->backend, ow[l], b + o_w + (size_t)l * n * K * sizeof(float), 0, ggml_nbytes(ow[l]));
         }
-        if (out) ggml_backend_tensor_get_async(c->backend, out, logits, 0, ggml_nbytes(out));
+        if (out) ggml_backend_tensor_get_async(c->backend, out, b + o_lg, 0, ggml_nbytes(out));
         ggml_backend_synchronize(c->backend); // the one wait
-        free(pos);
+        memcpy(sel, b + o_sel, o_w - o_sel);
+        memcpy(wts, b + o_w, o_lg - o_w);
+        if (out) memcpy(logits, b + o_lg, ggml_nbytes(out));
+        free(heap);
     }
 done:
-    if (rc) ggml_backend_synchronize(c->backend); // queued uploads still read the caller's buffers
     free(osel); free(ow);
     ggml_free(g);
     return rc;
@@ -253,6 +263,7 @@ done:
 void tt_close(tt_ctx * c) {
     if (!c) return;
     if (c->alloc) ggml_gallocr_free(c->alloc);
+    if (c->pin) ggml_backend_buffer_free(c->pin);
     if (c->wbuf) ggml_backend_buffer_free(c->wbuf);
     ggml_free(c->wctx);
     ggml_backend_free(c->backend);

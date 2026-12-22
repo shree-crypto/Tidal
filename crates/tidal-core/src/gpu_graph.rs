@@ -41,15 +41,6 @@ extern "C" {
     fn tt_alloc(c: *mut c_void, err: *mut c_char, n: usize) -> i32;
     fn tt_bytes(c: *const c_void) -> usize;
     fn tt_set(c: *mut c_void, layer: i32, kind: i32, d: *const u8, off: usize, n: usize) -> i32;
-    fn tt_set_async(
-        c: *mut c_void,
-        layer: i32,
-        kind: i32,
-        d: *const u8,
-        off: usize,
-        n: usize,
-    ) -> i32;
-    fn tt_sync(c: *mut c_void);
     #[allow(clippy::too_many_arguments)]
     fn tt_eval(
         c: *mut c_void,
@@ -134,8 +125,6 @@ struct Inner {
     refined: Vec<bool>,
     slots: Vec<Option<Slot>>,
     clock: u64,
-    /// host copies of queued bank uploads, alive until the next wait
-    keep: Vec<Vec<u8>>,
     uploads: u64,
 }
 
@@ -219,7 +208,6 @@ impl GraphGpu {
                 refined: vec![false; s.layers * s.experts],
                 slots: (0..sessions.max(1)).map(|_| None).collect(),
                 clock: 0,
-                keep: Vec::new(),
                 uploads: 0,
             }),
             info: String::new(),
@@ -351,8 +339,8 @@ impl GraphGpu {
         self.inner.lock().refined.clone()
     }
 
-    /// Queue the refined version of expert `(l, e)` (base and low planes of its record; `eoff_*`
-    /// the matrix offsets inside them). It is used from the next batch on.
+    /// Copy the refined version of expert `(l, e)` into its bank (its gate, up and down base and
+    /// low planes). It is used from the next batch on.
     pub fn refine(&self, l: usize, e: usize, base: [&[u8]; 3], low: [&[u8]; 3]) -> Result<()> {
         let s = &self.shape;
         let dims = [
@@ -366,8 +354,9 @@ impl GraphGpu {
             let mut q = vec![0u8; self.expert_bytes[k]];
             nested_to_q4_1(base[k], Some(low[k]), rows, cols, &mut q);
             let off = e * self.expert_bytes[k];
+            // a plain copy: ggml's Vulkan backend waits on copies from ordinary memory anyway
             let rc = unsafe {
-                tt_set_async(
+                tt_set(
                     self.ctx,
                     l as i32,
                     kind::GATE + k as i32,
@@ -376,12 +365,7 @@ impl GraphGpu {
                     q.len(),
                 )
             };
-            if rc != 0 {
-                unsafe { tt_sync(self.ctx) };
-                inn.keep.clear();
-                bail!("expert upload failed");
-            }
-            inn.keep.push(q);
+            ensure!(rc == 0, "expert upload failed");
         }
         inn.refined[l * s.experts + e] = true;
         inn.uploads += 1;
@@ -471,7 +455,6 @@ impl GraphGpu {
                 err.len(),
             )
         };
-        self.inner.lock().keep.clear(); // eval waited (or synced on error): uploads are done
         ensure!(rc == 0, "{}", cstr(&err));
         self.set_len(slot, start + n);
         Ok(out)

@@ -110,13 +110,22 @@ fn gpu_graph_matches_cpu() {
                 la.extend(cpu.forward(&mut a, &[t], &opts, false));
                 lb.extend(gpu.forward(&mut b, &[t], &opts, false));
             }
+            let n = toks.len() + more.len();
+            let v = la.len() / n;
+            let rows: Vec<String> = (0..n)
+                .map(|i| {
+                    format!(
+                        "{:.3}",
+                        max_rel_diff(&la[i * v..(i + 1) * v], &lb[i * v..(i + 1) * v])
+                    )
+                })
+                .collect();
+            eprintln!("{fam:?} {decode:?}: per-token diff {}", rows.join(" "));
             let d = max_rel_diff(&la, &lb);
             assert!(
                 d < 0.05,
                 "{fam:?} {decode:?}: GPU vs CPU logits differ by {d}"
             );
-            let n = toks.len() + more.len();
-            let v = la.len() / n;
             let same = (0..n)
                 .filter(|&i| argmax(&la[i * v..(i + 1) * v]) == argmax(&lb[i * v..(i + 1) * v]))
                 .count();
