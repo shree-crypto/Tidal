@@ -170,6 +170,14 @@ Tidal implements these together in one engine. As far as we found, **lending pau
 memory to the expert cache** is new. Tidal has not yet been benchmarked against StrataFlux or
 RapidMoE.
 
+Six more techniques that build on named prior work are in, behind flags and off by default:
+agent priority for the SSD budget (`bench --priority on`), tail prefill (`--prefill tail:N`),
+prefill forecast (`--forecast-slots`), resume-time restore (`bench --restore on`), a power- and
+heat-aware budget (`--power-aware on`, untested on a laptop) and a sensitivity floor
+(`--floor-mb`). Batched agent priority read 28% less from the SSD at the same mean perplexity;
+the others helped little or only in one setting. See
+[docs/RESULTS.md](docs/RESULTS.md#six-techniques-december-22).
+
 ## Status and limitations
 
 Tidal is a research prototype (v0.1, December 2026). Be aware that:

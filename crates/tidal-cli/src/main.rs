@@ -682,9 +682,19 @@ fn cmd_bench(a: &Args) -> Result<()> {
     // --force FILE: feed each agent the token streams of an earlier run (`--outs`, usually from
     // --mode full) instead of its own greedy picks, and score them: a quality measure per agent
     // that does not depend on where greedy outputs first diverge
-    let forced: Option<Vec<Vec<u32>>> = match a.get("force") {
-        Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
-        None => None,
+    // --force-text FILE does the same with real text: agent i reads tokens from the i-th quarter
+    let forced: Option<Vec<Vec<u32>>> = match (a.get("force"), a.get("force-text")) {
+        (Some(p), _) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
+        (None, Some(p)) => {
+            let ids = encode(&tk, &std::fs::read_to_string(p)?)?;
+            let step = ids.len() / n_agents.max(1);
+            Some(
+                (0..n_agents)
+                    .map(|i| ids[i * step..(i * step + tokens).min(ids.len())].to_vec())
+                    .collect(),
+            )
+        }
+        (None, None) => None,
     };
     if let Some(f) = &forced {
         anyhow::ensure!(
