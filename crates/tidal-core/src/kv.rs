@@ -404,7 +404,8 @@ impl KvCache {
             }
             n += (private - from) * tb;
         }
-        f.flush()?;
+        let file = f.into_inner().map_err(|e| e.into_error())?;
+        drop_from_page_cache(&file)?;
         self.saved = private;
         for s in self.k.iter_mut().chain(self.v.iter_mut()) {
             *s = Pages::default();
@@ -453,6 +454,24 @@ impl KvCache {
         self.saved = private;
         Ok(n)
     }
+}
+
+/// Write a snapshot through to the device and drop it from the OS page cache: its RAM was lent
+/// to the refinement cache, so the page cache must not keep a second copy, and a restore then
+/// measures a real device read. Linux only (fdatasync + POSIX_FADV_DONTNEED); elsewhere the OS
+/// keeps or evicts the pages as it likes.
+fn drop_from_page_cache(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        f.sync_data()?;
+        // SAFETY: a valid open file descriptor; the call only gives advice and cannot fail
+        // unsafely.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = f;
+    Ok(())
 }
 
 /// How [`open_snapshot`] opens a file.
