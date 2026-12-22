@@ -264,3 +264,33 @@ fn lru_policy_tracks_no_mass() {
     assert!(s.hot_missing(4).is_empty());
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn open_rejects_a_truncated_low_file_before_serving_refinements() {
+    let (root, dir) = tiny_pack("store-truncated-low");
+    let meta = PackMeta::load(&dir).unwrap();
+    let low = dir.join("low.bin");
+    let size = std::fs::metadata(&low).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&low)
+        .unwrap()
+        .set_len(size - meta.low_rec as u64)
+        .unwrap();
+    for magnitude in [true, false] {
+        let err = ExpertStore::open_with(&dir, &meta, 0, 1, false, magnitude)
+            .err()
+            .expect("truncated low.bin was accepted");
+        assert!(err.to_string().contains("low.bin"), "{err}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn open_with_rejects_overflowing_record_sizes() {
+    let (root, dir) = tiny_pack("store-overflow");
+    let mut meta = PackMeta::load(&dir).unwrap();
+    meta.low_rec = usize::MAX;
+    assert!(ExpertStore::open_with(&dir, &meta, 0, 1, false, false).is_err());
+    std::fs::remove_dir_all(&root).ok();
+}

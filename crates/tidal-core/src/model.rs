@@ -641,6 +641,31 @@ impl Model {
         out.pop().unwrap()
     }
 
+    /// Ingest prompt tokens, including a single token left after prefix reuse.
+    pub fn prefill(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        opts: &RunOpts,
+        all_logits: bool,
+    ) -> Vec<f32> {
+        let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
+        self.prefill_batch(&mut [sess], &toks, opts, all_logits)
+            .pop()
+            .unwrap()
+    }
+
+    /// Ingest prompt tokens for several sessions using the prefill precision policy.
+    pub fn prefill_batch(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        opts: &RunOpts,
+        all_logits: bool,
+    ) -> Vec<Vec<f32>> {
+        self.forward_batch_inner(sessions, toks, opts, all_logits, true)
+    }
+
     /// One forward pass over tokens from several sessions at once (continuous batching, as in
     /// vLLM and llama.cpp's server): every weight is read once per pass instead of once per agent.
     /// `toks` holds (session index, token); a session's tokens must be in order.
@@ -651,6 +676,17 @@ impl Model {
         toks: &[(usize, u32)],
         opts: &RunOpts,
         all_logits: bool,
+    ) -> Vec<Vec<f32>> {
+        self.forward_batch_inner(sessions, toks, opts, all_logits, false)
+    }
+
+    fn forward_batch_inner(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        opts: &RunOpts,
+        all_logits: bool,
+        force_prefill: bool,
     ) -> Vec<Vec<f32>> {
         let cfg = &self.cfg;
         let n = toks.len();
@@ -666,10 +702,10 @@ impl Model {
             })
             .collect();
         // one token per session is decode; anything longer is prefill
-        let decode = count.iter().all(|&c| c <= 1);
+        let decode = !force_prefill && count.iter().all(|&c| c <= 1);
         // the per-token SSD budget scales with the batch in decode; prefill gets one token's worth
         let mut budget = if decode {
-            opts.budget_bytes * n
+            opts.budget_bytes.saturating_mul(n)
         } else {
             opts.budget_bytes
         };

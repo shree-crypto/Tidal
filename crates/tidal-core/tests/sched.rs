@@ -105,26 +105,82 @@ fn without_lending_pause_keeps_kv_in_ram() {
 }
 
 #[test]
-fn a_budget_too_small_leaves_no_cache() {
+fn admission_checks_the_full_reservation_before_creating_the_spill_directory() {
     let root = temp_dir("sched-small");
     let (src, out) = (root.join("src"), root.join("pack"));
     std::fs::create_dir_all(&src).unwrap();
     write_checkpoint(&src, &Tiny::new(Family::Qwen3Moe), 9);
     pack(&src, &out, DType::Bf16).unwrap();
-    let m = Model::load(&out, 1 << 20, 1, false).unwrap();
-    let e = Engine::new(
-        m,
-        1,
-        KvMode::Q4,
-        CTX,
-        1000,
-        0,
-        true,
-        0.25,
-        root.join("spill"),
-    )
-    .unwrap();
+    let spill = root.join("spill");
+    let m = Model::load(&out, 0, 1, false).unwrap();
+    let kv_bytes = m.new_session(KvMode::Q4).kv.bytes_per_token();
+    let reserve = 4096;
+    let minimum = m.dense_bytes() + m.store.base_bytes_total() + reserve + 2 * CTX * kv_bytes;
+    let build = |agents, ctx, budget, runtime, guard| {
+        Engine::new(
+            Model::load(&out, 1 << 20, 1, false).unwrap(),
+            agents,
+            KvMode::Q4,
+            ctx,
+            budget,
+            runtime,
+            true,
+            guard,
+            spill.clone(),
+        )
+    };
+    assert!(build(2, CTX, minimum - 1, reserve, 0.25).is_err());
+    for guard in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+        assert!(build(2, CTX, minimum, reserve, guard).is_err());
+    }
+    assert!(build(2, usize::MAX, usize::MAX, reserve, 0.0).is_err());
+    assert!(build(usize::MAX, CTX, usize::MAX, reserve, 0.0).is_err());
+    assert!(build(2, CTX, usize::MAX, usize::MAX, 1.0).is_err());
+    assert!(!spill.exists());
+    let e = build(2, CTX, minimum, reserve, 1.0).unwrap();
     assert_eq!(e.cache_capacity(), 0);
     assert_eq!(e.model.store.capacity(), 0);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn failed_resume_preserves_lending_and_can_be_retried() {
+    let (root, mut e) = engine("sched-retry", true, 0.0);
+    e.model
+        .forward(&mut e.agents[0].sess, &[1, 2, 3], &opts(), false);
+    let active = e.model.store.capacity();
+    e.pause(0).unwrap();
+    let lent = e.model.store.capacity();
+    assert!(lent > active);
+    let spill = root.join("spill").join("agent0.kv");
+    let original = std::fs::read(&spill).unwrap();
+    std::fs::write(&spill, &original[..8]).unwrap();
+
+    assert!(e.resume(0).is_err());
+    assert!(e.agents[0].paused && e.agents[0].spilled);
+    assert_eq!(e.model.store.capacity(), lent);
+    assert_eq!(e.stats.restore_bytes, 0);
+    assert!(spill.exists());
+
+    std::fs::write(&spill, original).unwrap();
+    e.resume(0).unwrap();
+    assert!(!e.agents[0].paused && !e.agents[0].spilled);
+    assert_eq!(e.model.store.capacity(), active);
+    assert_eq!(e.stats.restore_bytes, e.stats.spill_bytes);
+    assert!(e.agents[0].sess.kv.bytes() > 0);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn failed_spill_does_not_count_as_a_pause() {
+    let (root, mut e) = engine("sched-spill-failure", true, 0.25);
+    let path = root.join("spill").join("agent0.kv");
+    std::fs::create_dir(&path).unwrap();
+    assert!(e.pause(0).is_err());
+    assert!(!e.agents[0].paused && !e.agents[0].spilled);
+    assert_eq!(e.stats.pauses, 0);
+    std::fs::remove_dir(path).unwrap();
+    e.pause(0).unwrap();
+    assert_eq!(e.stats.pauses, 1);
     std::fs::remove_dir_all(&root).ok();
 }
