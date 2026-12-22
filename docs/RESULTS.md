@@ -479,6 +479,14 @@ default, ran four times: 8.12, 8.00, 8.12, 8.04 (mean 8.07).
   streams each layer's refinements with the pipelined fetch, so peak prefill RAM is the resident
   weights, which a layer-at-a-time prefill would not lower.
 - KV-free verification (VeriCache): Tidal has no speculative decoding or verifier to save KV for.
+- Idle-time cache upkeep: the idle SSD time in agent workloads is the tool wait, which
+  resume-time restore (technique 7) and the KV prefetch above already use. Tested with existing
+  flags as the closest form, refilling each agent's working set as soon as all agents are paused
+  (`--restore on --restore-lead 11`) against 2 steps before the return (`--restore-lead 2`),
+  simultaneous returns, two rounds: expert uses refined 42.1% / 42.0% vs 42.0% / 41.9%, mean
+  perplexity 66.3 / 67.0 vs 68.8 / 67.4, no difference beyond noise. After a tool result the
+  64-token exact prefill re-reads most of what the agent needs anyway. Raw:
+  `results/backlog/idle_upkeep.jsonl`.
 - Cross-position KV reuse of tool outputs: reusing KV computed under another prefix is
   approximate (CacheBlend, EPIC); it needs selective recompute and a task-level quality test, and
   re-rotating packed 4-bit keys to a new position adds error. Cheaper restoration is covered
