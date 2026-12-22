@@ -95,6 +95,9 @@ pub struct RunOpts {
     /// Agent priority (technique 6): per-session weights for splitting a batch's SSD budget, by
     /// session index in `forward_batch`. Empty: one pooled budget, as before.
     pub priority: Vec<f32>,
+    /// Starvation cap for `priority`: every session in the batch gets at least this fraction of
+    /// an equal share of the budget (0: none, 1: equal shares).
+    pub priority_floor: f32,
     /// Prefill forecast (technique 5): after a prefill, protect this many of the session's
     /// highest-gate-mass refinements from eviction and queue reads for the ones not in RAM. 0: off.
     pub forecast_slots: usize,
@@ -129,6 +132,7 @@ impl Default for RunOpts {
             refine_rank: RefineRank::Profile,
             use_resident: true,
             priority: Vec::new(),
+            priority_floor: 0.0,
             forecast_slots: 0,
             forecast_tokens: 64,
             prefill_tail: 0,
@@ -186,7 +190,9 @@ impl ModelStats {
     }
 }
 
-/// One conversation: its KV cache and the tokens it has seen.
+/// One conversation: its KV cache and the tokens it has seen. Cloning copies its private KV and
+/// shares its prefix blocks (a cheap snapshot to branch from).
+#[derive(Clone)]
 pub struct Session {
     /// KV cache of this session.
     pub kv: KvCache,
@@ -1147,22 +1153,12 @@ impl Model {
         };
         let mut pc = if opts.priority.len() >= ns && decode {
             // technique 6: split the batch's budget by the weights of the sessions in it
-            let w: Vec<f64> = (0..ns)
-                .map(|s| {
-                    if count[s] > 0 {
-                        opts.priority[s].max(0.0) as f64
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
-            let sum: f64 = w.iter().sum::<f64>().max(1e-12);
+            let active: Vec<bool> = count.iter().map(|&c| c > 0).collect();
+            let w: Vec<f64> = (0..ns).map(|s| opts.priority[s] as f64).collect();
+            let sh = split_shares(&w, &active, opts.priority_floor as f64);
             PassCtx {
                 bucket: sess_of.clone(),
-                budget: w
-                    .iter()
-                    .map(|x| (total as f64 * x / sum) as usize)
-                    .collect(),
+                budget: sh.iter().map(|x| (total as f64 * x) as usize).collect(),
                 sess: sess_of,
                 usage: vec![HashMap::new(); ns],
                 cand: vec![(0, 0); ns],
@@ -1365,6 +1361,55 @@ impl Model {
             out[s].extend_from_slice(&lg[k * vsz..(k + 1) * vsz]);
         }
         out
+    }
+}
+
+/// Budget shares for agent priority: each active entry gets `w / sum(w)`, raised to at least
+/// `floor` times an equal share (a starvation cap), with the rest of the budget split among the
+/// others by weight. Inactive entries get 0. Shares of active entries sum to 1.
+///
+/// ```
+/// use tidal_core::model::split_shares;
+/// let s = split_shares(&[3.0, 1.0, 0.0], &[true, true, true], 0.5);
+/// assert!((s[2] - 1.0 / 6.0).abs() < 1e-9); // half of an equal third
+/// assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+/// ```
+pub fn split_shares(w: &[f64], active: &[bool], floor: f64) -> Vec<f64> {
+    let n = active.iter().filter(|&&a| a).count();
+    let mut out = vec![0.0; w.len()];
+    if n == 0 {
+        return out;
+    }
+    let min = floor.clamp(0.0, 1.0) / n as f64;
+    // entries pinned at the floor; the rest share what is left by weight
+    let mut pinned = vec![false; w.len()];
+    loop {
+        let free: f64 = 1.0 - min * pinned.iter().filter(|&&p| p).count() as f64;
+        let sum: f64 = (0..w.len())
+            .filter(|&i| active[i] && !pinned[i])
+            .map(|i| w[i].max(0.0))
+            .sum();
+        let k = (0..w.len()).filter(|&i| active[i] && !pinned[i]).count() as f64;
+        let mut changed = false;
+        for i in 0..w.len() {
+            if !active[i] {
+                continue;
+            }
+            out[i] = if pinned[i] {
+                min
+            } else if sum > 0.0 {
+                free * w[i].max(0.0) / sum
+            } else {
+                free / k.max(1.0)
+            };
+            if !pinned[i] && out[i] < min {
+                pinned[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return out;
+        }
     }
 }
 

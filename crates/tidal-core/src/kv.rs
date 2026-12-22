@@ -53,6 +53,7 @@ impl KvMode {
 }
 
 /// Per-session K and V for every layer, optionally starting with shared prefix blocks.
+#[derive(Clone)]
 pub struct KvCache {
     /// Storage format.
     pub mode: KvMode,

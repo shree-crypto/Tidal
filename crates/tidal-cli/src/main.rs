@@ -12,7 +12,8 @@
 //!                [--priority on] [--fg-share 0.75]  (agent 0 is waited on and gets that share of the budget)
 //!                [--tool-tokens N]  (on resume, prefill N tokens of tool output before decoding)
 //!                [--restore on] [--restore-slots 256] [--restore-lead 2] [--restore-protect 64]
-//!                [--power-aware on] [--power-every 32]
+//!                [--power-aware on] [--power-every 32] [--priority-floor 0.5]  (starvation cap)
+//!                [--pause-jitter J] [--pause-sync on] [--kv-lead L]  (missed and overlapping returns; deadline-aware KV restore)
 //!                --ctx must cover the prompt and generated tokens of each agent.
 //!                decode_tok_s times model calls. decode_wall_tok_s includes scheduling and KV spill/restore.
 //!                Expert read totals include background reads completed during the phase's reported drain time.
@@ -21,6 +22,11 @@
 //!                [--chat-template FILE] [--alias NAME]
 //!                local HTTP server: GET /health, POST /completion (llama.cpp format),
 //!                POST /v1/chat/completions, GET /v1/models (OpenAI format); see docs/SERVER.md
+//!   tidal tasks  --pack DIR --tasks FILE.jsonl --prompt-file FILE --out FILE.jsonl [--max-tokens 64]
+//!                [--pod 0.5,0.8] [--limit N]  (tool-call tasks: 2-bit, 4-bit, selective escalation and
+//!                per-step escalation on uncertainty; score with tools/tasks/score.py)
+//!   tidal gen    --pack DIR --prompts FILE.jsonl --out FILE.jsonl [--prefix-cache on] [run options]
+//!                (greedy completions of {id, prompt, max_tokens, stop} lines, with timings)
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
@@ -69,12 +75,14 @@
 //!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod http;
 mod server;
 
 use tidal_core::{kv, model, pack, profile, quant, sched};
+
+mod tasks;
 
 use anyhow::{bail, Context, Result};
 use kv::KvMode;
@@ -163,6 +171,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
             .context("--refine-rank must be gate or profile")?,
         use_resident: a.on("use-resident", true),
         priority: Vec::new(),
+        priority_floor: a.n("priority-floor", 0.0f32)?,
         forecast_slots: a.n("forecast-slots", 0usize)?,
         forecast_tokens: a.n("forecast-tokens", 64usize)?,
         prefill_tail,
@@ -334,6 +343,8 @@ fn main() -> Result<()> {
         "ppl" => cmd_ppl(&a),
         "logits" => cmd_logits(&a),
         "bench" => cmd_bench(&a),
+        "tasks" => cmd_tasks(&a),
+        "gen" => cmd_gen(&a),
         "devices" => cmd_devices(&a),
         "power" => cmd_power(&a),
         "serve" => server::cmd_serve(&a),
@@ -364,6 +375,58 @@ fn usage() -> String {
         .map(|l| l.trim_start_matches("//!"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn cmd_tasks(a: &Args) -> Result<()> {
+    let m = load_model(a)?;
+    let tk = tokenizer(Path::new(&a.req("pack")?))?;
+    let prompt = std::fs::read_to_string(a.req("prompt-file")?)?;
+    let mut tasks: Vec<serde_json::Value> = std::fs::read_to_string(a.req("tasks")?)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    tasks.truncate(a.n("limit", usize::MAX)?);
+    let taus: Vec<f32> = match a.get("pod") {
+        Some(s) if !s.is_empty() => s
+            .split(',')
+            .map(|x| x.trim().parse())
+            .collect::<Result<_, _>>()?,
+        _ => Vec::new(),
+    };
+    let r = tasks::Runner {
+        m: &m,
+        tk: &tk,
+        kv: kv_mode(a)?,
+        max_tokens: a.n("max-tokens", 64usize)?,
+        base: run_opts(a)?,
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
+    tasks::run(&r, &prompt, &tasks, &taus, &mut out)
+}
+
+fn cmd_gen(a: &Args) -> Result<()> {
+    let mut m = load_model(a)?;
+    let kv = kv_mode(a)?;
+    if a.on("prefix-cache", true) {
+        m.enable_prefix_cache(kv, a.n("prefix-blocks", 4096usize)?);
+    }
+    let tk = tokenizer(Path::new(&a.req("pack")?))?;
+    let opts = run_opts(a)?;
+    let prompts: Vec<serde_json::Value> = std::fs::read_to_string(a.req("prompts")?)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let r = tasks::Runner {
+        m: &m,
+        tk: &tk,
+        kv,
+        max_tokens: 64,
+        base: opts,
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
+    tasks::gen(&r, &prompts, &mut out)
 }
 
 fn cmd_run(a: &Args) -> Result<()> {
@@ -665,6 +728,14 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let tokens: usize = a.n("tokens", 64)?;
     let pause_every: usize = a.n("pause-every", 16)?;
     let pause_len: usize = a.n("pause-len", 8)?;
+    // tool returns that miss their prediction: each pause lasts pause_len plus an offset in
+    // [-jitter, +jitter] (deterministic), while restore and KV prefetch plan for pause_len
+    let jitter: usize = a.n("pause-jitter", 0)?;
+    // all agents pause and return at the same steps (overlapping returns)
+    let pause_sync = a.on("pause-sync", false);
+    // deadline-aware KV restore: read a paused agent's KV back this many steps before it is
+    // expected back (0: at resume, as before)
+    let kv_lead: usize = a.n("kv-lead", 0)?;
     let lending = a.on("lending", true);
     let ctx: usize = a.n("ctx", 4096)?;
     let kv = kv_mode(a)?;
@@ -802,6 +873,10 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let b0 = eng.model.store.stats.bytes_read.load(Relaxed);
     let mut produced = vec![0usize; n_agents];
     let mut resume_at = vec![0usize; n_agents];
+    let mut expect_at = vec![0usize; n_agents];
+    let mut pause_no = vec![0usize; n_agents];
+    let (mut resume_s, mut resume_n, mut early, mut late) = (0f64, 0usize, 0usize, 0usize);
+    let e0 = tidal_core::power::energy_j();
     let mut step = 0usize;
     let mut cap_sum = 0f64;
     let mut cap_n = 0f64;
@@ -816,11 +891,18 @@ fn cmd_bench(a: &Args) -> Result<()> {
         }
         // resume agents whose pause is over; restore working sets of those about to resume
         for i in 0..n_agents {
-            if restore && eng.agents[i].paused && step + restore_lead == resume_at[i] {
+            if restore && eng.agents[i].paused && step + restore_lead == expect_at[i] {
                 eng.prepare_resume(i);
             }
+            if kv_lead > 0 && eng.agents[i].paused && step + kv_lead >= expect_at[i] {
+                eng.prefetch_kv(i)?;
+            }
             if eng.agents[i].paused && step >= resume_at[i] {
+                // time until the agent can decode again (KV restore unless prefetched)
+                let tr = Instant::now();
                 eng.resume(i)?;
+                resume_s += tr.elapsed().as_secs_f64();
+                resume_n += 1;
                 if tool_tokens > 0 && produced[i] < tokens {
                     // the tool's output arrives: prefill it (this is where a person waits)
                     let (ts, tb) = (
@@ -838,7 +920,13 @@ fn cmd_bench(a: &Args) -> Result<()> {
         let active: Vec<usize> = (0..n_agents)
             .filter(|&i| !eng.agents[i].paused && produced[i] < tokens)
             .collect();
-        let wsum: f64 = active.iter().map(|&i| weights[i]).sum::<f64>().max(1e-12);
+        let shares = model::split_shares(
+            &weights,
+            &(0..n_agents)
+                .map(|i| active.contains(&i))
+                .collect::<Vec<_>>(),
+            opts.priority_floor as f64,
+        );
         if batch && !active.is_empty() {
             // one forward pass for every active agent (continuous batching)
             let toks: Vec<(usize, u32)> = active
@@ -880,8 +968,8 @@ fn cmd_bench(a: &Args) -> Result<()> {
                 let mut o = opts.clone();
                 if priority {
                     // this agent's share of the step's budget (B per active agent in total)
-                    o.budget_bytes = (opts.budget_bytes as f64 * active.len() as f64 * weights[i]
-                        / wsum) as usize;
+                    o.budget_bytes =
+                        (opts.budget_bytes as f64 * active.len() as f64 * shares[i]) as usize;
                 }
                 let ts = Instant::now();
                 let sess = &mut eng.agents[i].sess;
@@ -900,11 +988,28 @@ fn cmd_bench(a: &Args) -> Result<()> {
         for &i in &active {
             if pause_every > 0
                 && pause_len > 0
-                && (produced[i] + i * pause_every / n_agents.max(1)).is_multiple_of(pause_every)
+                && (produced[i]
+                    + if pause_sync {
+                        0
+                    } else {
+                        i * pause_every / n_agents.max(1)
+                    })
+                .is_multiple_of(pause_every)
                 && produced[i] < tokens
             {
                 eng.pause(i)?;
-                resume_at[i] = step + pause_len;
+                expect_at[i] = step + pause_len;
+                let off = if jitter > 0 {
+                    // deterministic offset in [-jitter, +jitter]
+                    let h = (i * 7919 + pause_no[i] * 104_729) % (2 * jitter + 1);
+                    h as isize - jitter as isize
+                } else {
+                    0
+                };
+                pause_no[i] += 1;
+                early += (off < 0) as usize;
+                late += (off > 0) as usize;
+                resume_at[i] = (expect_at[i] as isize + off).max(step as isize + 1) as usize;
             }
         }
         step += 1;
@@ -914,6 +1019,10 @@ fn cmd_bench(a: &Args) -> Result<()> {
     eng.model.store.drain();
     let decode_drain_s = t_drain.elapsed().as_secs_f64();
     forward_ms.sort_unstable_by(f64::total_cmp);
+    let joules = match (e0, tidal_core::power::energy_j()) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
+    };
     let st = &eng.model.stats;
     let dec = st.decode_tokens.load(Relaxed) as f64;
     let ssd = (eng.model.store.stats.bytes_read.load(Relaxed) - b0) as f64;
@@ -969,6 +1078,12 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "restore": restore, "restore_slots": eng.restore_slots, "ws_restore_reads": ls.ws_restore_reads,
         "floor_mb": eng.model.store.pinned_bytes() as f64 / 1e6,
         "power_aware": gov.is_some(),
+        "power_scale_changes": gov.as_ref().map_or(0, |g| g.changes),
+        "priority_floor": opts.priority_floor,
+        "pause_jitter": jitter, "pause_sync": pause_sync, "early_returns": early, "late_returns": late,
+        "kv_lead": kv_lead, "kv_prefetches": ls.kv_prefetches,
+        "resumes": resume_n, "resume_stall_ms_each": 1e3 * resume_s / resume_n.max(1) as f64,
+        "joules": joules, "joules_per_token": joules.map(|j| j / dec.max(1.0)),
         "power_scale_last": gov.as_ref().map_or(1.0, |g| g.last.1),
     });
     println!("{}", res);
@@ -1021,6 +1136,7 @@ fn power_cfg(a: &Args) -> Result<tidal_core::power::PowerCfg> {
         temp_soft: a.n("ssd-temp-soft", d.temp_soft)?,
         temp_hard: a.n("ssd-temp-hard", d.temp_hard)?,
         min_scale: a.n("heat-min-scale", d.min_scale)?,
+        hysteresis_c: a.n("ssd-temp-hysteresis", d.hysteresis_c)?,
     })
 }
 

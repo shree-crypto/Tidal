@@ -1,0 +1,11 @@
+d0b18f2 One q/k/v activation quantisation and fewer parallel regions per token (#20)
+== round 1
+tidal-ppl-run ppl 7.278 decode_tok_s 16.6 scored 1280 ssd_mb_tok 37.3
+tidal-run-256 decode 256 tok in 13.27s (19.29 tok/s); top-4 refined 91.0%; SSD 25.7 MB/token in decode
+llama-q4_k_m-256 tok_s 18.71
+llama-q2_k-256 tok_s 31.81
+== round 2
+tidal-ppl-run ppl 7.352 decode_tok_s 17.93 scored 1280 ssd_mb_tok 37.4
+tidal-run-256 decode 256 tok in 13.92s (18.39 tok/s); top-4 refined 85.6%; SSD 38.3 MB/token in decode
+llama-q4_k_m-256 tok_s 19.18
+llama-q2_k-256 tok_s 30.97
