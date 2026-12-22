@@ -178,6 +178,34 @@ the code stays on branches `least-stale`, `route-bias` and `expert-skip`.
   weakest experts, scored by gate x profiled gain. Gain weighting was worse than the gate alone,
   and the speed gain was within noise on this VM.
 
+## Selective escalation (`tidal tasks`, December 22)
+
+For an agent, a token matters less than the call it ends in. `tidal tasks` runs tool-call tasks
+at 2-bit experts (base planes) first and escalates to 4-bit only when an independent check fails
+and more precision could change the failing value.
+
+* **Independent checks** (`crates/tidal-cli/src/tasks.rs`, `check`): the tool's own schema,
+  enums and ranges, and whether each consequential value is grounded in the request (a number
+  said there or one step of arithmetic on such numbers, a name or time said there). They never
+  see the gold answer, so they cannot catch the wrong one of two values that are both in the
+  request.
+* **Can more precision change it?** The failing 2-bit output is run once more at 4-bit, teacher
+  forced, up to the end of the first failing field: a batched pass that reads each expert's
+  refinement planes once for all its tokens. If 4-bit picks the same token everywhere, the task
+  abstains without regenerating. Otherwise decoding resumes at 4-bit from the first
+  disagreement, reusing that pass's KV, so the agreeing prefix is not decoded again.
+* Sessions can be cloned (`Session: Clone`), so the few-shot prompt is prefilled once per
+  precision and each task branches from it.
+
+Builds on: verifier-triggered model cascades (FrugalGPT, Chen et al. 2023; AutoMix, Aggarwal, Madaan et al.
+2023), which escalate to a larger model, and Precision on Demand (arXiv 2611.14418, November
+2026), which escalates single decoding steps to higher-precision weights when the next-token
+distribution is uncertain. New here: the trigger is an external check on the call's consequential
+fields rather than model confidence, the escalation stays inside one set of nested weights (the
+refinement planes Tidal already has), and a teacher-forced pass decides whether escalating can
+change the failing field before any token is regenerated. Precision on Demand's per-step rule is
+built too (`--pod T`) as a baseline. Measurements: [RESULTS.md](RESULTS.md#selective-escalation-december-22).
+
 ## SSD reads
 
 Reads go through magnitude's `seismic-io` engine (vendored): io_uring + O_DIRECT on Linux,

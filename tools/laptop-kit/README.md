@@ -16,7 +16,11 @@ results file.
    and SSD temperature on the charger, asks you to unplug, then runs 4 agents on battery with
    `--power-aware on`. Windows reports the power source; SSD temperature is not read on Windows
    yet.
-7. The results are in `%USERPROFILE%\tidal-kit\results\tidal-results.txt`. Please attach
+7. Optional: `-Step tasks` runs the selective-escalation tool-call tasks (copy `tool_calls.jsonl`
+   and `tool_prompt.txt` from the repository's `tools/tasks` next to the script). It runs all 160
+   on the charger with refinement planes on the SSD, then asks you to unplug and runs 40 on
+   battery; the battery's energy before and after gives the average power. About 75 minutes.
+8. The results are in `%USERPROFILE%\tidal-kit\results\tidal-results.txt`. Please attach
    that file to an issue in the repository.
 
 Single steps can be run on their own with `-Step check|setup|pack|bench|gpu|llama|summary`; `-Work`
