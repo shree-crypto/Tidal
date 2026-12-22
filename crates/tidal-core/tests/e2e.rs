@@ -799,3 +799,27 @@ fn prefill_forecast_keeps_its_heaviest_refinements() {
     }
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn priority_floor_caps_starvation() {
+    use tidal_core::model::split_shares;
+    let all = [true; 4];
+    // no floor: a zero weight starves
+    let s = split_shares(&[1.0, 0.0, 0.0, 0.0], &all, 0.0);
+    assert_eq!(s, vec![1.0, 0.0, 0.0, 0.0]);
+    // floor 0.5: each starved agent gets half an equal share
+    let s = split_shares(&[1.0, 0.0, 0.0, 0.0], &all, 0.5);
+    assert!((s[1] - 0.125).abs() < 1e-12 && (s[0] - 0.625).abs() < 1e-12);
+    // floor 1: equal shares whatever the weights
+    let s = split_shares(&[9.0, 1.0, 1.0, 1.0], &all, 1.0);
+    assert!(s.iter().all(|x| (x - 0.25).abs() < 1e-12));
+    // inactive sessions get nothing and don't count
+    let s = split_shares(&[1.0, 1.0, 5.0], &[true, true, false], 0.0);
+    assert_eq!(s, vec![0.5, 0.5, 0.0]);
+    // shares of active sessions always sum to 1
+    for f in [0.0, 0.3, 0.7, 1.0] {
+        let s = split_shares(&[0.75, 0.083, 0.083, 0.083], &all, f);
+        assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-9, "floor {f}");
+        assert!(s.iter().all(|&x| x >= f / 4.0 - 1e-12));
+    }
+}

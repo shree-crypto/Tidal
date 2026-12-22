@@ -20,6 +20,8 @@ pub struct Agent {
     pub spilled: bool,
     /// its working set when it paused (heaviest expert records first), for resume-time restore
     pub ws: Vec<u32>,
+    /// paused, but its KV is already back in RAM ([`Engine::prefetch_kv`]); not lending
+    pub kv_ready: bool,
 }
 
 /// Totals for pause, spill and restore.
@@ -37,6 +39,8 @@ pub struct LendStats {
     pub restore_s: f64,
     /// Refinement reads queued by resume-time restore (technique 7).
     pub ws_restore_reads: u64,
+    /// KV snapshots read back ahead of an agent's return ([`Engine::prefetch_kv`]).
+    pub kv_prefetches: u64,
 }
 
 /// A model shared by several agents under one RAM budget.
@@ -116,6 +120,7 @@ impl Engine {
                 paused: false,
                 spilled: false,
                 ws: Vec::new(),
+                kv_ready: false,
             })
             .collect();
         let e = Self {
@@ -146,7 +151,7 @@ impl Engine {
             .saturating_sub(self.runtime_reserve);
         let guarded = ((self.kv_reserve as f64 * self.guard).ceil() as usize).min(self.kv_reserve);
         for a in &self.agents {
-            let reserved = if a.paused && self.lending {
+            let reserved = if a.paused && self.lending && !a.kv_ready {
                 guarded
             } else {
                 self.kv_reserve
@@ -165,6 +170,7 @@ impl Engine {
         if self.agents[i].paused {
             return Ok(());
         }
+        self.agents[i].kv_ready = false;
         if self.restore_slots > 0 {
             self.agents[i].ws = self.agents[i].sess.working_set(self.restore_slots);
         }
@@ -216,6 +222,35 @@ impl Engine {
         c
     }
 
+    /// Deadline-aware KV restore: read paused agent `i`'s KV back now, ahead of its expected
+    /// return, so the read is off the critical path when the tool returns. Lending to the cache
+    /// ends here (the cache shrinks first, as on resume); the agent stays paused. Returns the
+    /// bytes read (0 if nothing was spilled).
+    pub fn prefetch_kv(&mut self, i: usize) -> Result<usize> {
+        if !self.agents[i].paused || !self.agents[i].spilled {
+            return Ok(0);
+        }
+        let cap = self.cache_capacity_if_active(i);
+        self.model.store.set_capacity(cap);
+        let p = self.spill_path(i);
+        let t = std::time::Instant::now();
+        let n = match self.agents[i].sess.kv.restore(&p) {
+            Ok(n) => n,
+            Err(err) => {
+                // still lent: give the RAM back to the cache
+                self.model.store.set_capacity(self.cache_capacity());
+                return Err(err);
+            }
+        };
+        self.stats.restore_s += t.elapsed().as_secs_f64();
+        self.stats.restore_bytes += n as u64;
+        self.stats.kv_prefetches += 1;
+        self.agents[i].spilled = false;
+        self.agents[i].kv_ready = true;
+        std::fs::remove_file(&p).ok();
+        Ok(n)
+    }
+
     /// Resume agent `i`: shrink the cache first, then read its KV back.
     /// If the read fails the agent stays paused and can retry the same snapshot.
     pub fn resume(&mut self, i: usize) -> Result<()> {
@@ -223,6 +258,7 @@ impl Engine {
             return Ok(());
         }
         self.agents[i].paused = false;
+        self.agents[i].kv_ready = false;
         // shrink the cache before the KV comes back
         let cap = self.cache_capacity();
         self.model.store.set_capacity(cap);
@@ -260,6 +296,7 @@ impl Engine {
         let a = &mut self.agents[i];
         a.paused = false;
         a.spilled = false;
+        a.kv_ready = false;
         a.ws.clear();
         let cap = self.cache_capacity();
         self.model.store.set_capacity(cap);
