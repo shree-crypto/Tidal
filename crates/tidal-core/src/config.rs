@@ -229,3 +229,116 @@ impl ModelConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn qwen() -> Value {
+        json!({
+            "model_type": "qwen3_moe", "vocab_size": 1000, "hidden_size": 256,
+            "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 2,
+            "head_dim": 64, "num_experts": 16, "num_experts_per_tok": 4,
+            "moe_intermediate_size": 128, "eos_token_id": [7, 9]
+        })
+    }
+
+    #[test]
+    fn qwen3_moe() {
+        let c = ModelConfig::from_hf(&qwen()).unwrap();
+        assert_eq!((c.vocab, c.hidden, c.layers), (1000, 256, 4));
+        assert_eq!((c.heads, c.kv_heads, c.head_dim), (8, 2, 64));
+        assert_eq!((c.experts, c.top_k, c.inter), (16, 4, 128));
+        assert_eq!((c.q_dim(), c.kv_dim()), (512, 128));
+        assert_eq!(c.qk_norm, QkNorm::PerHead);
+        assert_eq!(c.routing, Routing::SoftmaxTopK { renorm: true });
+        assert_eq!(c.eos, vec![7, 9]);
+        assert_eq!(c.rms_eps, 1e-6);
+        assert_eq!(c.rope_theta, 10000.0);
+        assert_eq!(c.max_ctx, 4096);
+        assert!(!c.tie_embeddings);
+        assert_eq!(
+            c.expert_names(2, 5),
+            [
+                "model.layers.2.mlp.experts.5.gate_proj.weight".to_string(),
+                "model.layers.2.mlp.experts.5.up_proj.weight".to_string(),
+                "model.layers.2.mlp.experts.5.down_proj.weight".to_string(),
+            ]
+        );
+        assert_eq!(c.router_name(3), "model.layers.3.mlp.gate.weight");
+    }
+
+    #[test]
+    fn olmoe_defaults() {
+        let c = ModelConfig::from_hf(&json!({
+            "model_type": "olmoe", "vocab_size": 50, "hidden_size": 128,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_experts": 8,
+            "num_experts_per_tok": 2, "intermediate_size": 64, "eos_token_id": 3,
+            "rope_theta": 500000.0
+        }))
+        .unwrap();
+        // kv heads default to heads, head_dim to hidden / heads
+        assert_eq!((c.kv_heads, c.head_dim), (4, 32));
+        assert_eq!(c.qk_norm, QkNorm::Full);
+        assert_eq!(c.routing, Routing::SoftmaxTopK { renorm: false });
+        assert_eq!(c.eos, vec![3]);
+        assert_eq!(c.rms_eps, 1e-5);
+        assert_eq!(c.rope_theta, 500000.0);
+    }
+
+    #[test]
+    fn mixtral_names_and_routing() {
+        let c = ModelConfig::from_hf(&json!({
+            "model_type": "mixtral", "vocab_size": 50, "hidden_size": 128,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 1,
+            "num_local_experts": 8, "num_experts_per_tok": 2, "intermediate_size": 64,
+            "tie_word_embeddings": true, "max_position_embeddings": 32768,
+            "rope_parameters": {"rope_theta": 1e6, "rope_type": "default"}
+        }))
+        .unwrap();
+        assert_eq!(c.experts, 8);
+        assert_eq!(c.qk_norm, QkNorm::None);
+        assert_eq!(c.routing, Routing::TopKSoftmax);
+        assert!(c.tie_embeddings);
+        assert!(c.eos.is_empty());
+        assert_eq!(c.max_ctx, 32768);
+        assert_eq!(c.rope_theta, 1e6);
+        assert_eq!(
+            c.expert_names(0, 1)[2],
+            "model.layers.0.block_sparse_moe.experts.1.w2.weight"
+        );
+        assert_eq!(c.router_name(1), "model.layers.1.block_sparse_moe.gate.weight");
+    }
+
+    #[test]
+    fn rejects_what_the_engine_cannot_run() {
+        let err = |v: Value| ModelConfig::from_hf(&v).unwrap_err().to_string();
+        let mut v = qwen();
+        v["model_type"] = json!("llama");
+        assert!(err(v).contains("unsupported model_type"));
+        let mut v = qwen();
+        v["rope_scaling"] = json!({"rope_type": "yarn", "factor": 4.0});
+        assert!(err(v).contains("rope type"));
+        let mut v = qwen();
+        v["decoder_sparse_step"] = json!(2);
+        assert!(err(v).contains("dense layers"));
+        let mut v = qwen();
+        v["mlp_only_layers"] = json!([0]);
+        assert!(err(v).contains("dense layers"));
+        let mut v = qwen();
+        v.as_object_mut().unwrap().remove("vocab_size");
+        assert!(err(v).contains("missing vocab_size"));
+        let mut v = qwen();
+        v.as_object_mut().unwrap().remove("num_experts");
+        assert!(err(v).contains("num_local_experts"));
+    }
+
+    #[test]
+    fn round_trips_through_serde() {
+        let c = ModelConfig::from_hf(&qwen()).unwrap();
+        let back: ModelConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.routing, c.routing);
+        assert_eq!(back.eos, c.eos);
+    }
+}
