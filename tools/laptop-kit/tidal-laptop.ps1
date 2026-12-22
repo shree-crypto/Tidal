@@ -6,19 +6,24 @@ the results folder.
 
 Run in PowerShell from the folder holding this file and tidal.exe:
   powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all
-Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | power | tasks | summary | all
+Steps: check | setup | pack | bench | gpu | gpuquick | quality | llama | glimmer | power | tasks | summary | all
   all = check, setup, pack, bench, gpu, llama, summary (Tidal's tests don't need llama.cpp; if it can't be downloaded or run, only the comparison is skipped)
   gpu = the same benches with experts on the GPU (llama.cpp's Vulkan code, and Tidal's wgpu shaders once; release tidal.exe has both)   (quality is slower; run it after)
+  gpuquick = GPU speed only, on the pack and GGUF already in -Work: downloads nothing. Tidal's whole
+             forward pass on the GPU and llama.cpp's Vulkan llama-bench, alternating, -Repeats times, with
+             the power state of each round, then one profile of the GPU's shader time. Example:
+             .\tidal-laptop.ps1 -Step gpuquick -Work X:\tidal-kit -Repeats 3
   glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
   tasks = optional: tool-call tasks for selective escalation, then 40 of them on battery for energy
 Disk: about 25 GB free (14 GB checkpoint, 3.7 GB pack, 6.6 GB GGUF files, 0.2 GB llama.cpp),
 plus 11 GB for the optional glimmer step.
 #>
 param(
-  [ValidateSet('check','setup','pack','bench','gpu','quality','llama','glimmer','power','tasks','summary','all')][string]$Step = 'all',
+  [ValidateSet('check','setup','pack','bench','gpu','gpuquick','quality','llama','glimmer','power','tasks','summary','all')][string]$Step = 'all',
   [string]$Work = "$env:USERPROFILE\tidal-kit",
   [int]$Threads = 4,
-  [int]$Tokens = 64
+  [int]$Tokens = 64,
+  [int]$Repeats = 3
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -190,6 +195,55 @@ function Step-Gpu {
   Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; if($j.run -like 'g*'){ Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, peak RAM {3} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.peak_ram_GB) } }
 }
 
+function Power-State {
+  $b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+  if(!$b){ return 'no battery' }
+  if($b.BatteryStatus -eq 1){ "on battery ($($b.EstimatedChargeRemaining)%)" } else { "plugged in ($($b.EstimatedChargeRemaining)%)" }
+}
+
+# GPU speed only, for testing one GPU fix quickly. Uses the pack and GGUF already in -Work and the
+# llama.cpp Vulkan build from an earlier run; downloads nothing.
+function Step-GpuQuick {
+  if(!(Test-Path (Join-Path $Pack 'tidal.json'))){ throw "no Tidal pack in $Pack (this step downloads nothing; run -Step pack first)" }
+  if($Work -like 'C:*'){ Log 'NOTE: -Work is on C:. Pass -Work X:\tidal-kit to keep results off C:.' }
+  $q4 = Join-Path $Models 'olmoe-q4_k_m.gguf'
+  $vb = Get-ChildItem $BinVk -Recurse -Filter 'llama-bench.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+  Log "GPU quick: tidal $(& $Tidal --version 2>&1), $Repeats rounds, $Tokens tokens, $(Power-State)"
+  & $Tidal devices --gpu 2>&1 | ForEach-Object { Log "  $_" }
+  $ErrorActionPreference = 'Continue'
+  $c = @('--pack',$Pack,'--threads',"$Threads",'--tokens',"$Tokens",'--spill-dir',$Spill,'--agents','1','--pause-every','0','--gpu-graph','on','--gpu-ctx','1024')
+  $rows = @()
+  for($r = 1; $r -le $Repeats; $r++){
+    $pw = Power-State
+    foreach($v in @(@('full','1700','graph-full'), @('tidal','200','graph-tidal-25'))){
+      $j = Run-Tidal ($c + @('--mode',$v[0],'--cache-mb',$v[1],'--budget-mb','25')) "gq-$($v[2])-r$r"
+      if($j){
+        $pp = if($j.prefill_s -gt 0){ $j.prefill_tokens / $j.prefill_s } else { 0 }
+        $rows += [pscustomobject]@{ round = $r; run = "tidal $($v[2])"; decode_tok_s = [math]::Round($j.decode_tok_s,2); prompt_tok_s = [math]::Round($pp,1); power = $pw }
+      }
+    }
+    if($vb -and (Test-Path $q4)){
+      $csv = Join-Path $Res "gq-llama-vk-r$r.csv"
+      & $vb.FullName -m $q4 -p 64 -n $Tokens -r 1 -ngl 99 -o csv 2> "$csv.err" | Set-Content $csv
+      $t = Import-Csv $csv -ErrorAction SilentlyContinue
+      $tg = ($t | Where-Object { [int]$_.n_gen -gt 0 } | Select-Object -First 1).avg_ts
+      $pp = ($t | Where-Object { [int]$_.n_prompt -gt 0 } | Select-Object -First 1).avg_ts
+      $rows += [pscustomobject]@{ round = $r; run = 'llama.cpp vulkan q4_k_m'; decode_tok_s = $tg; prompt_tok_s = $pp; power = $pw }
+    } elseif($r -eq 1) { Log '  llama.cpp Vulkan build or Q4_K_M GGUF missing; Tidal only' }
+  }
+  $rows | Export-Csv (Join-Path $Res 'gpuquick.csv') -NoTypeInformation
+  $rows | ForEach-Object { Log ("  round {0}: {1}: decode {2} tok/s, prompt {3} tok/s, {4}" -f $_.round,$_.run,$_.decode_tok_s,$_.prompt_tok_s,$_.power) }
+  $rows | Group-Object run | ForEach-Object {
+    $d = @($_.Group | ForEach-Object { [double]$_.decode_tok_s } | Sort-Object)
+    Log ("  median {0}: decode {1} tok/s over {2} rounds" -f $_.Name, $d[[int][math]::Floor(($d.Count - 1) / 2)], $d.Count)
+  }
+  Log 'GPU quick: profile, 16 tokens with ggml Vulkan shader timings (gq-profile.txt)'
+  $env:GGML_VK_PERF_LOGGER = '1'
+  & $Tidal run --pack $Pack --threads $Threads --prompt 'The history of the city' --n 16 --mode full --cache-mb 1700 --gpu-graph on --gpu-ctx 256 *> (Join-Path $Res 'gq-profile.txt')
+  Remove-Item Env:\GGML_VK_PERF_LOGGER
+  Get-Content (Join-Path $Res 'gq-profile.txt') -Tail 3 | ForEach-Object { Log "  $_" }
+}
+
 # Power- and heat-aware SSD budget (untested on a laptop until this runs): readings on the charger
 # and on battery, then a long 4-agent run on battery that reads the SSD hard enough to warm it.
 function Step-Power {
@@ -302,7 +356,7 @@ function Step-Summary {
 }
 
 switch($Step){
-  'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench } 'gpu' { Step-Gpu; Step-Summary }
+  'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench } 'gpu' { Step-Gpu; Step-Summary } 'gpuquick' { Step-GpuQuick }
   'quality' { Step-Quality; Step-Summary } 'llama' { Step-Llama } 'summary' { Step-Summary }
   'glimmer' { Step-Glimmer } 'power' { Step-Power; Step-Summary } 'tasks' { Step-Tasks; Step-Summary }
   'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Gpu
