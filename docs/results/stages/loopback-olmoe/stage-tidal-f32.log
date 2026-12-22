@@ -1,0 +1,2 @@
+stage: layers 8..16 of 16: dense 0.164 GB, base planes 1.007 GB in RAM
+stage: listening on 127.0.0.1:7071 (peak RSS 1.18 GB)

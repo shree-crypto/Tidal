@@ -107,6 +107,17 @@ pub struct RunOpts {
     /// `prefill_tail` tokens under the decode rule (never waits) and the tail at exact 4-bit.
     /// 0: off. Only applies when `prefill_full` is set.
     pub prefill_tail: usize,
+    /// Rate control (`--rate-reservoir`): unspent decode budget carries over into a reservoir of
+    /// at most this many tokens' budget, and a refinement read is queued only if its value
+    /// (gate^2 x error score) reaches a price lambda shared by all layers, adjusted after every
+    /// decode pass so the average spend tracks `budget_bytes`. Borrowed from video encoders'
+    /// lambda-domain rate control with a bit reservoir, JPEG2000's rate-distortion truncation
+    /// and dual-price budget pacing; see [`RateState`]. 0: off (first-come spending, as before).
+    /// Applies to the pooled budget only, not with `priority`.
+    pub rate_reservoir: f32,
+    /// Step size of the price update, as a share of the mean candidate value per unit of
+    /// relative overspend.
+    pub rate_eta: f32,
 }
 
 impl Default for RunOpts {
@@ -125,6 +136,8 @@ impl Default for RunOpts {
             forecast_slots: 0,
             forecast_tokens: 64,
             prefill_tail: 0,
+            rate_reservoir: 0.0,
+            rate_eta: 0.2,
         }
     }
 }
@@ -152,6 +165,8 @@ pub struct ModelStats {
     pub hot_issued: AtomicU64,
     /// Refinement reads issued by the prefill forecast (technique 5).
     pub forecast_issued: AtomicU64,
+    /// Per layer: decode candidate uses, and those that ran refined.
+    pub layer_cand: parking_lot::Mutex<Vec<(u64, u64)>>,
 }
 
 impl ModelStats {
@@ -171,6 +186,7 @@ impl ModelStats {
         ] {
             a.store(0, Relaxed);
         }
+        self.layer_cand.lock().clear();
     }
 }
 
@@ -215,6 +231,11 @@ struct PassCtx {
     usage: Vec<HashMap<u32, f32>>,
     /// (candidate uses, refined candidate uses) per session in this pass
     cand: Vec<(u64, u64)>,
+    /// rate control: the value a read must reach to be queued (0 when off)
+    price: f64,
+    /// rate control: sum and count of candidate values in this pass
+    vsum: f64,
+    vcnt: u64,
 }
 
 /// One token's use of an expert: (token index in the batch, gate weight, rank among that
@@ -233,6 +254,9 @@ pub struct Model {
     dense: AlignedBuf,
     /// Expert planes: base in RAM, low planes read from SSD into a bounded cache.
     pub store: ExpertStore,
+    /// Decoder layers this model holds: all of them, or one pipeline stage's contiguous shard
+    /// (see [`Model::load_layers`] and `stage.rs`).
+    pub layers: std::ops::Range<usize>,
     inv_freq: Vec<f32>,
     /// Refinement counters.
     pub stats: ModelStats,
@@ -243,6 +267,8 @@ pub struct Model {
     pub offload: Option<Box<dyn DenseOffload>>,
     /// per-expert error scores from `profile.bin`, if the pack has one
     pub profile: Option<Profile>,
+    /// rate-control state carried between decode passes (`RunOpts::rate_reservoir`)
+    pub rate: parking_lot::Mutex<RateState>,
     /// experts on the GPU (see gpu/mod.rs)
     #[cfg(feature = "gpu-any")]
     pub gpu: Option<Box<dyn crate::experts_gpu::ExpertGpu>>,
@@ -250,6 +276,58 @@ pub struct Model {
     /// CPU at the same time
     #[cfg(feature = "gpu-any")]
     pub gpu_share: f32,
+}
+
+/// Rate control state, carried from one decode pass to the next (`RunOpts::rate_reservoir`).
+///
+/// Tidal's per-token budget used to be spent first-come in layer order, and bytes a token did
+/// not spend were lost. Early layers took most of it: on OLMoE (top-2, 300 MB cache, 25 MB per
+/// token) layer 5 ran 91% of its candidates refined and layer 15 only 47%. Video encoders solve
+/// the same problem (a bit budget over frames of uneven difficulty) with a bit reservoir and a
+/// Lagrangian price (lambda-domain rate control, Li et al., IEEE TIP 2014; JPEG2000's PCRD-opt,
+/// Taubman 2000), and ad budget pacing with one dual price over many auctions (Balseiro, Lu and
+/// Mirrokni, ICML 2020). Here: a pass may spend its own budget plus the reservoir; a read is
+/// queued only if its value is at least `lambda`; afterwards `lambda` moves by a dual step
+/// against the overspend and whatever was left (capped) becomes the next reservoir.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RateState {
+    /// Price per read: the least value (gate^2 x error score) a read must have to be queued.
+    pub lambda: f64,
+    /// Unspent bytes carried into the next decode pass.
+    pub reservoir: usize,
+    /// Running mean of candidate values, the scale of `lambda`'s steps.
+    pub vscale: f64,
+}
+
+impl RateState {
+    /// Bytes a pass whose own budget is `base` may queue.
+    pub fn allowance(&self, base: usize) -> usize {
+        base + self.reservoir
+    }
+
+    /// Fold in a finished pass: it was allowed `allowed` bytes (from [`Self::allowance`]) and
+    /// left `left` unspent; `mean_value` is the mean value of its refinement candidates.
+    pub fn update(
+        &mut self,
+        base: usize,
+        allowed: usize,
+        left: usize,
+        mean_value: Option<f64>,
+        eta: f64,
+        reservoir_tokens: f64,
+    ) {
+        if let Some(m) = mean_value {
+            self.vscale = if self.vscale == 0.0 {
+                m
+            } else {
+                0.95 * self.vscale + 0.05 * m
+            };
+        }
+        let b = base.max(1) as f64;
+        let over = (allowed.saturating_sub(left) as f64 - b) / b;
+        self.lambda = (self.lambda + eta * self.vscale * over).max(0.0);
+        self.reservoir = left.min((reservoir_tokens * b) as usize);
+    }
 }
 
 /// One expert's feed-forward, `down(silu(gate x) * up x)`, for `m` token vectors `x` (`[m,
@@ -318,31 +396,53 @@ impl Model {
     /// Load the pack in `dir`: read `dense.bin` and the base planes into RAM and start the
     /// refinement cache (`cache_bytes`) with `readers` SSD reader threads.
     pub fn load(dir: &Path, cache_bytes: usize, readers: usize, direct: bool) -> Result<Self> {
+        Self::load_layers(dir, None, cache_bytes, readers, direct)
+    }
+
+    /// Like [`Model::load`], but holding only decoder layers `layers` (a pipeline stage): only
+    /// their dense tensors and base planes are read, plus the embedding table on the first
+    /// stage and the final norm and head on the last. `None` loads every layer.
+    pub fn load_layers(
+        dir: &Path,
+        layers: Option<std::ops::Range<usize>>,
+        cache_bytes: usize,
+        readers: usize,
+        direct: bool,
+    ) -> Result<Self> {
         let meta = PackMeta::load(dir)?;
         let cfg = meta.config.clone();
-        let mut dense = AlignedBuf::new(meta.dense_bytes);
-        std::fs::File::open(dir.join("dense.bin"))
-            .context("open dense.bin")?
-            .read_exact(&mut dense.as_mut_slice()[..meta.dense_bytes])
-            .context("read dense.bin")?;
-        let store = ExpertStore::open(dir, &meta, cache_bytes, readers, direct)?;
+        let layers = layers.unwrap_or(0..cfg.layers);
+        let store =
+            ExpertStore::open_layers(dir, &meta, layers.clone(), cache_bytes, readers, direct)?;
+        let (dense, names) = if layers == (0..cfg.layers) {
+            let mut dense = AlignedBuf::new(meta.dense_bytes);
+            std::fs::File::open(dir.join("dense.bin"))
+                .context("open dense.bin")?
+                .read_exact(&mut dense.as_mut_slice()[..meta.dense_bytes])
+                .context("read dense.bin")?;
+            let names = meta
+                .dense
+                .iter()
+                .map(|(k, r)| (k.clone(), (r.offset, r.bytes, r.rows, r.cols, r.dtype)))
+                .collect();
+            (dense, names)
+        } else {
+            load_dense_shard(dir, &meta, &layers)?
+        };
         let profile = Profile::load(dir, &cfg)?;
         let hd = cfg.head_dim;
         let inv_freq = (0..hd / 2)
             .map(|i| 1.0 / cfg.rope_theta.powf(2.0 * i as f32 / hd as f32))
-            .collect();
-        let names = meta
-            .dense
-            .iter()
-            .map(|(k, r)| (k.clone(), (r.offset, r.bytes, r.rows, r.cols, r.dtype)))
             .collect();
         Ok(Self {
             cfg,
             meta,
             dense,
             store,
+            layers,
             inv_freq,
             stats: ModelStats::default(),
+            rate: parking_lot::Mutex::new(RateState::default()),
             names,
             prefix: None,
             offload: None,
@@ -360,6 +460,10 @@ impl Model {
     /// Returns a description of the device.
     #[cfg(feature = "gpu-any")]
     pub fn enable_gpu(&mut self, backend: &str, slots: usize) -> Result<String> {
+        anyhow::ensure!(
+            self.layers == (0..self.cfg.layers),
+            "the GPU backend runs whole models only, not a pipeline stage"
+        );
         let c = &self.cfg;
         let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
         let shape = crate::experts_gpu::Shape {
@@ -440,7 +544,7 @@ impl Model {
 
     /// Bytes of dense weights held in RAM.
     pub fn dense_bytes(&self) -> usize {
-        self.meta.dense_bytes
+        self.dense.as_slice().len().min(self.meta.dense_bytes)
     }
 
     fn rec(&self, name: &str) -> DenseRec {
@@ -594,7 +698,7 @@ impl Model {
     /// An empty session with a KV cache in format `kv`.
     pub fn new_session(&self, kv: KvMode) -> Session {
         Session {
-            kv: KvCache::new(kv, self.cfg.layers, self.cfg.kv_dim(), self.cfg.head_dim),
+            kv: KvCache::new(kv, self.layers.len(), self.cfg.kv_dim(), self.cfg.head_dim),
             tokens: Vec::new(),
             cand_uses: 0,
             cand_refined: 0,
@@ -673,13 +777,23 @@ impl Model {
             v
         };
 
+        // value of refining expert e at gate w; rate control prices reads by it
+        let value = |l: usize, e: usize, w: f32| -> f64 {
+            let s = match (&self.profile, by_profile) {
+                (Some(p), true) => p.score(l, e),
+                _ => 1.0,
+            };
+            (w * w * s) as f64
+        };
+
         // lookahead: queue refinements for the predicted top-R experts of the next layer
-        if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {
+        if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < self.layers.end {
             let pred = self.route(l + 1, x, n);
             for (t, p) in pred.iter().enumerate() {
                 let b = pc.bucket[t];
-                for &(e, _) in order(l + 1, p).iter().take(opts.refine_top) {
+                for &(e, w) in order(l + 1, p).iter().take(opts.refine_top) {
                     if pc.budget[b] >= rec
+                        && value(l + 1, e, w) >= pc.price
                         && self.store.state(l + 1, e) == 0
                         && self.store.request(l + 1, e)
                     {
@@ -719,6 +833,13 @@ impl Model {
                 // either; use what is cached, queue the rest within the budget)
                 let best_rank = uses.iter().map(|u| u.2).min().unwrap();
                 if best_rank < opts.refine_top {
+                    let v = uses
+                        .iter()
+                        .filter(|u| u.2 < opts.refine_top)
+                        .map(|u| value(l, e, u.1))
+                        .fold(0.0, f64::max);
+                    pc.vsum += v;
+                    pc.vcnt += 1;
                     match self.store.try_low(l, e) {
                         Some(b) => Some(b),
                         None => {
@@ -730,7 +851,8 @@ impl Model {
                                 .map(|u| pc.bucket[u.0])
                                 .max_by_key(|&b| pc.budget[b]);
                             if let Some(b) = b {
-                                if pc.budget[b] >= rec && self.store.request(l, e) {
+                                if pc.budget[b] >= rec && v >= pc.price && self.store.request(l, e)
+                                {
                                     pc.budget[b] -= rec;
                                     self.stats.issued.fetch_add(1, Relaxed);
                                 }
@@ -753,6 +875,16 @@ impl Model {
                     self.stats.all_refined.fetch_add(k, Relaxed);
                 }
                 let c = uses.iter().filter(|u| u.2 < opts.refine_top).count() as u64;
+                if c > 0 {
+                    let mut lc = self.stats.layer_cand.lock();
+                    if lc.len() < cfg.layers {
+                        lc.resize(cfg.layers, (0, 0));
+                    }
+                    lc[l].0 += c;
+                    if low.is_some() {
+                        lc[l].1 += c;
+                    }
+                }
                 self.stats.cand_uses.fetch_add(c, Relaxed);
                 if low.is_some() {
                     self.stats.cand_refined.fetch_add(c, Relaxed);
@@ -1014,6 +1146,31 @@ impl Model {
         all_logits: bool,
         force_prefill: bool,
     ) -> Vec<Vec<f32>> {
+        match self.forward_stage(sessions, toks, None, opts, all_logits, force_prefill) {
+            StageOut::Logits(v) => v,
+            StageOut::Hidden(_) => panic!(
+                "this model holds layers {}..{} of {}; run it through forward_stage",
+                self.layers.start, self.layers.end, self.cfg.layers
+            ),
+        }
+    }
+
+    /// [`Model::forward_batch`] for one pipeline stage. `input` is the hidden state entering
+    /// this stage's first layer (`[toks.len(), hidden]`), or `None` on the first stage, which
+    /// embeds the tokens. A stage that ends before the last layer returns the hidden state
+    /// leaving it; the last stage returns logits. Each stage keeps the KV of its own layers in
+    /// its sessions, so only `hidden` floats per token cross a stage boundary. `force_prefill`
+    /// applies the prefill precision policy even to one token per session, as
+    /// [`Model::prefill_batch`] does.
+    pub fn forward_stage(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        input: Option<&[f32]>,
+        opts: &RunOpts,
+        all_logits: bool,
+        force_prefill: bool,
+    ) -> StageOut {
         let cfg = &self.cfg;
         let n = toks.len();
         let ns = sessions.len();
@@ -1036,6 +1193,17 @@ impl Model {
             opts.budget_bytes
         };
         let sess_of: Vec<usize> = toks.iter().map(|t| t.0).collect();
+        // rate control: the pooled decode budget plus the reservoir, and this pass's price
+        let rate_on = decode
+            && opts.decode == Precision::Tidal
+            && opts.rate_reservoir > 0.0
+            && opts.priority.len() < ns;
+        let (total, price) = if rate_on {
+            let r = self.rate.lock();
+            (r.allowance(total), r.lambda)
+        } else {
+            (total, 0.0)
+        };
         let mut pc = if opts.priority.len() >= ns && decode {
             // technique 6: split the batch's budget by the weights of the sessions in it
             let active: Vec<bool> = count.iter().map(|&c| c > 0).collect();
@@ -1047,6 +1215,9 @@ impl Model {
                 sess: sess_of,
                 usage: vec![HashMap::new(); ns],
                 cand: vec![(0, 0); ns],
+                price: 0.0,
+                vsum: 0.0,
+                vcnt: 0,
             }
         } else {
             PassCtx {
@@ -1055,6 +1226,9 @@ impl Model {
                 sess: sess_of,
                 usage: vec![HashMap::new(); ns],
                 cand: vec![(0, 0); ns],
+                price,
+                vsum: 0.0,
+                vcnt: 0,
             }
         };
         if decode {
@@ -1062,11 +1236,26 @@ impl Model {
         } else {
             self.stats.prefill_tokens.fetch_add(n as u64, Relaxed);
         }
-        let mut hs = vec![0f32; n * hdim];
-        for (i, &(_, t)) in toks.iter().enumerate() {
-            self.embed(t, &mut hs[i * hdim..(i + 1) * hdim]);
-        }
-        for l in 0..cfg.layers {
+        let mut hs = match input {
+            Some(x) => {
+                assert_eq!(x.len(), n * hdim, "stage input must be [tokens, hidden]");
+                x.to_vec()
+            }
+            None => {
+                assert_eq!(
+                    self.layers.start, 0,
+                    "a later stage needs its input hidden state"
+                );
+                let mut hs = vec![0f32; n * hdim];
+                for (i, &(_, t)) in toks.iter().enumerate() {
+                    self.embed(t, &mut hs[i * hdim..(i + 1) * hdim]);
+                }
+                hs
+            }
+        };
+        let l0 = self.layers.start;
+        for l in self.layers.clone() {
+            let kl = l - l0;
             let mut x = hs.clone();
             let an = self.vecf(&format!("l{l}.attn_norm"));
             norm_rows(&mut x, hdim, an, cfg.rms_eps);
@@ -1110,13 +1299,13 @@ impl Model {
                 self.rope(&mut k[i * kvd..(i + 1) * kvd], cfg.kv_heads, pos[i]);
                 sessions[s]
                     .kv
-                    .push(l, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
+                    .push(kl, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
             }
             let mut att = vec![0f32; n * qd];
             for i in 0..n {
                 let s = toks[i].0;
                 sessions[s].kv.attend(
-                    l,
+                    kl,
                     &q[i * qd..(i + 1) * qd],
                     cfg.heads,
                     pos[i] + 1,
@@ -1173,7 +1362,20 @@ impl Model {
                 }
             }
         }
-        let left: usize = pc.budget.iter().sum();
+        let mut left: usize = pc.budget.iter().sum();
+        if rate_on {
+            let mean = (pc.vcnt > 0).then(|| pc.vsum / pc.vcnt as f64);
+            self.rate.lock().update(
+                opts.budget_bytes * n,
+                total,
+                left,
+                mean,
+                opts.rate_eta as f64,
+                opts.rate_reservoir as f64,
+            );
+            // the leftover is carried in the reservoir, so it is not spent on hot experts too
+            left = 0;
+        }
         if opts.decode == Precision::Tidal && opts.prefetch_hot {
             for (l, e) in self.store.hot_missing(left / self.store.low_rec.max(1)) {
                 if self.store.request_if_heavier(l, e) {
@@ -1194,6 +1396,9 @@ impl Model {
                 let Session { kv, tokens, .. } = &mut **s;
                 p.publish(kv, tokens);
             }
+        }
+        if self.layers.end < cfg.layers {
+            return StageOut::Hidden(hs);
         }
         let fin = self.vecf("norm");
         // rows to produce logits for, grouped by session
@@ -1226,7 +1431,7 @@ impl Model {
         for (k, &(s, _)) in rows.iter().enumerate() {
             out[s].extend_from_slice(&lg[k * vsz..(k + 1) * vsz]);
         }
-        out
+        StageOut::Logits(out)
     }
 }
 
@@ -1279,6 +1484,58 @@ pub fn split_shares(w: &[f64], active: &[bool], floor: f64) -> Vec<f64> {
     }
 }
 
+/// What [`Model::forward_stage`] returns.
+pub enum StageOut {
+    /// The hidden state leaving a stage that is not the last, `[tokens, hidden]`.
+    Hidden(Vec<f32>),
+    /// The last stage's logits, per session, as [`Model::forward_batch`] returns them.
+    Logits(Vec<Vec<f32>>),
+}
+
+/// Read only the dense tensors a stage holding `layers` uses into a compact buffer, and
+/// return it with the tensor index rebased onto it.
+fn load_dense_shard(
+    dir: &Path,
+    meta: &PackMeta,
+    layers: &std::ops::Range<usize>,
+) -> Result<(AlignedBuf, BTreeMap<String, DenseRec>)> {
+    use std::io::{Seek, SeekFrom};
+    let last = layers.end == meta.config.layers;
+    let tied = !meta.dense.contains_key("lm_head");
+    let wanted = |name: &str| -> bool {
+        // per-layer tensors are named `l{layer}.{what}`
+        let layer = name
+            .strip_prefix('l')
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(d, _)| d.parse::<usize>().ok());
+        match (layer, name) {
+            (Some(l), _) => layers.contains(&l),
+            (None, "embed") => layers.start == 0 || (last && tied),
+            (None, "norm" | "lm_head") => last,
+            _ => false,
+        }
+    };
+    let keep: Vec<(&String, &crate::pack::TensorRec)> =
+        meta.dense.iter().filter(|(k, _)| wanted(k)).collect();
+    // offsets stay multiples of 64, as `mat` relies on
+    let mut at = 0usize;
+    let mut placed = Vec::with_capacity(keep.len());
+    for (_, r) in &keep {
+        placed.push(at);
+        at += r.bytes.div_ceil(64) * 64;
+    }
+    let mut dense = AlignedBuf::new(at.max(64));
+    let mut f = std::fs::File::open(dir.join("dense.bin")).context("open dense.bin")?;
+    let mut names = BTreeMap::new();
+    for ((k, r), &off) in keep.iter().zip(&placed) {
+        f.seek(SeekFrom::Start(r.offset as u64))?;
+        f.read_exact(&mut dense.as_mut_slice()[off..off + r.bytes])
+            .with_context(|| format!("read {k} from dense.bin"))?;
+        names.insert((*k).clone(), (off, r.bytes, r.rows, r.cols, r.dtype));
+    }
+    Ok((dense, names))
+}
+
 /// Index of the largest value (the first one on ties).
 pub fn argmax(v: &[f32]) -> u32 {
     let mut b = 0;
@@ -1326,6 +1583,28 @@ mod tests {
         assert!(logprob(&l, 3).abs() < 1e-9);
         let u = [0.5f32; 8];
         assert!((logprob(&u, 2) + (8f64).ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rate_state_tracks_the_budget() {
+        let mut r = RateState::default();
+        assert_eq!(r.allowance(100), 100);
+        // a pass that left 40 of 100: price stays at 0, 40 carried
+        r.update(100, 100, 40, Some(2.0), 0.5, 3.0);
+        assert_eq!((r.lambda, r.reservoir, r.vscale), (0.0, 40, 2.0));
+        assert_eq!(r.allowance(100), 140);
+        // spending 140 of a 100 budget raises the price by eta * vscale * 0.4
+        r.update(100, 140, 0, Some(2.0), 0.5, 3.0);
+        assert!((r.lambda - 0.4).abs() < 1e-9, "{}", r.lambda);
+        assert_eq!(r.reservoir, 0);
+        // the reservoir is capped at reservoir_tokens budgets
+        r.update(100, 100, 100, None, 0.5, 0.5);
+        assert_eq!(r.reservoir, 50);
+        // underspending lowers the price, never below 0
+        for _ in 0..10 {
+            r.update(100, 100, 100, None, 0.5, 0.5);
+        }
+        assert_eq!(r.lambda, 0.0);
     }
 
     #[test]

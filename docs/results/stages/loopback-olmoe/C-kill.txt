@@ -1,0 +1,1 @@
+killed driver after 26 journaled tokens, 2 tool actions

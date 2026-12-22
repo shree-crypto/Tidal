@@ -408,6 +408,22 @@ impl KvCache {
     /// Returns the bytes written. File layout: len (u64), then per layer K and per layer V,
     /// each as a byte count (u64) followed by the bytes.
     pub fn spill(&mut self, path: &Path) -> Result<usize> {
+        let n = self.write_snapshot(path, false)?;
+        for s in self.k.iter_mut().chain(self.v.iter_mut()) {
+            *s = Pages::default();
+        }
+        Ok(n)
+    }
+
+    /// Write the private part of the cache to a file in [`KvCache::spill`]'s layout, keeping it
+    /// in RAM (a checkpoint). Returns the bytes written.
+    pub fn snapshot(&self, path: &Path) -> Result<usize> {
+        self.write_snapshot(path, true)
+    }
+
+    /// `durable`: sync the file to disk before returning (checkpoints must survive a crash; a
+    /// spill only has to outlive the pause).
+    fn write_snapshot(&self, path: &Path, durable: bool) -> Result<usize> {
         let mut f = std::io::BufWriter::new(
             open_snapshot(path, true)
                 .with_context(|| format!("create KV snapshot {}", path.display()))?,
@@ -421,14 +437,15 @@ impl KvCache {
             }
             n += s.len;
         }
-        f.flush()?;
-        for s in self.k.iter_mut().chain(self.v.iter_mut()) {
-            *s = Pages::default();
+        let f = f.into_inner().map_err(|e| e.into_error())?;
+        if durable {
+            f.sync_all()
+                .with_context(|| format!("sync KV snapshot {}", path.display()))?;
         }
         Ok(n)
     }
 
-    /// Read back a snapshot written by [`KvCache::spill`]. Returns the bytes restored.
+    /// Read back a snapshot written by [`KvCache::spill`] or [`KvCache::snapshot`]. Returns the bytes restored.
     pub fn restore(&mut self, path: &Path) -> Result<usize> {
         let file = open_snapshot(path, false)
             .with_context(|| format!("open KV snapshot {}", path.display()))?;
