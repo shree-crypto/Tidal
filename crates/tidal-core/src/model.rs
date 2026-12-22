@@ -19,7 +19,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How experts run: base plane only, always refined, or refined within a budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1092,21 +1092,22 @@ impl Model {
                     p.2 = self.store.fetch_blocking(l, p.0);
                     count_blocking(&p.1, p.2.is_some());
                 }
-            } else if round == 1 {
-                (now, todo) = now.into_iter().partition(|&i| {
-                    let (e, uses, low) = &plan[i];
-                    low.is_some() || !may_late(uses) || self.store.state(l, *e) != 1
-                });
-                if now.is_empty() {
-                    std::mem::swap(&mut now, &mut todo);
-                }
             } else {
-                let until = std::time::Instant::now() + wait;
-                for &i in &now {
-                    let p = &mut plan[i];
-                    p.2 = self.store.wait_low(l, p.0, until);
-                    if p.2.is_some() {
-                        late.push(p.1.clone());
+                if round == 1 {
+                    (now, todo) = now.into_iter().partition(|&i| {
+                        let (e, uses, low) = &plan[i];
+                        low.is_some() || !may_late(uses) || self.store.state(l, *e) == 0
+                    });
+                }
+                if round == 2 || now.is_empty() {
+                    now.append(&mut todo);
+                    let until = Instant::now() + wait;
+                    for &i in &now {
+                        let p = &mut plan[i];
+                        p.2 = self.store.wait_low(l, p.0, until);
+                        if p.2.is_some() {
+                            late.push(p.1.clone());
+                        }
                     }
                 }
             }
