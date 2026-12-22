@@ -1,0 +1,27 @@
+name: kit-lookup-test
+on: push
+permissions:
+  contents: read
+jobs:
+  lookup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "PowerShell $($PSVersionTable.PSVersion)"
+          $latest = Invoke-RestMethod 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest' -Headers @{ 'User-Agent'='tidal-kit' }
+          "releases/latest: $($latest.tag_name): $($latest.assets.name -join ', ')"
+          $t = Get-Content tools\laptop-kit\tidal-laptop.ps1
+          $a = ($t | Select-String -SimpleMatch '$rels = Invoke').LineNumber
+          $b = ($t | Select-String -SimpleMatch '$vk = $rel.assets').LineNumber
+          $code = $t[($a-1)..($b-1)] | Where-Object { $_ -match '^  (\$rels|\$rel|if\(!\$rel|\$asset|\$vk) ?' }
+          $code
+          Invoke-Expression ($code -join "`n")
+          "picked $($rel.tag_name): $($asset.name), $($vk.name)"
+          curl.exe -L -s -S -o a.zip $asset.browser_download_url
+          Expand-Archive a.zip -DestinationPath x
+          (Get-ChildItem x -Recurse -Filter llama-bench.exe).FullName
+          $rels = @([pscustomobject]@{ tag_name='v9'; assets=@() })
+          try { Invoke-Expression (($code | Select-Object -Skip 1) -join "`n"); throw 'no error' } catch { "empty list: $_" }
