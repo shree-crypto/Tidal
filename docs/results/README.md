@@ -23,6 +23,7 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `six_tail.jsonl` | Tail prefill perplexity |
 | `six_floor.jsonl`, `six_floor_nossd.jsonl` | Sensitivity floor, with and without SSD reads |
 | `six_power.jsonl` | Power- and heat-aware budget with faked readings |
+| `six_au_prio.jsonl`, `six_au_resume.jsonl`, `six_au_fc.jsonl` | Audit follow-up: starvation cap, missed and overlapping returns, forecast vs LRU, mass and lookahead |
 | `six_recheck.jsonl` | Six techniques: priority, forecast and restore rechecked on the PagedMoE defaults |
 | `missed/` | Three techniques from the December 22 paper sweep, tried and dropped (`ppl.jsonl`, `ppl.sh`) |
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
