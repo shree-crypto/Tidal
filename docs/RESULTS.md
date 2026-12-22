@@ -536,6 +536,75 @@ higher perplexity and a speed gain that is within this VM's run-to-run spread (9
 the same setting). Not kept; it may be worth a speed check on a laptop where expert compute, not
 the SSD, sets the token rate.
 
+## Six techniques: audit follow-up (December 22)
+
+Test criteria from the Tidal feature audit, on the PagedMoE defaults, same VM and pack. One run
+per row unless a count is given. Raw: `docs/results/six_au_*.jsonl`.
+
+**Starvation cap for agent priority** (`--priority-floor`, batched, `--force-text`, 192 tokens per
+agent; the first two rows are from the recheck above):
+
+| Setting | SSD MB/token | Top-2 refined, agents 0/1/2/3 | Perplexity, agents 0/1/2/3 | Mean |
+|---|---:|---|---|---:|
+| shared budget | 22.1 | 83 / 79 / 78 / 80 | 16.3 / 27.9 / 19.6 / 23.4 | 21.36 |
+| priority, no floor | 16.0 | 88 / 60 / 65 / 74 | 15.5 / 28.9 / 20.1 / 23.5 | 21.44 |
+| priority, floor 0.5 | 17.5 | 88 / 65 / 67 / 76 | 15.8 / 29.2 / 19.5 / 23.4 | 21.42 |
+| priority, floor 0.8 | 20.0 | 87 / 74 / 73 / 78 | 15.6 / 28.6 / 19.4 / 23.8 | **21.33** |
+
+A floor of 0.8 keeps every background agent at 73% or more, gives the best mean perplexity and
+still reads 10% less than the shared budget. The total budget is the same in every row, so
+device-wide SSD load never exceeds the shared-budget case.
+
+**Early, late and overlapping tool returns** (4 agents, 96 tokens, 64-token tool results, pauses of
+12 steps that end up to 6 steps early or late, means of 2 or 3 runs; "together" is `--pause-sync
+on`). "Resume wait" is the time from the tool's return until the agent can decode, before the
+tool-result prefill (about 3.7 s here):
+
+| Returns | Setting | Resume wait | Top-2 refined | SSD MB/token | Average cache |
+|---|---|---:|---:|---:|---:|
+| staggered | no lending | 0 | 71.9% | 125.3 | 366 MB |
+| staggered | lending, fixed guard (default) | 6.8 ms | 79.4% | 120.6 | 520 MB |
+| staggered | + KV restored 2 steps early | 1.2 ms | 77.3% | 121.2 | 481 MB |
+| staggered | + KV early + working-set restore | 1.3 ms | **80.9%** | **112.0** | 481 MB |
+| together | no lending | 0 | 70.9% | 115.4 | 366 MB |
+| together | lending, fixed guard | 6.2 ms | 79.3% | 110.2 | 533 MB |
+| together | + KV restored 2 steps early | 0.65 ms | 77.9% | 111.4 | 496 MB |
+| together | + KV early + working-set restore | 0.71 ms | **81.7%** | **103.7** | 496 MB |
+
+Restoring the KV ahead of the expected return cuts the resume wait by 80–90% for the returns that
+were not early (24 of 31 staggered, 22 of 28 together; early returns still wait), at the cost of
+about 2 points of refined share because lending ends sooner. Adding the working-set restore wins
+the share back and cuts SSD reads 7%. The waits are milliseconds here because the KV snapshots
+(about 30 MB) are read from a fast cloud disk and the page cache; on a laptop SSD with long
+contexts they are larger. Decode speed did not change (12.7–13.9 tok/s, within run-to-run noise).
+
+**Prefill forecast against LRU, gate mass and lookahead** (tool output, 48 tokens, same RAM):
+
+| Setting | Top-2 refined | SSD MB/token (decode only) |
+|---|---:|---:|
+| LRU, no lookahead | 61.0% | 115.2 (16.9) |
+| forecast 96, no lookahead | 67.0% | 104.8 (16.2) |
+| LRU + lookahead (default) | 77.5% | 116.4 (18.8) |
+| forecast 96 + lookahead | 82.4% | 107.5 (18.5) |
+| gate mass + lookahead | 77.6% | **92.3** (22.1) |
+| LRU + lookahead, 35 MB/token budget | **84.7%** | 119.4 (21.1) |
+
+Forecast adds about 5–6 points of refined share over its baseline, with or without lookahead,
+and reads less in total. Lookahead does more than forecast. Gate mass matches LRU's share here and
+reads 21% less, though on perplexity it was worse than LRU (APRO section above). A higher budget
+buys more share for more reads. Per-session isolation: forecasts are tracked per session
+(`Session::mass`), but protection is per expert record, so a record two agents forecast is kept
+once; there is no per-session RAM quota.
+
+**Crash fix found along the way:** exact prefill sorted experts by whether their planes were in
+RAM while reads were still landing, so a key could change mid-sort and Rust's sort panicked
+(two bench runs died this way). The key is now read once per expert (`sort_by_cached_key`).
+
+**Power budget:** hysteresis (`--ssd-temp-hysteresis`, default 2 °C) is covered by a unit test
+(readings hovering within 2 °C of the peak change the scale 0 times with it, 5 times without).
+Joules per token comes from Linux RAPL counters when they exist; the VM has none, so energy per
+task is still unmeasured.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
