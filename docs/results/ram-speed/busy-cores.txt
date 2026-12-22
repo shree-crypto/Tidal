@@ -1,0 +1,10 @@
+OLMoE-1B-7B, 4-bit, one agent, everything in RAM, 4 vCPU VM, December 22, 2026 (UTC).
+Tidal: rambench PACK THREADS 8 32 5 (tok/s). main = 53fd736, pool = regions end when their chunks are done,
+yield = pool + yielding while waiting (this change). llama.cpp: llama-bench -p 0 -n 16 -r 3 (mean).
+"load N": N Python loops running at the same time.
+
+load 0 threads 4  main 39.4 43.5 44.8   pool 39.9 39.9   yield 45.0 41.5 46.6   llama.cpp 20.6 23.0
+load 0 threads 8  main 17.8 19.5        pool 28.5 27.2 30.5   yield 42.2        llama.cpp 11.2 10.5
+load 2 threads 4  main 11.7 12.4 14.1   pool 19.9 19.6 20.1   yield 26.0 25.7   llama.cpp 1.1 0.8
+load 2 threads 8  main did not finish 5 x 32 tokens in 60 s   yield 27.6        llama.cpp 8.8 9.7
+four agents at once: load 2 threads 4 main 25.2, yield 45.0; load 0 threads 4 main 76.4 84.4, yield 75.4 87.3

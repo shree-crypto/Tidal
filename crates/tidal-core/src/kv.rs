@@ -1189,6 +1189,51 @@ mod tests {
         std::fs::remove_file(&dir).ok();
     }
 
+    /// Looking one record up among a thousand similar ones: every key is a shared part, with two
+    /// dimensions far larger than the rest as models that normalise their keys have, plus a small
+    /// part of its own. The default cache must find the record as surely as exact KV does. With
+    /// 4-bit keys it does not, which perplexity on ordinary text hardly shows.
+    #[test]
+    fn default_kv_finds_one_record_among_a_thousand() {
+        let (hd, n) = (64, 1000);
+        let mut s = 11u32;
+        let mut r = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let own: Vec<f32> = (0..n * hd).map(|_| r()).collect();
+        let key = |t: usize| -> Vec<f32> {
+            let mut k = own[t * hd..(t + 1) * hd].to_vec();
+            (k[3], k[40]) = (12.0, -9.0);
+            k
+        };
+        let odds = |mode: KvMode, at: usize| -> f32 {
+            let mut c = KvCache::new(mode, 1, hd, hd);
+            for t in 0..n {
+                c.push(0, &key(t), &vec![(t == at) as u32 as f32; hd]);
+            }
+            let mut q = key(at);
+            (q[3], q[40]) = (0.0, 0.0);
+            q.iter_mut().for_each(|x| *x *= 16.0);
+            let mut o = vec![0f32; hd];
+            c.attend(0, &q, 1, n, &mut o);
+            o[0]
+        };
+        let worst = |mode| {
+            (0..20).fold(0f32, |w, i| {
+                let at = i * 49 + 7;
+                w.max((odds(KvMode::F32, at).ln() - odds(mode, at).ln()).abs())
+            })
+        };
+        let (k8, q4) = (worst(KvMode::K8V4), worst(KvMode::Q4));
+        eprintln!("{} {k8} {q4}", odds(KvMode::F32, 7));
+        assert!(k8 < 0.1, "8-bit keys change the odds by e^{k8}");
+        assert!(
+            q4 > 5.0 * k8,
+            "this test no longer tells the formats apart: {q4}"
+        );
+    }
+
     #[test]
     fn attention_does_not_overflow_an_unnormalized_value_sum() {
         let mut cache = KvCache::new(KvMode::F32, 1, KG, KG);
