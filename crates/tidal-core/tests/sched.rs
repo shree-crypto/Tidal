@@ -266,3 +266,35 @@ fn kv_prefetch_ends_lending_early_and_resume_has_nothing_left() {
     assert_eq!(e.stats.kv_prefetches, 1);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn used_kv_accounting_gives_the_cache_unused_kv_and_applies_backpressure() {
+    let (root, mut e) = engine("sched-used", false, 0.25);
+    let reserved = e.cache_capacity();
+    e.kv_used = true;
+    let empty = e.cache_capacity();
+    // short sessions hold one page each instead of the full --ctx reservation
+    assert!(empty > reserved, "{empty} > {reserved}");
+    let prompt: Vec<u32> = (0..20).map(|i| i * 3).collect();
+    assert!(e.reserve_for(0, prompt.len()));
+    {
+        let Engine { model, agents, .. } = &mut e;
+        model.forward(&mut agents[0].sess, &prompt, &opts(), false);
+    }
+    e.rebalance();
+    let grown = e.cache_capacity();
+    assert!(grown < empty, "the cache shrinks as a session grows");
+    assert_eq!(
+        e.model.store.capacity() / e.model.store.low_rec,
+        grown / e.model.store.low_rec
+    );
+    // agent 0's KV is charged in whole pages: bytes() is exactly what is charged without headroom
+    let held = e.agents[0].sess.kv.bytes();
+    assert_eq!(held, e.agents[0].sess.kv.bytes_with(0));
+    assert_eq!(held % e.agents[0].sess.kv.bytes_per_token(), 0);
+    // backpressure: a tool result far larger than the budget is refused and changes nothing
+    let cap = e.model.store.capacity();
+    assert!(!e.reserve_for(1, 1 << 20));
+    assert_eq!(e.model.store.capacity(), cap);
+    std::fs::remove_dir_all(root).ok();
+}
