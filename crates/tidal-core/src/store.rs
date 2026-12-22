@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Expert store: base planes pinned in RAM, low (refinement) planes read from SSD into a bounded
+//! cache by background reader threads. Callers never wait for a read in decode: they ask whether a
+//! refinement is ready, and if not they may queue one (subject to the per-token budget) and carry
+//! on with the base plane. Prefill can fetch blocking.
+//!
+//! The cache capacity can change at run time (memory lending): shrinking evicts least recently
+//! used entries; entries still loading are dropped when their read completes.
+
+use crate::dio::{AlignedBuf, DirectFile};
+use crate::pack::PackMeta;
+use anyhow::{Context, Result};
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use parking_lot::{Condvar, Mutex};
+use seismic_io::{CachePolicy, Reader, Want};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub struct StoreStats {
+    pub reads: AtomicU64,
+    pub bytes_read: AtomicU64,
+    pub read_ns: AtomicU64,
+    pub blocking_fetches: AtomicU64,
+    pub evictions: AtomicU64,
+    pub dropped_loads: AtomicU64,
+}
+
+/// Where low-plane reads go: magnitude's read engine (seismic-io: io_uring on Linux, overlapped
+/// unbuffered ReadFile on Windows, deadline-ordered queue) or Tidal's own direct reader.
+pub enum Backend {
+    Magnitude(Reader),
+    Direct(DirectFile),
+    #[cfg(all(feature = "hf3fs", target_os = "linux"))]
+    Hf3fs(crate::hf3fs::Reader),
+}
+
+impl Backend {
+    fn read(&self, buf: &mut [u8], off: u64, urgent: bool) -> anyhow::Result<()> {
+        match self {
+            Backend::Magnitude(r) => {
+                // a refinement nobody waits for is read ahead; a blocking fetch is due now
+                let want = if urgent {
+                    Want::now()
+                } else {
+                    Want::undated(1.0)
+                };
+                // never read past the end of the file
+                let size = r.size();
+                let n = (size.saturating_sub(off) as usize).min(buf.len());
+                r.read_at([(off, &mut buf[..n])], want)?;
+                Ok(())
+            }
+            Backend::Direct(f) => f.read_at(buf, off),
+            #[cfg(all(feature = "hf3fs", target_os = "linux"))]
+            Backend::Hf3fs(r) => r.read_at(buf, off),
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Backend::Magnitude(_) => "magnitude seismic-io",
+            Backend::Direct(f) => {
+                if f.direct {
+                    "tidal direct"
+                } else {
+                    "tidal buffered"
+                }
+            }
+            #[cfg(all(feature = "hf3fs", target_os = "linux"))]
+            Backend::Hf3fs(_) => "3FS usrbio",
+        }
+    }
+}
+
+enum Entry {
+    Loading,
+    Ready { buf: Arc<AlignedBuf>, last: u64 },
+}
+
+struct Cache {
+    map: HashMap<u32, Entry>,
+    cap_slots: usize,
+    clock: u64,
+    free: Vec<AlignedBuf>,
+}
+
+impl Cache {
+    fn used(&self) -> usize {
+        self.map.len()
+    }
+    /// Evict least recently used ready entries until `used() < cap` (or nothing is evictable).
+    fn make_room(&mut self, want_free: usize, stats: &StoreStats) -> bool {
+        while self.used() + want_free > self.cap_slots {
+            let victim = self
+                .map
+                .iter()
+                .filter_map(|(k, e)| match e {
+                    Entry::Ready { last, buf } if Arc::strong_count(buf) == 1 => Some((*last, *k)),
+                    _ => None,
+                })
+                .min();
+            match victim {
+                Some((_, k)) => {
+                    if let Some(Entry::Ready { buf, .. }) = self.map.remove(&k) {
+                        if let Ok(b) = Arc::try_unwrap(buf) {
+                            if self.free.len() < 8 {
+                                self.free.push(b);
+                            }
+                        }
+                    }
+                    stats.evictions.fetch_add(1, Relaxed);
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+pub struct ExpertStore {
+    pub layers: usize,
+    pub experts: usize,
+    pub base_rec: usize,
+    pub low_rec: usize,
+    pub low_payload: usize,
+    base: Vec<u8>,
+    cache: Arc<(Mutex<Cache>, Condvar)>,
+    tx: Sender<(u32, bool)>,
+    pub stats: Arc<StoreStats>,
+    pub direct: bool,
+    file: Arc<Backend>,
+}
+
+impl ExpertStore {
+    pub fn open(
+        dir: &Path,
+        meta: &PackMeta,
+        cache_bytes: usize,
+        readers: usize,
+        try_direct: bool,
+    ) -> Result<Self> {
+        let magnitude_io = std::env::var("TIDAL_IO")
+            .map(|v| v != "direct" && v != "3fs")
+            .unwrap_or(true);
+        Self::open_with(dir, meta, cache_bytes, readers, try_direct, magnitude_io)
+    }
+
+    pub fn open_with(
+        dir: &Path,
+        meta: &PackMeta,
+        cache_bytes: usize,
+        readers: usize,
+        try_direct: bool,
+        magnitude_io: bool,
+    ) -> Result<Self> {
+        let cfg = &meta.config;
+        let base = std::fs::read(dir.join("base.bin")).context("read base.bin")?;
+        let want = cfg.layers * cfg.experts * meta.base_rec;
+        anyhow::ensure!(
+            base.len() == want,
+            "base.bin is {} bytes, expected {}",
+            base.len(),
+            want
+        );
+        let low = dir.join("low.bin");
+        #[cfg(all(feature = "hf3fs", target_os = "linux"))]
+        let use_3fs = std::env::var("TIDAL_IO").as_deref() == Ok("3fs");
+        #[cfg(not(all(feature = "hf3fs", target_os = "linux")))]
+        let use_3fs = false;
+        let backend = if use_3fs {
+            #[cfg(all(feature = "hf3fs", target_os = "linux"))]
+            {
+                Backend::Hf3fs(crate::hf3fs::Reader::open(&low)?)
+            }
+            #[cfg(not(all(feature = "hf3fs", target_os = "linux")))]
+            unreachable!()
+        } else if magnitude_io {
+            let policy = if try_direct {
+                CachePolicy::Uncached
+            } else {
+                CachePolicy::Cached
+            };
+            match Reader::open(&low, policy) {
+                Ok(r) => Backend::Magnitude(r),
+                Err(e) => {
+                    eprintln!("magnitude reader unavailable ({e}); using Tidal's direct reader");
+                    Backend::Direct(DirectFile::open(&low, try_direct)?)
+                }
+            }
+        } else {
+            Backend::Direct(DirectFile::open(&low, try_direct)?)
+        };
+        let direct = match &backend {
+            Backend::Magnitude(_) => try_direct,
+            Backend::Direct(f) => f.direct,
+            #[cfg(all(feature = "hf3fs", target_os = "linux"))]
+            Backend::Hf3fs(_) => true,
+        };
+        let file = Arc::new(backend);
+        let cache = Arc::new((
+            Mutex::new(Cache {
+                map: HashMap::new(),
+                cap_slots: cache_bytes / meta.low_rec,
+                clock: 0,
+                free: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let stats = Arc::new(StoreStats::default());
+        let (tx, rx): (Sender<(u32, bool)>, Receiver<(u32, bool)>) = unbounded();
+        for _ in 0..readers.max(1) {
+            let rx = rx.clone();
+            let cache = cache.clone();
+            let file = file.clone();
+            let stats = stats.clone();
+            let rec = meta.low_rec;
+            std::thread::spawn(move || {
+                while let Ok((key, urgent)) = rx.recv() {
+                    let mut buf = {
+                        let mut c = cache.0.lock();
+                        c.free.pop().unwrap_or_else(|| AlignedBuf::new(rec))
+                    };
+                    let t = std::time::Instant::now();
+                    let ok = file
+                        .read(buf.as_mut_slice(), key as u64 * rec as u64, urgent)
+                        .is_ok();
+                    stats
+                        .read_ns
+                        .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                    stats.reads.fetch_add(1, Relaxed);
+                    stats.bytes_read.fetch_add(rec as u64, Relaxed);
+                    let mut c = cache.0.lock();
+                    let still_wanted = matches!(c.map.get(&key), Some(Entry::Loading));
+                    if ok && still_wanted {
+                        c.clock += 1;
+                        let last = c.clock;
+                        c.map.insert(
+                            key,
+                            Entry::Ready {
+                                buf: Arc::new(buf),
+                                last,
+                            },
+                        );
+                    } else {
+                        if still_wanted {
+                            c.map.remove(&key);
+                        }
+                        stats.dropped_loads.fetch_add(1, Relaxed);
+                    }
+                    drop(c);
+                    cache.1.notify_all();
+                }
+            });
+        }
+        Ok(Self {
+            layers: cfg.layers,
+            experts: cfg.experts,
+            base_rec: meta.base_rec,
+            low_rec: meta.low_rec,
+            low_payload: meta.low_payload,
+            base,
+            cache,
+            tx,
+            stats,
+            direct,
+            file,
+        })
+    }
+
+    #[inline]
+    fn key(&self, l: usize, e: usize) -> u32 {
+        (l * self.experts + e) as u32
+    }
+
+    pub fn base(&self, l: usize, e: usize) -> &[u8] {
+        let k = self.key(l, e) as usize;
+        &self.base[k * self.base_rec..(k + 1) * self.base_rec]
+    }
+    pub fn io_name(&self) -> &'static str {
+        self.file.name()
+    }
+    pub fn base_bytes_total(&self) -> usize {
+        self.base.len()
+    }
+
+    /// The refinement planes if they are already in RAM (marks them recently used).
+    pub fn try_low(&self, l: usize, e: usize) -> Option<Arc<AlignedBuf>> {
+        let k = self.key(l, e);
+        let mut c = self.cache.0.lock();
+        c.clock += 1;
+        let now = c.clock;
+        match c.map.get_mut(&k) {
+            Some(Entry::Ready { buf, last }) => {
+                *last = now;
+                Some(buf.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn state(&self, l: usize, e: usize) -> u8 {
+        let c = self.cache.0.lock();
+        match c.map.get(&self.key(l, e)) {
+            None => 0,
+            Some(Entry::Loading) => 1,
+            Some(Entry::Ready { .. }) => 2,
+        }
+    }
+
+    /// Queue an asynchronous read. Returns true if a new read was issued.
+    pub fn request(&self, l: usize, e: usize) -> bool {
+        let k = self.key(l, e);
+        let mut c = self.cache.0.lock();
+        if c.map.contains_key(&k) {
+            return false;
+        }
+        if c.cap_slots == 0 || !c.make_room(1, &self.stats) {
+            return false;
+        }
+        c.map.insert(k, Entry::Loading);
+        drop(c);
+        let _ = self.tx.send((k, false));
+        true
+    }
+
+    /// Fetch the refinement planes, waiting for the read if needed (prefill and exact mode).
+    /// Returns None only if the cache has no capacity at all.
+    pub fn fetch_blocking(&self, l: usize, e: usize) -> Option<Arc<AlignedBuf>> {
+        let k = self.key(l, e);
+        let mut issued = false;
+        loop {
+            {
+                let mut c = self.cache.0.lock();
+                c.clock += 1;
+                let now = c.clock;
+                match c.map.get_mut(&k) {
+                    Some(Entry::Ready { buf, last }) => {
+                        *last = now;
+                        return Some(buf.clone());
+                    }
+                    Some(Entry::Loading) => {
+                        self.cache.1.wait(&mut c);
+                        continue;
+                    }
+                    None => {
+                        if issued || c.cap_slots == 0 {
+                            // capacity shrank under us or no capacity: read straight into a private buffer
+                            drop(c);
+                            return self.read_private(l, e).map(Arc::new);
+                        }
+                        if !c.make_room(1, &self.stats) {
+                            drop(c);
+                            return self.read_private(l, e).map(Arc::new);
+                        }
+                        c.map.insert(k, Entry::Loading);
+                        issued = true;
+                        self.stats.blocking_fetches.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            let _ = self.tx.send((k, true));
+        }
+    }
+
+    fn read_private(&self, l: usize, e: usize) -> Option<AlignedBuf> {
+        let mut buf = AlignedBuf::new(self.low_rec);
+        let t = std::time::Instant::now();
+        self.file
+            .read(
+                buf.as_mut_slice(),
+                self.key(l, e) as u64 * self.low_rec as u64,
+                true,
+            )
+            .ok()?;
+        self.stats
+            .read_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        self.stats.reads.fetch_add(1, Relaxed);
+        self.stats
+            .bytes_read
+            .fetch_add(self.low_rec as u64, Relaxed);
+        self.stats.blocking_fetches.fetch_add(1, Relaxed);
+        Some(buf)
+    }
+
+    /// Change the cache capacity (bytes). Shrinking evicts LRU ready entries.
+    pub fn set_capacity(&self, bytes: usize) {
+        let mut c = self.cache.0.lock();
+        c.cap_slots = bytes / self.low_rec;
+        let stats = self.stats.clone();
+        c.make_room(0, &stats);
+    }
+    pub fn capacity(&self) -> usize {
+        self.cache.0.lock().cap_slots * self.low_rec
+    }
+    pub fn resident(&self) -> usize {
+        let c = self.cache.0.lock();
+        c.map
+            .values()
+            .filter(|e| matches!(e, Entry::Ready { .. }))
+            .count()
+    }
+    pub fn loading(&self) -> usize {
+        let c = self.cache.0.lock();
+        c.map
+            .values()
+            .filter(|e| matches!(e, Entry::Loading))
+            .count()
+    }
+    /// Wait until no reads are in flight (used by benchmarks between phases).
+    pub fn drain(&self) {
+        let mut c = self.cache.0.lock();
+        while c.map.values().any(|e| matches!(e, Entry::Loading)) {
+            self.cache.1.wait(&mut c);
+        }
+    }
+    pub fn clear(&self) {
+        self.drain();
+        let mut c = self.cache.0.lock();
+        c.map.clear();
+    }
+}

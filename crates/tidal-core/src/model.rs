@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The forward pass. Dense parts (attention, norms, router, embeddings, head) stay in RAM; every
+//! expert runs from its pinned base plane, and from base + low planes when the refinement is in
+//! RAM. Decode never waits for the SSD (Tidal mode); prefill fetches refinements blocking.
+
+use crate::config::{ModelConfig, QkNorm, Routing};
+use crate::dio::AlignedBuf;
+use crate::kv::{KvCache, KvMode};
+use crate::pack::{DType, PackMeta};
+use crate::quant::{self, Dense, Xq};
+use crate::store::ExpertStore;
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precision {
+    /// base planes only (2-bit floor)
+    Base,
+    /// exact 4-bit: every used expert is refined, waiting for the SSD if needed
+    Full,
+    /// Tidal: top-R experts are refined if their planes are in RAM; misses are queued within the
+    /// per-token byte budget and the expert runs on its base plane meanwhile
+    Tidal,
+}
+
+impl Precision {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "base" => Some(Self::Base),
+            "full" | "q4" => Some(Self::Full),
+            "tidal" => Some(Self::Tidal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RunOpts {
+    pub decode: Precision,
+    /// prefill with exact 4-bit experts (blocking reads); otherwise prefill follows `decode`
+    pub prefill_full: bool,
+    /// how many of the routed experts (by gate weight) are refinement candidates in Tidal mode
+    pub refine_top: usize,
+    /// SSD bytes that may be queued per decode token (Tidal mode)
+    pub budget_bytes: usize,
+    /// predict the next layer's experts with its router on the current hidden state and queue
+    /// their refinements one layer early (pre-gating; prior art, used here to hide read latency)
+    pub lookahead: bool,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        Self {
+            decode: Precision::Tidal,
+            prefill_full: true,
+            refine_top: 2,
+            budget_bytes: 25_000_000,
+            lookahead: true,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ModelStats {
+    pub decode_tokens: AtomicU64,
+    pub prefill_tokens: AtomicU64,
+    /// expert uses that were refinement candidates (top-R) in decode
+    pub cand_uses: AtomicU64,
+    /// candidate uses that ran refined
+    pub cand_refined: AtomicU64,
+    /// all expert uses in decode, and those refined
+    pub all_uses: AtomicU64,
+    pub all_refined: AtomicU64,
+    pub issued: AtomicU64,
+    pub lookahead_issued: AtomicU64,
+}
+
+impl ModelStats {
+    pub fn reset(&self) {
+        for a in [
+            &self.decode_tokens,
+            &self.prefill_tokens,
+            &self.cand_uses,
+            &self.cand_refined,
+            &self.all_uses,
+            &self.all_refined,
+            &self.issued,
+            &self.lookahead_issued,
+        ] {
+            a.store(0, Relaxed);
+        }
+    }
+}
+
+pub struct Session {
+    pub kv: KvCache,
+    pub tokens: Vec<u32>,
+}
+
+pub struct Model {
+    pub cfg: ModelConfig,
+    pub meta: PackMeta,
+    dense: AlignedBuf,
+    pub store: ExpertStore,
+    inv_freq: Vec<f32>,
+    eoff_base: [usize; 3],
+    eoff_low: [usize; 3],
+    pub stats: ModelStats,
+    names: BTreeMap<String, (usize, usize, usize, usize, DType)>,
+    /// shared prefix KV blocks across sessions (vLLM-style prefix caching), if enabled
+    pub prefix: Option<parking_lot::Mutex<crate::kv::PrefixPool>>,
+    /// an accelerator that runs dense matmuls (see pjrt.rs); experts stay on the host
+    pub offload: Option<Box<dyn DenseOffload>>,
+}
+
+/// A device that can run some dense matmuls. Returns false to fall back to the CPU.
+pub trait DenseOffload: Send + Sync {
+    fn matmul(&self, name: &str, x: &[f32], n: usize, out: &mut [f32]) -> bool;
+}
+
+fn rmsnorm(x: &mut [f32], w: &[f32], eps: f32) {
+    let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let r = 1.0 / (ms + eps).sqrt();
+    for (v, g) in x.iter_mut().zip(w) {
+        *v = *v * r * g;
+    }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+impl Model {
+    pub fn load(dir: &Path, cache_bytes: usize, readers: usize, direct: bool) -> Result<Self> {
+        let meta = PackMeta::load(dir)?;
+        let cfg = meta.config.clone();
+        let mut dense = AlignedBuf::new(meta.dense_bytes);
+        std::fs::File::open(dir.join("dense.bin"))
+            .context("open dense.bin")?
+            .read_exact(&mut dense.as_mut_slice()[..meta.dense_bytes])
+            .context("read dense.bin")?;
+        let store = ExpertStore::open(dir, &meta, cache_bytes, readers, direct)?;
+        let hd = cfg.head_dim;
+        let inv_freq = (0..hd / 2)
+            .map(|i| 1.0 / cfg.rope_theta.powf(2.0 * i as f32 / hd as f32))
+            .collect();
+        let (eoff_base, eoff_low) = PackMeta::expert_offsets(&cfg);
+        let names = meta
+            .dense
+            .iter()
+            .map(|(k, r)| (k.clone(), (r.offset, r.bytes, r.rows, r.cols, r.dtype)))
+            .collect();
+        Ok(Self {
+            cfg,
+            meta,
+            dense,
+            store,
+            inv_freq,
+            eoff_base,
+            eoff_low,
+            stats: ModelStats::default(),
+            names,
+            prefix: None,
+            offload: None,
+        })
+    }
+
+    /// Share full 16-token KV blocks between sessions with the same prompt prefix.
+    pub fn enable_prefix_cache(&mut self, kv: KvMode, cap_blocks: usize) {
+        self.prefix = Some(parking_lot::Mutex::new(crate::kv::PrefixPool::new(
+            kv, cap_blocks,
+        )));
+    }
+
+    /// For a fresh session: attach cached KV blocks matching the start of `prompt` and record
+    /// those tokens as done. Returns how many prompt tokens were reused; forward the rest.
+    /// At least one token is always left so the caller gets logits.
+    pub fn reuse_prefix(&self, sess: &mut Session, prompt: &[u32]) -> usize {
+        let Some(p) = &self.prefix else { return 0 };
+        if sess.kv.len != 0 || prompt.len() < 2 {
+            return 0;
+        }
+        let n = p.lock().attach(&mut sess.kv, prompt, prompt.len() - 1);
+        sess.tokens.extend_from_slice(&prompt[..n]);
+        n
+    }
+
+    pub fn dense_bytes(&self) -> usize {
+        self.meta.dense_bytes
+    }
+
+    fn rec(&self, name: &str) -> (usize, usize, usize, usize, DType) {
+        *self
+            .names
+            .get(name)
+            .unwrap_or_else(|| panic!("dense tensor {name} missing from pack"))
+    }
+
+    fn mat(&self, name: &str) -> (Dense<'_>, usize, usize) {
+        let (off, bytes, rows, cols, dt) = self.rec(name);
+        let s = &self.dense.as_slice()[off..off + bytes];
+        let d = match dt {
+            DType::Bf16 => Dense::Bf16(unsafe {
+                std::slice::from_raw_parts(s.as_ptr() as *const u16, bytes / 2)
+            }),
+            DType::F32 => Dense::F32(unsafe {
+                std::slice::from_raw_parts(s.as_ptr() as *const f32, bytes / 4)
+            }),
+            DType::Q8 => Dense::Q8(s),
+            DType::GgQ8_0 | DType::GgQ4K | DType::GgQ6K => Dense::Gg(dt.ggml().unwrap(), s),
+            DType::Q4 => {
+                let bb = quant::base_bytes(rows, cols);
+                Dense::Q4(&s[..bb], &s[bb..])
+            }
+        };
+        (d, rows, cols)
+    }
+
+    fn vecf(&self, name: &str) -> &[f32] {
+        let (off, bytes, _, _, dt) = self.rec(name);
+        assert_eq!(dt, DType::F32);
+        let s = &self.dense.as_slice()[off..off + bytes];
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, bytes / 4) }
+    }
+
+    fn linear(&self, name: &str, x: &[f32], n: usize) -> Vec<f32> {
+        let (d, rows, cols) = self.mat(name);
+        let mut out = vec![0f32; n * rows];
+        if let Some(o) = &self.offload {
+            if o.matmul(name, x, n, &mut out) {
+                return out;
+            }
+        }
+        quant::matmul_dense(&d, rows, cols, x, n, &mut out);
+        out
+    }
+
+    /// Names of the dense weight matrices used in matmuls (not the embedding table).
+    pub fn dense_matrices(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .filter(|(k, v)| v.4 != DType::F32 && k.as_str() != "embed")
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// A dense matrix dequantised to f32 [rows, cols], for uploading to an accelerator.
+    pub fn dense_f32(&self, name: &str) -> (Vec<f32>, usize, usize) {
+        let (_, rows, cols) = self.mat(name);
+        let mut w = vec![0f32; rows * cols];
+        for (r, row) in w.chunks_mut(cols).enumerate() {
+            self.dense_row(name, r, row);
+        }
+        (w, rows, cols)
+    }
+
+    fn embed(&self, tok: u32, out: &mut [f32]) {
+        self.dense_row("embed", tok as usize, out)
+    }
+
+    fn dense_row(&self, name: &str, t: usize, out: &mut [f32]) {
+        let (d, _rows, cols) = self.mat(name);
+        match d {
+            Dense::Bf16(w) => {
+                for i in 0..cols {
+                    out[i] = f32::from_bits((w[t * cols + i] as u32) << 16);
+                }
+            }
+            Dense::F32(w) => out.copy_from_slice(&w[t * cols..(t + 1) * cols]),
+            Dense::Q4(b, l) => {
+                let bpr = (cols / quant::G) * quant::BASE_GROUP;
+                let lpr = (cols / quant::G) * quant::LOW_GROUP;
+                quant::dequant_row_nested(
+                    &b[t * bpr..(t + 1) * bpr],
+                    Some(&l[t * lpr..(t + 1) * lpr]),
+                    out,
+                );
+            }
+            Dense::Gg(gt, w) => {
+                let rb = crate::ggml::row_bytes(gt, cols);
+                crate::ggml::dequant_row(gt, &w[t * rb..(t + 1) * rb], out);
+            }
+            Dense::Q8(w) => {
+                let bpr = (cols / quant::G) * quant::Q8_GROUP;
+                let r = &w[t * bpr..(t + 1) * bpr];
+                for g in 0..cols / quant::G {
+                    let o = &r[g * quant::Q8_GROUP..(g + 1) * quant::Q8_GROUP];
+                    let dd = half::f16::from_le_bytes([o[0], o[1]]).to_f32();
+                    for i in 0..quant::G {
+                        out[g * quant::G + i] = (o[2 + i] as i8) as f32 * dd;
+                    }
+                }
+            }
+        }
+    }
+
+    fn rope(&self, x: &mut [f32], nheads: usize, pos: usize) {
+        let hd = self.cfg.head_dim;
+        let half = hd / 2;
+        for h in 0..nheads {
+            let v = &mut x[h * hd..(h + 1) * hd];
+            for i in 0..half {
+                let a = pos as f32 * self.inv_freq[i];
+                let (s, c) = a.sin_cos();
+                let (x1, x2) = (v[i], v[i + half]);
+                v[i] = x1 * c - x2 * s;
+                v[i + half] = x2 * c + x1 * s;
+            }
+        }
+    }
+
+    pub fn new_session(&self, kv: KvMode) -> Session {
+        Session {
+            kv: KvCache::new(kv, self.cfg.layers, self.cfg.kv_dim(), self.cfg.head_dim),
+            tokens: Vec::new(),
+        }
+    }
+
+    /// Router: returns per token the chosen (expert, weight) pairs sorted by weight, descending.
+    fn route(&self, l: usize, x: &[f32], n: usize) -> Vec<Vec<(usize, f32)>> {
+        let cfg = &self.cfg;
+        let logits = self.linear(&format!("l{l}.router"), x, n);
+        (0..n)
+            .map(|t| {
+                let lg = &logits[t * cfg.experts..(t + 1) * cfg.experts];
+                let mut idx: Vec<usize> = (0..cfg.experts).collect();
+                idx.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap().then(a.cmp(&b)));
+                idx.truncate(cfg.top_k);
+                match cfg.routing {
+                    Routing::SoftmaxTopK { renorm } => {
+                        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        let z: f32 = lg.iter().map(|v| (v - mx).exp()).sum();
+                        let mut ch: Vec<(usize, f32)> =
+                            idx.iter().map(|&e| (e, (lg[e] - mx).exp() / z)).collect();
+                        if renorm {
+                            let s: f32 = ch.iter().map(|c| c.1).sum();
+                            ch.iter_mut().for_each(|c| c.1 /= s);
+                        }
+                        ch
+                    }
+                    Routing::TopKSoftmax => {
+                        let mx = lg[idx[0]];
+                        let ex: Vec<f32> = idx.iter().map(|&e| (lg[e] - mx).exp()).collect();
+                        let s: f32 = ex.iter().sum();
+                        idx.iter().zip(ex).map(|(&e, v)| (e, v / s)).collect()
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn moe(
+        &self,
+        l: usize,
+        x: &[f32],
+        n: usize,
+        decode: bool,
+        opts: &RunOpts,
+        budget: &mut usize,
+    ) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let (h, inter) = (cfg.hidden, cfg.inter);
+        let routes = self.route(l, x, n);
+
+        // lookahead: queue refinements for the predicted top-R experts of the next layer
+        if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {
+            let pred = self.route(l + 1, x, n);
+            for &(e, _) in pred.iter().flat_map(|p| p.iter().take(opts.refine_top)) {
+                if *budget >= self.store.low_rec
+                    && self.store.state(l + 1, e) == 0
+                    && self.store.request(l + 1, e)
+                {
+                    *budget -= self.store.low_rec;
+                    self.stats.issued.fetch_add(1, Relaxed);
+                    self.stats.lookahead_issued.fetch_add(1, Relaxed);
+                }
+            }
+        }
+
+        // group token uses by expert
+        let mut by_e: BTreeMap<usize, Vec<(usize, f32, usize)>> = BTreeMap::new();
+        for (t, r) in routes.iter().enumerate() {
+            for (rank, &(e, w)) in r.iter().enumerate() {
+                by_e.entry(e).or_default().push((t, w, rank));
+            }
+        }
+        let want_full_prefill = !decode && (opts.prefill_full || opts.decode == Precision::Full);
+        // decide precision per expert
+        let mut plan: Vec<(usize, Vec<(usize, f32, usize)>, Option<Arc<AlignedBuf>>)> =
+            Vec::with_capacity(by_e.len());
+        if want_full_prefill || (decode && opts.decode == Precision::Full) {
+            for &e in by_e.keys() {
+                self.store.request(l, e);
+            }
+        }
+        for (e, uses) in by_e {
+            let low = if want_full_prefill || (decode && opts.decode == Precision::Full) {
+                self.store.fetch_blocking(l, e)
+            } else if decode && opts.decode == Precision::Tidal {
+                let best_rank = uses.iter().map(|u| u.2).min().unwrap();
+                if best_rank < opts.refine_top {
+                    match self.store.try_low(l, e) {
+                        Some(b) => Some(b),
+                        None => {
+                            if *budget >= self.store.low_rec && self.store.request(l, e) {
+                                *budget -= self.store.low_rec;
+                                self.stats.issued.fetch_add(1, Relaxed);
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if decode {
+                let k = uses.len() as u64;
+                self.stats.all_uses.fetch_add(k, Relaxed);
+                if low.is_some() {
+                    self.stats.all_refined.fetch_add(k, Relaxed);
+                }
+                let c = uses.iter().filter(|u| u.2 < opts.refine_top).count() as u64;
+                self.stats.cand_uses.fetch_add(c, Relaxed);
+                if low.is_some() {
+                    self.stats.cand_refined.fetch_add(c, Relaxed);
+                }
+            }
+            plan.push((e, uses, low));
+        }
+
+        let results: Vec<(Vec<(usize, f32, usize)>, Vec<f32>)> = plan
+            .into_par_iter()
+            .map(|(e, uses, low)| {
+                let m = uses.len();
+                let mut xe = vec![0f32; m * h];
+                for (i, u) in uses.iter().enumerate() {
+                    xe[i * h..(i + 1) * h].copy_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
+                }
+                let base = self.store.base(l, e);
+                let lp = low.as_ref().map(|b| b.as_slice());
+                let xq = Xq::new(&xe, m, h);
+                let mut g = vec![0f32; m * inter];
+                let mut u = vec![0f32; m * inter];
+                let bo = &self.eoff_base;
+                let lo = &self.eoff_low;
+                let bg = quant::base_bytes(inter, h);
+                let lg = quant::low_bytes(inter, h);
+                quant::matmul_nested(
+                    &base[bo[0]..bo[0] + bg],
+                    lp.map(|p| &p[lo[0]..lo[0] + lg]),
+                    inter,
+                    h,
+                    &xq,
+                    &mut g,
+                );
+                quant::matmul_nested(
+                    &base[bo[1]..bo[1] + bg],
+                    lp.map(|p| &p[lo[1]..lo[1] + lg]),
+                    inter,
+                    h,
+                    &xq,
+                    &mut u,
+                );
+                for i in 0..m * inter {
+                    g[i] = silu(g[i]) * u[i];
+                }
+                let aq = Xq::new(&g, m, inter);
+                let mut y = vec![0f32; m * h];
+                let bd = quant::base_bytes(h, inter);
+                let ld = quant::low_bytes(h, inter);
+                quant::matmul_nested(
+                    &base[bo[2]..bo[2] + bd],
+                    lp.map(|p| &p[lo[2]..lo[2] + ld]),
+                    h,
+                    inter,
+                    &aq,
+                    &mut y,
+                );
+                (uses, y)
+            })
+            .collect();
+        let mut out = vec![0f32; n * h];
+        for (uses, y) in results {
+            for (i, u) in uses.iter().enumerate() {
+                let o = &mut out[u.0 * h..(u.0 + 1) * h];
+                for j in 0..h {
+                    o[j] += u.1 * y[i * h + j];
+                }
+            }
+        }
+        out
+    }
+
+    /// Run `tokens` through the model, appending to the session's KV cache.
+    /// Returns logits for the last token, or for every token if `all_logits`.
+    pub fn forward(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        opts: &RunOpts,
+        all_logits: bool,
+    ) -> Vec<f32> {
+        let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
+        let mut s = [sess];
+        let mut out = self.forward_batch(&mut s, &toks, opts, all_logits);
+        out.pop().unwrap()
+    }
+
+    /// One forward pass over tokens from several sessions at once (continuous batching, as in
+    /// vLLM and llama.cpp's server): every weight is read once per pass instead of once per agent.
+    /// `toks` holds (session index, token); a session's tokens must be in order.
+    /// Returns, per session, the logits of its last token (or of all its tokens if `all_logits`).
+    pub fn forward_batch(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        opts: &RunOpts,
+        all_logits: bool,
+    ) -> Vec<Vec<f32>> {
+        let cfg = &self.cfg;
+        let n = toks.len();
+        let ns = sessions.len();
+        let (hdim, qd, kvd) = (cfg.hidden, cfg.q_dim(), cfg.kv_dim());
+        let mut count = vec![0usize; ns];
+        let pos: Vec<usize> = toks
+            .iter()
+            .map(|&(s, _)| {
+                let p = sessions[s].kv.len + count[s];
+                count[s] += 1;
+                p
+            })
+            .collect();
+        let decode = count.iter().all(|&c| c <= 1);
+        let mut budget = if decode {
+            opts.budget_bytes * n
+        } else {
+            opts.budget_bytes
+        };
+        if decode {
+            self.stats.decode_tokens.fetch_add(n as u64, Relaxed);
+        } else {
+            self.stats.prefill_tokens.fetch_add(n as u64, Relaxed);
+        }
+        let mut hs = vec![0f32; n * hdim];
+        for (i, &(_, t)) in toks.iter().enumerate() {
+            self.embed(t, &mut hs[i * hdim..(i + 1) * hdim]);
+        }
+        for l in 0..cfg.layers {
+            let mut x = hs.clone();
+            let an = self.vecf(&format!("l{l}.attn_norm"));
+            x.par_chunks_mut(hdim)
+                .for_each(|r| rmsnorm(r, an, cfg.rms_eps));
+            let mut q = self.linear(&format!("l{l}.q_proj"), &x, n);
+            let mut k = self.linear(&format!("l{l}.k_proj"), &x, n);
+            let v = self.linear(&format!("l{l}.v_proj"), &x, n);
+            match cfg.qk_norm {
+                QkNorm::None => {}
+                QkNorm::Full => {
+                    let qn = self.vecf(&format!("l{l}.q_norm"));
+                    let kn = self.vecf(&format!("l{l}.k_norm"));
+                    q.chunks_mut(qd).for_each(|r| rmsnorm(r, qn, cfg.rms_eps));
+                    k.chunks_mut(kvd).for_each(|r| rmsnorm(r, kn, cfg.rms_eps));
+                }
+                QkNorm::PerHead => {
+                    let qn = self.vecf(&format!("l{l}.q_norm"));
+                    let kn = self.vecf(&format!("l{l}.k_norm"));
+                    q.chunks_mut(cfg.head_dim)
+                        .for_each(|r| rmsnorm(r, qn, cfg.rms_eps));
+                    k.chunks_mut(cfg.head_dim)
+                        .for_each(|r| rmsnorm(r, kn, cfg.rms_eps));
+                }
+            }
+            for i in 0..n {
+                let s = toks[i].0;
+                self.rope(&mut q[i * qd..(i + 1) * qd], cfg.heads, pos[i]);
+                self.rope(&mut k[i * kvd..(i + 1) * kvd], cfg.kv_heads, pos[i]);
+                sessions[s]
+                    .kv
+                    .push(l, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
+            }
+            let mut att = vec![0f32; n * qd];
+            for i in 0..n {
+                let s = toks[i].0;
+                sessions[s].kv.attend(
+                    l,
+                    &q[i * qd..(i + 1) * qd],
+                    cfg.heads,
+                    pos[i] + 1,
+                    &mut att[i * qd..(i + 1) * qd],
+                );
+            }
+            let o = self.linear(&format!("l{l}.o_proj"), &att, n);
+            for i in 0..n * hdim {
+                hs[i] += o[i];
+            }
+            let mut x = hs.clone();
+            let fnorm = self.vecf(&format!("l{l}.ffn_norm"));
+            x.par_chunks_mut(hdim)
+                .for_each(|r| rmsnorm(r, fnorm, cfg.rms_eps));
+            let y = self.moe(l, &x, n, decode, opts, &mut budget);
+            for i in 0..n * hdim {
+                hs[i] += y[i];
+            }
+        }
+        for (s, c) in count.iter().enumerate() {
+            sessions[s].kv.len += c;
+        }
+        for &(s, t) in toks {
+            sessions[s].tokens.push(t);
+        }
+        if let Some(p) = &self.prefix {
+            let mut p = p.lock();
+            for s in sessions.iter_mut() {
+                let Session { kv, tokens } = &mut **s;
+                p.publish(kv, tokens);
+            }
+        }
+        let fin = self.vecf("norm");
+        // rows to produce logits for, grouped by session
+        let mut rows: Vec<(usize, usize)> = Vec::new();
+        for s in 0..ns {
+            let idx: Vec<usize> = (0..n).filter(|&i| toks[i].0 == s).collect();
+            if idx.is_empty() {
+                continue;
+            }
+            if all_logits {
+                rows.extend(idx.iter().map(|&i| (s, i)));
+            } else {
+                rows.push((s, *idx.last().unwrap()));
+            }
+        }
+        let mut xs = Vec::with_capacity(rows.len() * hdim);
+        for &(_, r) in &rows {
+            let mut v = hs[r * hdim..(r + 1) * hdim].to_vec();
+            rmsnorm(&mut v, fin, cfg.rms_eps);
+            xs.extend_from_slice(&v);
+        }
+        let head = if self.names.contains_key("lm_head") {
+            "lm_head"
+        } else {
+            "embed"
+        };
+        let lg = self.linear(head, &xs, rows.len());
+        let vsz = cfg.vocab;
+        let mut out = vec![Vec::new(); ns];
+        for (k, &(s, _)) in rows.iter().enumerate() {
+            out[s].extend_from_slice(&lg[k * vsz..(k + 1) * vsz]);
+        }
+        out
+    }
+}
+
+pub fn argmax(v: &[f32]) -> u32 {
+    let mut b = 0;
+    for i in 1..v.len() {
+        if v[i] > v[b] {
+            b = i;
+        }
+    }
+    b as u32
+}
+
+/// log-softmax probability of `target`
+pub fn logprob(logits: &[f32], target: u32) -> f64 {
+    let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let z: f64 = logits.iter().map(|&v| ((v as f64) - mx).exp()).sum();
+    logits[target as usize] as f64 - mx - z.ln()
+}

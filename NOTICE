@@ -1,0 +1,52 @@
+Tidal
+Copyright (C) 2026 The Tidal authors
+Licensed under the GNU Affero General Public License, version 3 only (see LICENSE).
+
+This project includes or builds on third-party work:
+
+1. magnitude (https://github.com/magnitudedev/magnitude), Apache License 2.0.
+   Vendored, with the changes listed in vendor/magnitude/README.md:
+     vendor/magnitude/seismic-io       (SSD read engine)
+     vendor/magnitude/seismic-threads  (thread ownership)
+     vendor/clippy.toml
+   The Apache-2.0 license text is in vendor/magnitude/LICENSE. Apache-2.0 code may be combined
+   with AGPL-3.0 code; the vendored files keep their Apache-2.0 terms.
+
+2. ggml from llama.cpp (https://github.com/ggml-org/llama.cpp, commit 927f2a29), MIT.
+   Vendored unchanged in vendor/ggml (quantization formats and CPU kernels for Q8_0, Q4_K, Q6_K),
+   compiled with the cc crate and called from crates/tidal-core/src/ggml.rs. MIT text in
+   vendor/ggml/LICENSE.
+
+3. vLLM (https://github.com/vllm-project/vllm), Apache License 2.0. The shared-prefix KV block
+   pool in crates/tidal-core/src/kv.rs (PrefixPool) is a port of the design of
+   vllm/v1/core/block_pool.py and kv_cache_utils.py: 16-token blocks, chained block hashes,
+   reference-counted sharing and LRU eviction of free blocks. Written in Rust; no Python copied.
+
+4. OpenXLA PJRT C API header (https://github.com/openxla/xla, xla/pjrt/c/pjrt_c_api.h),
+   Apache License 2.0. Vendored unchanged in vendor/pjrt; used by the optional `pjrt` feature
+   (TPU, Trainium/Inferentia plugins loaded at run time).
+
+5. DeepSeek 3FS USRBIO header (https://github.com/deepseek-ai/3FS, src/lib/api/hf3fs_usrbio.h),
+   MIT. Vendored unchanged in vendor/3fs with its LICENSE; used by the optional `hf3fs` feature.
+
+6. Rust crates used as dependencies (not vendored), all under licenses compatible with
+   AGPL-3.0 (MIT, Apache-2.0, BSD-2-Clause, Zlib, BSL-1.0, Unlicense, Unicode-3.0), including:
+   tokenizers and safetensors (Hugging Face, Apache-2.0), rayon, serde, serde_json, half,
+   memmap2, crossbeam-channel, parking_lot, anyhow, libc, tracing, windows-sys, cc (build).
+   Run `cargo metadata` for the full list.
+
+7. Ideas and techniques taken from published work (no code copied):
+   - llama.cpp / ggml (MIT): per-block int8 activation quantization and the sign trick for
+     signed-by-signed byte dot products in Tidal's own nested kernels; multi-row SIMD kernels;
+     batched decoding of several sequences in one pass; k-quant style scale search.
+   - vLLM (Apache-2.0): continuous batching of concurrent requests.
+   - Unsloth dynamic quants and llama.cpp importance matrices: choosing quantization scales by
+     weighted error rather than min/max (Tidal's --quant search).
+   - StrataFlux (arXiv 2611.08363), RapidMoE, APRO-MoE (arXiv 2612.16084): precision-tiered
+     expert offloading, which Tidal's base/refinement planes implement.
+   - Pre-gated MoE and related work: predicting the next layer's experts from the current
+     hidden state (Tidal's lookahead).
+
+8. Test and evaluation data are downloaded at run time and are not part of this repository:
+   OLMoE-1B-7B (Allen Institute for AI, Apache-2.0), WikiText-2 (CC BY-SA 3.0),
+   Project Gutenberg texts (public domain in the US).

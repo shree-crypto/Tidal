@@ -1,0 +1,23 @@
+full-inram-olmoe-q4k-s 15.45 2.9 100
+full-4batch-olmoe-q4k-s 28.32 0.3 100
+llama-q4km-1 23.900745
+llama-q4km-4batch-TG     37.79 
+full-inram-olmoe-q4k-s 16.88 2.9 100
+full-4batch-olmoe-q4k-s 26.51 0.3 100
+llama-q4km-1 20.295721
+llama-q4km-4batch-TG     33.00 
+full-inram-olmoe-q4k-s 16.06 2.9 100
+full-4batch-olmoe-q4k-s 27.26 0.3 100
+llama-q4km-1 24.616264
+llama-q4km-4batch-TG     38.19 
+cg-tidal-t2-c500-q4ks 16.88 13.9 90
+cg-tidal-t4-c500-q4ks 16.94 13.3 95
+cg-tidal-full-c500-q4ks 12.57 34.0 100
+cg-llama-q4km 22.757609
+cg-llama-q2k 21.136626
+cg-tidal-t2-c500-q4ks 15.32 16.4 88
+cg-tidal-t4-c500-q4ks 16.32 13.2 95
+cg-tidal-full-c500-q4ks 12.21 34.0 100
+cg-llama-q4km 21.965326
+cg-llama-q2k 18.723646
+DONE

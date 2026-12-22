@@ -1,0 +1,34 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Build
+        run: cargo build --release --workspace
+      - name: Build optional accelerator and 3FS backends (Linux)
+        if: runner.os == 'Linux'
+        run: cargo build --release -p tidal-cli --features pjrt,hf3fs
+      - name: Test (AVX2 kernels where the runner has them)
+        # two seismic-io tests count bounce copies globally and can flake under parallel load
+        run: cargo test --release --workspace -- --test-threads=2
+      - name: Test (portable kernels)
+        run: cargo test --release --workspace
+        env:
+          TIDAL_NO_SIMD: "1"
+      - name: Clippy (advisory)
+        run: cargo clippy --release --workspace
+        continue-on-error: true

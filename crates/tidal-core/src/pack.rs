@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Pack a Hugging Face checkpoint (safetensors) into the Tidal layout.
+//!
+//! Output directory:
+//!   tidal.json      metadata (model config, dense tensor index, expert record sizes)
+//!   dense.bin       attention, norms, routers, embeddings, lm_head (bf16 or Q8; norms/routers f32)
+//!   base.bin        per (layer, expert): base planes of gate, up, down  (pinned in RAM at run time)
+//!   low.bin         per (layer, expert): low planes of gate, up, down, padded to 4096 (read from SSD)
+//!   tokenizer.json  copied from the checkpoint
+
+use crate::config::ModelConfig;
+use crate::dio::align_up;
+use crate::quant;
+use anyhow::{bail, Context, Result};
+use memmap2::Mmap;
+use rayon::prelude::*;
+use safetensors::{Dtype, SafeTensors};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    Bf16,
+    Q8,
+    /// nested 4-bit (base planes then low planes), both kept in RAM
+    Q4,
+    /// llama.cpp/ggml block formats (see ggml.rs)
+    GgQ8_0,
+    GgQ4K,
+    GgQ6K,
+}
+
+impl DType {
+    pub fn ggml(self) -> Option<crate::ggml::GgType> {
+        use crate::ggml::GgType;
+        match self {
+            DType::GgQ8_0 => Some(GgType::Q8_0),
+            DType::GgQ4K => Some(GgType::Q4K),
+            DType::GgQ6K => Some(GgType::Q6K),
+            _ => None,
+        }
+    }
+    /// Embedding and output matrices get more bits in the 4-bit ggml mode, as llama.cpp does.
+    fn edge(self) -> DType {
+        if self == DType::GgQ4K {
+            DType::GgQ6K
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TensorRec {
+    pub offset: usize,
+    pub bytes: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub dtype: DType,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackMeta {
+    pub format: String,
+    pub config: ModelConfig,
+    pub dense_dtype: DType,
+    pub dense: BTreeMap<String, TensorRec>,
+    pub dense_bytes: usize,
+    /// bytes of base planes per (layer, expert)
+    pub base_rec: usize,
+    /// payload bytes of low planes per (layer, expert)
+    pub low_payload: usize,
+    /// on-disk stride of a low record (payload padded to 4096)
+    pub low_rec: usize,
+    pub source: String,
+    /// how expert group scales were chosen
+    #[serde(default)]
+    pub quant: quant::QuantMethod,
+}
+
+/// Packing options.
+#[derive(Clone, Debug)]
+pub struct PackOpts {
+    pub dense: DType,
+    pub quant: quant::QuantMethod,
+    /// weight of the 4-bit error against the base-plane error in `QuantMethod::Search`
+    pub alpha: f32,
+}
+
+impl PackMeta {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let s = std::fs::read_to_string(dir.join("tidal.json"))
+            .with_context(|| format!("read {}/tidal.json", dir.display()))?;
+        Ok(serde_json::from_str(&s)?)
+    }
+    /// offsets of gate, up, down inside a base record and inside a low record
+    pub fn expert_offsets(cfg: &ModelConfig) -> ([usize; 3], [usize; 3]) {
+        let (h, i) = (cfg.hidden, cfg.inter);
+        let bg = quant::base_bytes(i, h);
+        let lg = quant::low_bytes(i, h);
+        ([0, bg, 2 * bg], [0, lg, 2 * lg])
+    }
+}
+
+/// All shards of a safetensors checkpoint, memory-mapped.
+pub struct Checkpoint {
+    maps: Vec<Mmap>,
+    index: HashMap<String, usize>,
+}
+
+impl Checkpoint {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|x| x == "safetensors").unwrap_or(false))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            bail!("no .safetensors files in {}", dir.display());
+        }
+        let mut maps = Vec::new();
+        let mut index = HashMap::new();
+        for (i, f) in files.iter().enumerate() {
+            let file = File::open(f)?;
+            let m = unsafe { Mmap::map(&file)? };
+            {
+                let st = SafeTensors::deserialize(&m)
+                    .with_context(|| format!("parse {}", f.display()))?;
+                for name in st.names() {
+                    index.insert(name.to_string(), i);
+                }
+            }
+            maps.push(m);
+        }
+        Ok(Self { maps, index })
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    fn view(&self, name: &str) -> Result<(Dtype, Vec<usize>, &[u8])> {
+        let i = *self
+            .index
+            .get(name)
+            .with_context(|| format!("tensor {name} not in checkpoint"))?;
+        let st = SafeTensors::deserialize(&self.maps[i])?;
+        let t = st.tensor(name)?;
+        let shape = t.shape().to_vec();
+        let dt = t.dtype();
+        // the data slice borrows from the mmap, which lives as long as self
+        let data = t.data();
+        let ptr = data.as_ptr();
+        let len = data.len();
+        Ok((dt, shape, unsafe { std::slice::from_raw_parts(ptr, len) }))
+    }
+
+    pub fn f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
+        let (dt, shape, d) = self.view(name)?;
+        let v: Vec<f32> = match dt {
+            Dtype::F32 => d
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            Dtype::BF16 => d
+                .chunks_exact(2)
+                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect(),
+            Dtype::F16 => d
+                .chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect(),
+            other => bail!("tensor {name}: unsupported dtype {other:?}"),
+        };
+        Ok((v, shape))
+    }
+
+    pub fn bf16_bits(&self, name: &str) -> Result<(Vec<u16>, Vec<usize>)> {
+        let (dt, shape, d) = self.view(name)?;
+        if dt == Dtype::BF16 {
+            return Ok((
+                d.chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect(),
+                shape,
+            ));
+        }
+        let (v, shape) = self.f32(name)?;
+        Ok((
+            v.iter()
+                .map(|x| half::bf16::from_f32(*x).to_bits())
+                .collect(),
+            shape,
+        ))
+    }
+}
+
+struct DenseWriter {
+    w: BufWriter<File>,
+    pos: usize,
+    recs: BTreeMap<String, TensorRec>,
+}
+
+impl DenseWriter {
+    fn put(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        rows: usize,
+        cols: usize,
+        dtype: DType,
+    ) -> Result<()> {
+        let pad = align_up_64(self.pos) - self.pos;
+        self.w.write_all(&vec![0u8; pad])?;
+        self.pos += pad;
+        self.recs.insert(
+            name.to_string(),
+            TensorRec {
+                offset: self.pos,
+                bytes: bytes.len(),
+                rows,
+                cols,
+                dtype,
+            },
+        );
+        self.w.write_all(bytes)?;
+        self.pos += bytes.len();
+        Ok(())
+    }
+}
+fn align_up_64(n: usize) -> usize {
+    n.div_ceil(64) * 64
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn put_matrix(
+    dw: &mut DenseWriter,
+    ck: &Checkpoint,
+    src: &str,
+    dst: &str,
+    dtype: DType,
+) -> Result<()> {
+    match dtype {
+        DType::Bf16 => {
+            let (b, shape) = ck.bf16_bits(src)?;
+            let bytes: Vec<u8> = b.iter().flat_map(|x| x.to_le_bytes()).collect();
+            dw.put(dst, &bytes, shape[0], shape[1], DType::Bf16)
+        }
+        DType::Q8 => {
+            let (v, shape) = ck.f32(src)?;
+            let (rows, cols) = (shape[0], shape[1]);
+            let mut out = vec![0u8; quant::q8_bytes(rows, cols)];
+            let bpr = (cols / quant::G) * quant::Q8_GROUP;
+            out.par_chunks_mut(bpr)
+                .enumerate()
+                .for_each(|(r, o)| quant::quantize_row_q8(&v[r * cols..(r + 1) * cols], o));
+            dw.put(dst, &out, rows, cols, DType::Q8)
+        }
+        DType::Q4 => {
+            let (v, shape) = ck.f32(src)?;
+            let (rows, cols) = (shape[0], shape[1]);
+            let (mut b, l) = quant::quantize_matrix_nested(&v, rows, cols);
+            b.extend_from_slice(&l);
+            dw.put(dst, &b, rows, cols, DType::Q4)
+        }
+        DType::GgQ8_0 | DType::GgQ4K | DType::GgQ6K => {
+            let (v, shape) = ck.f32(src)?;
+            let (rows, cols) = (shape[0], shape[1]);
+            let q = crate::ggml::quantize(dtype.ggml().unwrap(), &v, rows, cols);
+            dw.put(dst, &q, rows, cols, dtype)
+        }
+        DType::F32 => {
+            let (v, shape) = ck.f32(src)?;
+            let cols = if shape.len() > 1 { shape[1] } else { shape[0] };
+            let rows = if shape.len() > 1 { shape[0] } else { 1 };
+            dw.put(dst, &f32_bytes(&v), rows, cols, DType::F32)
+        }
+    }
+}
+
+pub fn pack(src: &Path, out: &Path, dense_dtype: DType) -> Result<()> {
+    pack_with(
+        src,
+        out,
+        &PackOpts {
+            dense: dense_dtype,
+            quant: quant::QuantMethod::Rtn,
+            alpha: 0.5,
+        },
+    )
+}
+
+pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
+    let dense_dtype = opts.dense;
+    let cfg_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(src.join("config.json"))?)?;
+    let cfg = ModelConfig::from_hf(&cfg_json)?;
+    if cfg.hidden % quant::G != 0 || cfg.inter % quant::G != 0 {
+        bail!(
+            "hidden ({}) and expert intermediate size ({}) must be multiples of 64",
+            cfg.hidden,
+            cfg.inter
+        );
+    }
+    std::fs::create_dir_all(out)?;
+    let ck = Checkpoint::open(src)?;
+    let t0 = std::time::Instant::now();
+
+    // ---- dense
+    let mut dw = DenseWriter {
+        w: BufWriter::with_capacity(1 << 22, File::create(out.join("dense.bin"))?),
+        pos: 0,
+        recs: BTreeMap::new(),
+    };
+    put_matrix(
+        &mut dw,
+        &ck,
+        "model.embed_tokens.weight",
+        "embed",
+        dense_dtype.edge(),
+    )?;
+    for l in 0..cfg.layers {
+        let p = format!("model.layers.{l}.self_attn");
+        for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            put_matrix(
+                &mut dw,
+                &ck,
+                &format!("{p}.{n}.weight"),
+                &format!("l{l}.{n}"),
+                dense_dtype,
+            )?;
+        }
+        if cfg.qk_norm != crate::config::QkNorm::None {
+            put_matrix(
+                &mut dw,
+                &ck,
+                &format!("{p}.q_norm.weight"),
+                &format!("l{l}.q_norm"),
+                DType::F32,
+            )?;
+            put_matrix(
+                &mut dw,
+                &ck,
+                &format!("{p}.k_norm.weight"),
+                &format!("l{l}.k_norm"),
+                DType::F32,
+            )?;
+        }
+        put_matrix(
+            &mut dw,
+            &ck,
+            &format!("model.layers.{l}.input_layernorm.weight"),
+            &format!("l{l}.attn_norm"),
+            DType::F32,
+        )?;
+        put_matrix(
+            &mut dw,
+            &ck,
+            &format!("model.layers.{l}.post_attention_layernorm.weight"),
+            &format!("l{l}.ffn_norm"),
+            DType::F32,
+        )?;
+        put_matrix(
+            &mut dw,
+            &ck,
+            &cfg.router_name(l),
+            &format!("l{l}.router"),
+            DType::F32,
+        )?;
+    }
+    put_matrix(&mut dw, &ck, "model.norm.weight", "norm", DType::F32)?;
+    if !cfg.tie_embeddings && ck.has("lm_head.weight") {
+        put_matrix(
+            &mut dw,
+            &ck,
+            "lm_head.weight",
+            "lm_head",
+            dense_dtype.edge(),
+        )?;
+    }
+    dw.w.flush()?;
+    let dense_bytes = dw.pos;
+    let recs = std::mem::take(&mut dw.recs);
+    drop(dw);
+    eprintln!(
+        "dense: {:.1} MB in {:.0}s",
+        dense_bytes as f64 / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
+
+    // ---- experts
+    let (h, i) = (cfg.hidden, cfg.inter);
+    let base_rec = 2 * quant::base_bytes(i, h) + quant::base_bytes(h, i);
+    let low_payload = 2 * quant::low_bytes(i, h) + quant::low_bytes(h, i);
+    let low_rec = align_up(low_payload);
+    let mut bw = BufWriter::with_capacity(1 << 22, File::create(out.join("base.bin"))?);
+    let mut lw = BufWriter::with_capacity(1 << 22, File::create(out.join("low.bin"))?);
+    for l in 0..cfg.layers {
+        let recs: Vec<Result<(Vec<u8>, Vec<u8>)>> = (0..cfg.experts)
+            .into_par_iter()
+            .map(|e| {
+                let names = cfg.expert_names(l, e);
+                let mut base = Vec::with_capacity(base_rec);
+                let mut low = vec![0u8; 0];
+                low.reserve(low_rec);
+                for (k, n) in names.iter().enumerate() {
+                    let (w, shape) = ck.f32(n)?;
+                    let (rows, cols) = (shape[0], shape[1]);
+                    let want = if k < 2 { (i, h) } else { (h, i) };
+                    if (rows, cols) != want {
+                        bail!("{n}: shape {:?}, expected {:?}", shape, want);
+                    }
+                    let (b, lo) = quant::quantize_matrix_nested_with(
+                        &w, rows, cols, opts.quant, None, opts.alpha,
+                    );
+                    base.extend_from_slice(&b);
+                    low.extend_from_slice(&lo);
+                }
+                low.resize(low_rec, 0);
+                Ok((base, low))
+            })
+            .collect();
+        for r in recs {
+            let (b, lo) = r?;
+            bw.write_all(&b)?;
+            lw.write_all(&lo)?;
+        }
+        eprintln!(
+            "experts: layer {}/{} done ({:.0}s)",
+            l + 1,
+            cfg.layers,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    bw.flush()?;
+    lw.flush()?;
+
+    if src.join("tokenizer.json").exists() {
+        std::fs::copy(src.join("tokenizer.json"), out.join("tokenizer.json"))?;
+    }
+    let meta = PackMeta {
+        format: "tidal-pack-v1".into(),
+        config: cfg.clone(),
+        dense_dtype,
+        dense: recs,
+        dense_bytes,
+        base_rec,
+        low_payload,
+        low_rec,
+        source: src.display().to_string(),
+        quant: opts.quant,
+    };
+    std::fs::write(out.join("tidal.json"), serde_json::to_string_pretty(&meta)?)?;
+    let nexp = cfg.layers * cfg.experts;
+    eprintln!(
+        "packed {} experts: base {:.2} GB (RAM), low {:.2} GB (SSD), dense {:.2} GB, {:.0}s",
+        nexp,
+        (nexp * base_rec) as f64 / 1e9,
+        (nexp * low_rec) as f64 / 1e9,
+        dense_bytes as f64 / 1e9,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}

@@ -1,0 +1,38 @@
+[package]
+name = "tidal-core"
+description = "Tidal: MoE inference with RAM-resident 2-bit base planes and budgeted SSD refinement planes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+safetensors.workspace = true
+memmap2.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+seismic-io = { path = "../../vendor/magnitude/seismic-io" }
+
+[features]
+default = ["ggml"]
+# llama.cpp/ggml quantization kernels (vendor/ggml, MIT), compiled with the cc crate
+ggml = []
+# accelerators through PJRT plugins: Google TPU (libtpu.so), AWS Trainium/Inferentia (Neuron
+# PJRT plugin). Linux only; the plugin is loaded at run time. Untested on real devices.
+pjrt = []
+# read packs from a DeepSeek 3FS cluster with its user-space ring I/O (Linux; TIDAL_IO=3fs)
+hf3fs = []
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]

@@ -1,0 +1,1169 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Weight formats and matrix-vector kernels.
+//!
+//! Nested 4-bit expert format (Tidal). Each row is cut into groups of 64 weights. A group stores an
+//! asymmetric 4-bit code q in 0..=15 with w ~= min + q * scale. The code is split into two planes:
+//!   * base plane  (kept in RAM):  f16 scale, f16 min, 16 bytes holding hi = q >> 2   -> 2.5 bits/weight
+//!   * low plane   (kept on SSD):  16 bytes holding lo = q & 3                       -> 2.0 bits/weight
+//! With only the base plane the weight is reconstructed at the midpoint of its 4 possible codes,
+//! w ~= min + (4*hi + 1.5) * scale. With both planes it is the exact 4-bit value.
+//!
+//! Inside a 16-byte plane, byte j holds the codes of elements j, j+16, j+32, j+48 at bit offsets
+//! 0, 2, 4, 6. This makes the AVX2 unpack two shifts and a mask.
+//!
+//! Dense weights are stored either as bf16 (exact, for parity) or as Q8 (f16 scale + 64 x i8 per
+//! group of 64). Activations for the integer kernels are quantised per group of 64 to i8.
+
+use half::f16;
+use rayon::prelude::*;
+use std::sync::OnceLock;
+
+pub const G: usize = 64;
+pub const BASE_GROUP: usize = 20;
+pub const LOW_GROUP: usize = 16;
+pub const Q8_GROUP: usize = 66;
+
+pub fn base_bytes(rows: usize, cols: usize) -> usize {
+    rows * (cols / G) * BASE_GROUP
+}
+pub fn low_bytes(rows: usize, cols: usize) -> usize {
+    rows * (cols / G) * LOW_GROUP
+}
+pub fn q8_bytes(rows: usize, cols: usize) -> usize {
+    rows * (cols / G) * Q8_GROUP
+}
+
+#[inline]
+fn pack_codes(codes: &[u8; G], out: &mut [u8]) {
+    for j in 0..16 {
+        out[j] = (codes[j] & 3)
+            | ((codes[j + 16] & 3) << 2)
+            | ((codes[j + 32] & 3) << 4)
+            | ((codes[j + 48] & 3) << 6);
+    }
+}
+#[inline]
+fn unpack_codes(p: &[u8]) -> [u8; G] {
+    let mut c = [0u8; G];
+    for j in 0..16 {
+        let b = p[j];
+        c[j] = b & 3;
+        c[j + 16] = (b >> 2) & 3;
+        c[j + 32] = (b >> 4) & 3;
+        c[j + 48] = (b >> 6) & 3;
+    }
+    c
+}
+
+/// The scale and min a group is quantised with (after rounding to f16), and its 4-bit codes.
+/// Rounding is floor(x + 0.5) in f32, so a numpy reference can reproduce it bit for bit.
+pub fn quantize_group4(w: &[f32]) -> (f16, f16, [u8; G]) {
+    let mut mn = f32::INFINITY;
+    let mut mx = f32::NEG_INFINITY;
+    for &x in w {
+        mn = mn.min(x);
+        mx = mx.max(x);
+    }
+    let s16 = f16::from_f32((mx - mn) / 15.0);
+    let m16 = f16::from_f32(mn);
+    let s = s16.to_f32();
+    let m = m16.to_f32();
+    let mut codes = [0u8; G];
+    if s > 0.0 {
+        for (i, &x) in w.iter().enumerate() {
+            let q = ((x - m) / s + 0.5).floor();
+            codes[i] = q.clamp(0.0, 15.0) as u8;
+        }
+    }
+    (s16, m16, codes)
+}
+
+/// How group scales are chosen when packing.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub enum QuantMethod {
+    /// min/max round-to-nearest (the reference format the parity tools reproduce)
+    #[default]
+    Rtn,
+    /// search scale and min for the lowest weighted error of the 4-bit AND 2-bit-base
+    /// reconstructions together (idea from llama.cpp k-quants and importance-matrix quants)
+    Search,
+}
+
+fn codes_for(w: &[f32], s: f32, m: f32) -> [u8; G] {
+    let mut c = [0u8; G];
+    if s > 0.0 {
+        let inv = 1.0 / s;
+        for (i, &x) in w.iter().enumerate() {
+            c[i] = ((x - m) * inv + 0.5).floor().clamp(0.0, 15.0) as u8;
+        }
+    }
+    c
+}
+
+/// Weighted error of the full (4-bit) and base (2-bit midpoint) reconstructions.
+fn nested_err(w: &[f32], imp: &[f32], s: f32, m: f32, c: &[u8; G], alpha: f32) -> f32 {
+    let (mut ef, mut eb) = (0f32, 0f32);
+    for i in 0..G {
+        let q = c[i];
+        let df = w[i] - (m + q as f32 * s);
+        let db = w[i] - (m + (4.0 * (q >> 2) as f32 + 1.5) * s);
+        ef += imp[i] * df * df;
+        eb += imp[i] * db * db;
+    }
+    alpha * ef + (1.0 - alpha) * eb
+}
+
+/// Like `quantize_group4`, but searches the clipping range and refits scale and min by
+/// weighted least squares. `imp` holds per-weight importance (for example mean x^2 of the
+/// input column from a calibration run); `alpha` weighs the 4-bit error against the base error.
+pub fn quantize_group4_search(w: &[f32], imp: Option<&[f32]>, alpha: f32) -> (f16, f16, [u8; G]) {
+    const ONES: [f32; G] = [1.0; G];
+    let imp = imp.unwrap_or(&ONES);
+    let mut mn = f32::INFINITY;
+    let mut mx = f32::NEG_INFINITY;
+    for &x in w {
+        mn = mn.min(x);
+        mx = mx.max(x);
+    }
+    let r = mx - mn;
+    if r <= 0.0 {
+        return quantize_group4(w);
+    }
+    let mut best = (f32::INFINITY, f16::ZERO, f16::ZERO, [0u8; G]);
+    let grid = [0.0f32, 0.03, 0.06, 0.1, 0.15];
+    for &a in &grid {
+        for &b in &grid {
+            let (lo, hi) = (mn + a * r, mx - b * r);
+            if hi <= lo {
+                continue;
+            }
+            let mut s = (hi - lo) / 15.0;
+            let mut m = lo;
+            // one refit: weighted least squares of w ~ m + q*s for the chosen codes
+            let c = codes_for(w, s, m);
+            let (mut sw, mut sq, mut sqq, mut sx, mut sqx) = (0f32, 0f32, 0f32, 0f32, 0f32);
+            for i in 0..G {
+                let (wi, q, x) = (imp[i], c[i] as f32, w[i]);
+                sw += wi;
+                sq += wi * q;
+                sqq += wi * q * q;
+                sx += wi * x;
+                sqx += wi * q * x;
+            }
+            let det = sw * sqq - sq * sq;
+            if det > 1e-12 {
+                let s2 = (sw * sqx - sq * sx) / det;
+                let m2 = (sx - s2 * sq) / sw;
+                if s2 > 0.0 {
+                    s = s2;
+                    m = m2;
+                }
+            }
+            for _ in 0..2 {
+                let s16 = f16::from_f32(s);
+                let m16 = f16::from_f32(m);
+                let (sf, mf) = (s16.to_f32(), m16.to_f32());
+                let c = codes_for(w, sf, mf);
+                let e = nested_err(w, imp, sf, mf, &c, alpha);
+                if e < best.0 {
+                    best = (e, s16, m16, c);
+                }
+                // second pass: the un-refit range itself
+                s = (hi - lo) / 15.0;
+                m = lo;
+            }
+        }
+    }
+    (best.1, best.2, best.3)
+}
+
+/// Quantise one row (len multiple of 64) into its base and low planes.
+pub fn quantize_row_nested(w: &[f32], base: &mut [u8], low: &mut [u8]) {
+    quantize_row_nested_with(w, base, low, QuantMethod::Rtn, None, 0.5)
+}
+
+pub fn quantize_row_nested_with(
+    w: &[f32],
+    base: &mut [u8],
+    low: &mut [u8],
+    method: QuantMethod,
+    imp: Option<&[f32]>,
+    alpha: f32,
+) {
+    let groups = w.len() / G;
+    assert_eq!(base.len(), groups * BASE_GROUP);
+    assert_eq!(low.len(), groups * LOW_GROUP);
+    for g in 0..groups {
+        let wg = &w[g * G..(g + 1) * G];
+        let (s, m, codes) = match method {
+            QuantMethod::Rtn => quantize_group4(wg),
+            QuantMethod::Search => {
+                quantize_group4_search(wg, imp.map(|v| &v[g * G..(g + 1) * G]), alpha)
+            }
+        };
+        let b = &mut base[g * BASE_GROUP..(g + 1) * BASE_GROUP];
+        b[0..2].copy_from_slice(&s.to_le_bytes());
+        b[2..4].copy_from_slice(&m.to_le_bytes());
+        let mut hi = [0u8; G];
+        let mut lo = [0u8; G];
+        for i in 0..G {
+            hi[i] = codes[i] >> 2;
+            lo[i] = codes[i] & 3;
+        }
+        pack_codes(&hi, &mut b[4..20]);
+        pack_codes(&lo, &mut low[g * LOW_GROUP..(g + 1) * LOW_GROUP]);
+    }
+}
+
+/// Quantise a whole matrix [rows, cols] (row-major f32) into base and low planes.
+pub fn quantize_matrix_nested(w: &[f32], rows: usize, cols: usize) -> (Vec<u8>, Vec<u8>) {
+    quantize_matrix_nested_with(w, rows, cols, QuantMethod::Rtn, None, 0.5)
+}
+
+/// `imp`, if given, holds one importance value per input column (length `cols`).
+pub fn quantize_matrix_nested_with(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    method: QuantMethod,
+    imp: Option<&[f32]>,
+    alpha: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut base = vec![0u8; base_bytes(rows, cols)];
+    let mut low = vec![0u8; low_bytes(rows, cols)];
+    let bpr = (cols / G) * BASE_GROUP;
+    let lpr = (cols / G) * LOW_GROUP;
+    base.par_chunks_mut(bpr)
+        .zip(low.par_chunks_mut(lpr))
+        .enumerate()
+        .for_each(|(r, (b, l))| {
+            quantize_row_nested_with(&w[r * cols..(r + 1) * cols], b, l, method, imp, alpha);
+        });
+    (base, low)
+}
+
+/// Dequantise a nested row. `low = None` gives the base-plane (midpoint) reconstruction.
+pub fn dequant_row_nested(base: &[u8], low: Option<&[u8]>, out: &mut [f32]) {
+    let groups = out.len() / G;
+    for g in 0..groups {
+        let b = &base[g * BASE_GROUP..(g + 1) * BASE_GROUP];
+        let s = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let hi = unpack_codes(&b[4..20]);
+        match low {
+            Some(l) => {
+                let lo = unpack_codes(&l[g * LOW_GROUP..(g + 1) * LOW_GROUP]);
+                for i in 0..G {
+                    out[g * G + i] = m + (4 * hi[i] + lo[i]) as f32 * s;
+                }
+            }
+            None => {
+                for i in 0..G {
+                    out[g * G + i] = m + (4.0 * hi[i] as f32 + 1.5) * s;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Q8 dense
+
+pub fn quantize_row_q8(w: &[f32], out: &mut [u8]) {
+    let groups = w.len() / G;
+    for g in 0..groups {
+        let x = &w[g * G..(g + 1) * G];
+        let amax = x.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let d16 = f16::from_f32(amax / 127.0);
+        let d = d16.to_f32();
+        let o = &mut out[g * Q8_GROUP..(g + 1) * Q8_GROUP];
+        o[0..2].copy_from_slice(&d16.to_le_bytes());
+        for i in 0..G {
+            let q = if d > 0.0 {
+                (x[i] / d + 0.5).floor().clamp(-127.0, 127.0) as i8
+            } else {
+                0
+            };
+            o[2 + i] = q as u8;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- activations
+
+/// A batch of activation vectors quantised to i8 per group of 64.
+pub struct Xq {
+    pub n: usize,
+    pub cols: usize,
+    pub qs: Vec<i8>,
+    pub d: Vec<f32>,
+    pub sum: Vec<i32>,
+}
+
+impl Xq {
+    pub fn new(x: &[f32], n: usize, cols: usize) -> Self {
+        assert_eq!(x.len(), n * cols);
+        assert!(cols % G == 0);
+        let groups = n * cols / G;
+        let mut qs = vec![0i8; n * cols];
+        let mut d = vec![0f32; groups];
+        let mut sum = vec![0i32; groups];
+        for g in 0..groups {
+            let v = &x[g * G..(g + 1) * G];
+            let amax = v.iter().fold(0f32, |a, &t| a.max(t.abs()));
+            let dd = amax / 127.0;
+            d[g] = dd;
+            let inv = if dd > 0.0 { 1.0 / dd } else { 0.0 };
+            let mut s = 0i32;
+            for i in 0..G {
+                let q = (v[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                qs[g * G + i] = q;
+                s += q as i32;
+            }
+            sum[g] = s;
+        }
+        Self {
+            n,
+            cols,
+            qs,
+            d,
+            sum,
+        }
+    }
+    #[inline]
+    fn row(&self, b: usize) -> (&[i8], &[f32], &[i32]) {
+        let gpr = self.cols / G;
+        (
+            &self.qs[b * self.cols..(b + 1) * self.cols],
+            &self.d[b * gpr..(b + 1) * gpr],
+            &self.sum[b * gpr..(b + 1) * gpr],
+        )
+    }
+}
+
+fn has_avx2() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::env::var("TIDAL_NO_SIMD").is_ok() {
+                return false;
+            }
+            is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+pub fn has_vnni() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            has_avx2()
+                && std::env::var("TIDAL_NO_VNNI").is_err()
+                && is_x86_feature_detected!("avxvnni")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+pub fn simd_name() -> &'static str {
+    if has_vnni() {
+        "avx2+fma+avx-vnni"
+    } else if has_avx2() {
+        "avx2+fma"
+    } else {
+        "portable"
+    }
+}
+
+// ---------------------------------------------------------------- nested dot products (scalar)
+
+fn dot_nested_scalar(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum: &[i32]) -> f32 {
+    let groups = d.len();
+    let mut acc = 0f32;
+    for g in 0..groups {
+        let b = &base[g * BASE_GROUP..(g + 1) * BASE_GROUP];
+        let s = f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let m = f16::from_le_bytes([b[2], b[3]]).to_f32();
+        let hi = unpack_codes(&b[4..20]);
+        let x = &qs[g * G..(g + 1) * G];
+        let sx = sum[g] as f32;
+        let mut dot = 0i32;
+        match low {
+            Some(l) => {
+                let lo = unpack_codes(&l[g * LOW_GROUP..(g + 1) * LOW_GROUP]);
+                for i in 0..G {
+                    dot += ((hi[i] << 2) | lo[i]) as i32 * x[i] as i32;
+                }
+                acc += d[g] * (m * sx + s * dot as f32);
+            }
+            None => {
+                for i in 0..G {
+                    dot += hi[i] as i32 * x[i] as i32;
+                }
+                acc += d[g] * (m * sx + s * (4.0 * dot as f32 + 1.5 * sx));
+            }
+        }
+    }
+    acc
+}
+
+fn dot_q8_scalar(w: &[u8], qs: &[i8], d: &[f32]) -> f32 {
+    let groups = d.len();
+    let mut acc = 0f32;
+    for g in 0..groups {
+        let o = &w[g * Q8_GROUP..(g + 1) * Q8_GROUP];
+        let wd = f16::from_le_bytes([o[0], o[1]]).to_f32();
+        let x = &qs[g * G..(g + 1) * G];
+        let mut dot = 0i32;
+        for i in 0..G {
+            dot += (o[2 + i] as i8) as i32 * x[i] as i32;
+        }
+        acc += wd * d[g] * dot as f32;
+    }
+    acc
+}
+
+fn dot_bf16_scalar(w: &[u16], x: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let n = x.len();
+    let mut i = 0;
+    while i + 8 <= n {
+        for k in 0..8 {
+            acc[k] += f32::from_bits((w[i + k] as u32) << 16) * x[i + k];
+        }
+        i += 8;
+    }
+    let mut s: f32 = acc.iter().sum();
+    while i < n {
+        s += f32::from_bits((w[i] as u32) << 16) * x[i];
+        i += 1;
+    }
+    s
+}
+
+// ---------------------------------------------------------------- AVX2 kernels
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let lo = _mm256_castps256_ps128(v);
+        let hi = _mm256_extractf128_ps(v, 1);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        _mm_cvtss_f32(s)
+    }
+
+    /// Unpack a 16-byte plane into codes 0..31 and 32..63 (one byte per code).
+    /// Combine a 16-byte high plane and a 16-byte low plane into 4-bit codes q = 4*hi + lo,
+    /// returned as two vectors of 32 codes each (codes 0..31, codes 32..63).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn unpack_full(hp: *const u8, lp: *const u8) -> (__m256i, __m256i) {
+        let h = _mm_loadu_si128(hp as *const __m128i);
+        let l = _mm_loadu_si128(lp as *const __m128i);
+        let mcc = _mm_set1_epi8(0xCCu8 as i8);
+        let m33 = _mm_set1_epi8(0x33);
+        // X: low nibble = code j, high nibble = code j+32; Y: codes j+16 and j+48
+        let x = _mm_or_si128(
+            _mm_and_si128(_mm_slli_epi16(h, 2), mcc),
+            _mm_and_si128(l, m33),
+        );
+        let y = _mm_or_si128(
+            _mm_and_si128(h, mcc),
+            _mm_and_si128(_mm_srli_epi16(l, 2), m33),
+        );
+        let v = _mm256_set_m128i(y, x);
+        let m0f = _mm256_set1_epi8(0x0F);
+        (
+            _mm256_and_si256(v, m0f),
+            _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn unpack(p: *const u8) -> (__m256i, __m256i) {
+        let v = _mm_loadu_si128(p as *const __m128i);
+        let m3 = _mm256_set1_epi8(3);
+        let a = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(v, 2), v), m3);
+        let b = _mm256_and_si256(
+            _mm256_set_m128i(_mm_srli_epi16(v, 6), _mm_srli_epi16(v, 4)),
+            m3,
+        );
+        (a, b)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_nested(
+        base: &[u8],
+        low: Option<&[u8]>,
+        qs: &[i8],
+        d: &[f32],
+        sum: &[i32],
+    ) -> f32 {
+        let groups = d.len();
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = _mm256_setzero_ps();
+        let mut sacc = 0f32;
+        let bp = base.as_ptr();
+        let xp = qs.as_ptr();
+        for g in 0..groups {
+            let b = bp.add(g * BASE_GROUP);
+            let s = f16::from_bits(u16::from_le_bytes([*b, *b.add(1)])).to_f32();
+            let m = f16::from_bits(u16::from_le_bytes([*b.add(2), *b.add(3)])).to_f32();
+            let (mut c0, mut c1) = unpack(b.add(4));
+            let sx = *sum.get_unchecked(g) as f32;
+            let dg = *d.get_unchecked(g);
+            let mul;
+            match low {
+                Some(l) => {
+                    let (f0, f1) = unpack_full(b.add(4), l.as_ptr().add(g * LOW_GROUP));
+                    c0 = f0;
+                    c1 = f1;
+                    sacc += dg * m * sx;
+                    mul = dg * s;
+                }
+                None => {
+                    sacc += dg * (m * sx + 1.5 * s * sx);
+                    mul = 4.0 * dg * s;
+                }
+            }
+            let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
+            let p = _mm256_add_epi16(_mm256_maddubs_epi16(c0, x0), _mm256_maddubs_epi16(c1, x1));
+            let p32 = _mm256_madd_epi16(p, ones);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(mul), acc);
+        }
+        hsum(acc) + sacc
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn h2f(p: *const u8) -> f32 {
+        _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+            u16::from_le_bytes([*p, *p.add(1)]) as i32,
+        )))
+    }
+
+    /// R rows of a nested matrix against one activation vector.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_nested_rows<const R: usize>(
+        base: [*const u8; R],
+        low: Option<[*const u8; R]>,
+        qs: &[i8],
+        d: &[f32],
+        sum: &[i32],
+    ) -> [f32; R] {
+        let groups = d.len();
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); R];
+        let mut sacc = [0f32; R];
+        let xp = qs.as_ptr();
+        for g in 0..groups {
+            let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
+            let sx = *sum.get_unchecked(g) as f32;
+            let dg = *d.get_unchecked(g);
+            for r in 0..R {
+                let b = base[r].add(g * BASE_GROUP);
+                let s = h2f(b);
+                let m = h2f(b.add(2));
+                let (mut c0, mut c1) = unpack(b.add(4));
+                let mul;
+                match low {
+                    Some(l) => {
+                        let (f0, f1) = unpack_full(b.add(4), l[r].add(g * LOW_GROUP));
+                        c0 = f0;
+                        c1 = f1;
+                        sacc[r] += dg * m * sx;
+                        mul = dg * s;
+                    }
+                    None => {
+                        sacc[r] += dg * sx * (m + 1.5 * s);
+                        mul = 4.0 * dg * s;
+                    }
+                }
+                let p =
+                    _mm256_add_epi16(_mm256_maddubs_epi16(c0, x0), _mm256_maddubs_epi16(c1, x1));
+                acc[r] = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones)),
+                    _mm256_set1_ps(mul),
+                    acc[r],
+                );
+            }
+        }
+        let mut out = [0f32; R];
+        for r in 0..R {
+            out[r] = hsum(acc[r]) + sacc[r];
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q8_rows<const R: usize>(w: [*const u8; R], qs: &[i8], d: &[f32]) -> [f32; R] {
+        let groups = d.len();
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); R];
+        let xp = qs.as_ptr();
+        for g in 0..groups {
+            let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
+            let dg = *d.get_unchecked(g);
+            for r in 0..R {
+                let o = w[r].add(g * Q8_GROUP);
+                let wd = h2f(o);
+                let w0 = _mm256_loadu_si256(o.add(2) as *const __m256i);
+                let w1 = _mm256_loadu_si256(o.add(34) as *const __m256i);
+                let p0 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_sign_epi8(w0, w0), _mm256_sign_epi8(x0, w0)),
+                    ones,
+                );
+                let p1 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_sign_epi8(w1, w1), _mm256_sign_epi8(x1, w1)),
+                    ones,
+                );
+                acc[r] = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_add_epi32(p0, p1)),
+                    _mm256_set1_ps(wd * dg),
+                    acc[r],
+                );
+            }
+        }
+        let mut out = [0f32; R];
+        for r in 0..R {
+            out[r] = hsum(acc[r]);
+        }
+        out
+    }
+
+    /// Same as `dot_nested_rows` with AVX-VNNI (one dpbusd instead of maddubs + madd), 4 rows,
+    /// with the 8 f16 scales/mins of a group converted in one instruction.
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn dot_nested_rows_vnni<const R: usize>(
+        base: [*const u8; R],
+        low: Option<[*const u8; R]>,
+        qs: &[i8],
+        d: &[f32],
+        sum: &[i32],
+    ) -> [f32; R] {
+        debug_assert!(R == 4);
+        let groups = d.len();
+        let mut acc = [_mm256_setzero_ps(); R];
+        let mut sacc = _mm_setzero_ps();
+        let xp = qs.as_ptr();
+        let is_low = low.is_some();
+        for g in 0..groups {
+            let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
+            let sx = *sum.get_unchecked(g) as f32;
+            let dg = *d.get_unchecked(g);
+            // gather scale and min of the 4 rows: lanes 0-3 scales, 4-7 mins
+            let rd = |r: usize, o: usize| {
+                (base[r].add(g * BASE_GROUP + o) as *const u16).read_unaligned() as i16
+            };
+            let sm = _mm256_cvtph_ps(_mm_setr_epi16(
+                rd(0, 0),
+                rd(1, 0),
+                rd(2, 0),
+                rd(3, 0),
+                rd(0, 2),
+                rd(1, 2),
+                rd(2, 2),
+                rd(3, 2),
+            ));
+            let sv = _mm256_castps256_ps128(sm);
+            let mv = _mm256_extractf128_ps(sm, 1);
+            let dsx = _mm_set1_ps(dg * sx);
+            let mulv;
+            if is_low {
+                sacc = _mm_fmadd_ps(dsx, mv, sacc);
+                mulv = _mm_mul_ps(_mm_set1_ps(dg), sv);
+            } else {
+                sacc = _mm_fmadd_ps(dsx, _mm_fmadd_ps(_mm_set1_ps(1.5), sv, mv), sacc);
+                mulv = _mm_mul_ps(_mm_set1_ps(4.0 * dg), sv);
+            }
+            let mut mula = [0f32; 4];
+            _mm_storeu_ps(mula.as_mut_ptr(), mulv);
+            for r in 0..R {
+                let b = base[r].add(g * BASE_GROUP);
+                let (c0, c1) = match low {
+                    Some(l) => unpack_full(b.add(4), l[r].add(g * LOW_GROUP)),
+                    None => unpack(b.add(4)),
+                };
+                let p = _mm256_dpbusd_avx_epi32(
+                    _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), c0, x0),
+                    c1,
+                    x1,
+                );
+                acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(mula[r]), acc[r]);
+            }
+        }
+        let mut sa = [0f32; 4];
+        _mm_storeu_ps(sa.as_mut_ptr(), sacc);
+        let mut out = [0f32; R];
+        for r in 0..R {
+            out[r] = hsum(acc[r]) + sa[r];
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn dot_q8_rows_vnni<const R: usize>(
+        w: [*const u8; R],
+        qs: &[i8],
+        d: &[f32],
+    ) -> [f32; R] {
+        let groups = d.len();
+        let mut acc = [_mm256_setzero_ps(); R];
+        let xp = qs.as_ptr();
+        for g in 0..groups {
+            let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
+            let dg = *d.get_unchecked(g);
+            for r in 0..R {
+                let o = w[r].add(g * Q8_GROUP);
+                let wd = h2f(o);
+                let w0 = _mm256_loadu_si256(o.add(2) as *const __m256i);
+                let w1 = _mm256_loadu_si256(o.add(34) as *const __m256i);
+                let p = _mm256_dpbusd_avx_epi32(
+                    _mm256_setzero_si256(),
+                    _mm256_sign_epi8(w0, w0),
+                    _mm256_sign_epi8(x0, w0),
+                );
+                let p =
+                    _mm256_dpbusd_avx_epi32(p, _mm256_sign_epi8(w1, w1), _mm256_sign_epi8(x1, w1));
+                acc[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(wd * dg), acc[r]);
+            }
+        }
+        let mut out = [0f32; R];
+        for r in 0..R {
+            out[r] = hsum(acc[r]);
+        }
+        out
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_q8(w: &[u8], qs: &[i8], d: &[f32]) -> f32 {
+        let groups = d.len();
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = _mm256_setzero_ps();
+        let wp = w.as_ptr();
+        let xp = qs.as_ptr();
+        for g in 0..groups {
+            let o = wp.add(g * Q8_GROUP);
+            let wd = f16::from_bits(u16::from_le_bytes([*o, *o.add(1)])).to_f32();
+            let mut p32 = _mm256_setzero_si256();
+            for h in 0..2 {
+                let wv = _mm256_loadu_si256(o.add(2 + 32 * h) as *const __m256i);
+                let xv = _mm256_loadu_si256(xp.add(g * G + 32 * h) as *const __m256i);
+                let ax = _mm256_sign_epi8(wv, wv);
+                let sy = _mm256_sign_epi8(xv, wv);
+                p32 = _mm256_add_epi32(p32, _mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), ones));
+            }
+            acc = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(p32),
+                _mm256_set1_ps(wd * *d.get_unchecked(g)),
+                acc,
+            );
+        }
+        hsum(acc)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_bf16(w: &[u16], x: &[f32]) -> f32 {
+        let n = x.len();
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        let mut i = 0;
+        while i + 16 <= n {
+            let w0 = _mm_loadu_si128(wp.add(i) as *const __m128i);
+            let w1 = _mm_loadu_si128(wp.add(i + 8) as *const __m128i);
+            let f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w0), 16));
+            let f1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w1), 16));
+            a0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xp.add(i)), a0);
+            a1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xp.add(i + 8)), a1);
+            i += 16;
+        }
+        let mut s = hsum(_mm256_add_ps(a0, a1));
+        while i < n {
+            s += f32::from_bits((w[i] as u32) << 16) * x[i];
+            i += 1;
+        }
+        s
+    }
+}
+
+#[inline]
+pub fn dot_nested(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum: &[i32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        return unsafe { avx2::dot_nested(base, low, qs, d, sum) };
+    }
+    dot_nested_scalar(base, low, qs, d, sum)
+}
+#[inline]
+pub fn dot_q8(w: &[u8], qs: &[i8], d: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        return unsafe { avx2::dot_q8(w, qs, d) };
+    }
+    dot_q8_scalar(w, qs, d)
+}
+#[inline]
+pub fn dot_bf16(w: &[u16], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        return unsafe { avx2::dot_bf16(w, x) };
+    }
+    dot_bf16_scalar(w, x)
+}
+
+// ---------------------------------------------------------------- matrix kernels
+
+/// y[b][r] = W[r] . x[b] for a nested matrix, single-threaded (callers parallelise over experts).
+pub fn matmul_nested(
+    base: &[u8],
+    low: Option<&[u8]>,
+    rows: usize,
+    cols: usize,
+    x: &Xq,
+    out: &mut [f32],
+) {
+    let bpr = (cols / G) * BASE_GROUP;
+    let lpr = (cols / G) * LOW_GROUP;
+    let n = x.n;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && rows % 4 == 0 {
+        for r in (0..rows).step_by(4) {
+            let bp: [*const u8; 4] =
+                std::array::from_fn(|i| base[(r + i) * bpr..(r + i + 1) * bpr].as_ptr());
+            let lp: Option<[*const u8; 4]> =
+                low.map(|l| std::array::from_fn(|i| l[(r + i) * lpr..(r + i + 1) * lpr].as_ptr()));
+            for b in 0..n {
+                let (qs, d, sum) = x.row(b);
+                let o = unsafe {
+                    if has_vnni() {
+                        avx2::dot_nested_rows_vnni::<4>(bp, lp, qs, d, sum)
+                    } else {
+                        avx2::dot_nested_rows::<4>(bp, lp, qs, d, sum)
+                    }
+                };
+                for i in 0..4 {
+                    out[b * rows + r + i] = o[i];
+                }
+            }
+        }
+        return;
+    }
+    for r in 0..rows {
+        let br = &base[r * bpr..(r + 1) * bpr];
+        let lr = low.map(|l| &l[r * lpr..(r + 1) * lpr]);
+        for b in 0..n {
+            let (qs, d, sum) = x.row(b);
+            out[b * rows + r] = dot_nested(br, lr, qs, d, sum);
+        }
+    }
+}
+
+/// A dense weight matrix in RAM.
+pub enum Dense<'a> {
+    /// nested 4-bit: base planes, low planes
+    Q4(&'a [u8], &'a [u8]),
+    Bf16(&'a [u16]),
+    Q8(&'a [u8]),
+    F32(&'a [f32]),
+    /// llama.cpp/ggml blocks, multiplied with ggml's kernels
+    Gg(crate::ggml::GgType, &'a [u8]),
+}
+
+/// y[b][r] = W[r] . x[b], parallel over rows. x is f32 [n, cols].
+pub fn matmul_dense(w: &Dense, rows: usize, cols: usize, x: &[f32], n: usize, out: &mut [f32]) {
+    if let Dense::Gg(t, data) = w {
+        crate::ggml::matmul(*t, data, rows, cols, x, n, out);
+        return;
+    }
+    const CH: usize = 16;
+    let mut tmp = vec![0f32; rows * n];
+    match w {
+        Dense::Q4(base, low) => {
+            let xq = Xq::new(x, n, cols);
+            let bpr = (cols / G) * BASE_GROUP;
+            let lpr = (cols / G) * LOW_GROUP;
+            // out is [n][rows]; compute per chunk of rows into a [rows_chunk][n] tile via matmul_nested
+            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
+                let r0 = c * CH;
+                let rn = o.len() / n;
+                let mut t = vec![0f32; rn * n];
+                matmul_nested(
+                    &base[r0 * bpr..(r0 + rn) * bpr],
+                    Some(&low[r0 * lpr..(r0 + rn) * lpr]),
+                    rn,
+                    cols,
+                    &xq,
+                    &mut t,
+                );
+                for b in 0..n {
+                    for i in 0..rn {
+                        o[i * n + b] = t[b * rn + i];
+                    }
+                }
+            });
+        }
+        Dense::Q8(wq) => {
+            let xq = Xq::new(x, n, cols);
+            let bpr = (cols / G) * Q8_GROUP;
+            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
+                let r0 = c * CH;
+                let rn = o.len() / n;
+                #[cfg(target_arch = "x86_64")]
+                if has_avx2() && rn % 4 == 0 {
+                    for i in (0..rn).step_by(4) {
+                        let wp: [*const u8; 4] =
+                            std::array::from_fn(|k| wq[(r0 + i + k) * bpr..].as_ptr());
+                        for b in 0..n {
+                            let (qs, d, _) = xq.row(b);
+                            let v = unsafe {
+                                if has_vnni() {
+                                    avx2::dot_q8_rows_vnni::<4>(wp, qs, d)
+                                } else {
+                                    avx2::dot_q8_rows::<4>(wp, qs, d)
+                                }
+                            };
+                            for k in 0..4 {
+                                o[(i + k) * n + b] = v[k];
+                            }
+                        }
+                    }
+                    return;
+                }
+                for i in 0..rn {
+                    let wr = &wq[(r0 + i) * bpr..(r0 + i + 1) * bpr];
+                    for b in 0..n {
+                        let (qs, d, _) = xq.row(b);
+                        o[i * n + b] = dot_q8(wr, qs, d);
+                    }
+                }
+            });
+        }
+        Dense::Bf16(wb) => {
+            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
+                let r0 = c * CH;
+                let rn = o.len() / n;
+                for i in 0..rn {
+                    let wr = &wb[(r0 + i) * cols..(r0 + i + 1) * cols];
+                    for b in 0..n {
+                        o[i * n + b] = dot_bf16(wr, &x[b * cols..(b + 1) * cols]);
+                    }
+                }
+            });
+        }
+        Dense::F32(wf) => {
+            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
+                let r0 = c * CH;
+                let rn = o.len() / n;
+                for i in 0..rn {
+                    let wr = &wf[(r0 + i) * cols..(r0 + i + 1) * cols];
+                    for b in 0..n {
+                        let xb = &x[b * cols..(b + 1) * cols];
+                        o[i * n + b] = wr.iter().zip(xb).map(|(a, c)| a * c).sum();
+                    }
+                }
+            });
+        }
+        Dense::Gg(..) => unreachable!(),
+    }
+    // tmp is [rows][n]; transpose to [n][rows]
+    for r in 0..rows {
+        for b in 0..n {
+            out[b * rows + r] = tmp[r * n + b];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rng(seed: &mut u64) -> f32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        ((*seed >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0
+    }
+
+    #[test]
+    fn search_lowers_nested_error() {
+        let (rows, cols) = (64usize, 256usize);
+        let mut st = 3u64;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|_| {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = (st >> 40) as f32 / (1u64 << 24) as f32;
+                // heavy-ish tails, like real weights
+                (u - 0.5) * (1.0 + 6.0 * (u - 0.5).abs().powi(3))
+            })
+            .collect();
+        let err = |m: QuantMethod, full: bool| {
+            let (b, l) = quantize_matrix_nested_with(&w, rows, cols, m, None, 0.5);
+            let bpr = (cols / G) * BASE_GROUP;
+            let lpr = (cols / G) * LOW_GROUP;
+            let mut out = vec![0f32; cols];
+            let mut e = 0f64;
+            for r in 0..rows {
+                let lo = if full {
+                    Some(&l[r * lpr..(r + 1) * lpr])
+                } else {
+                    None
+                };
+                dequant_row_nested(&b[r * bpr..(r + 1) * bpr], lo, &mut out);
+                for c in 0..cols {
+                    e += ((w[r * cols + c] - out[c]) as f64).powi(2);
+                }
+            }
+            e
+        };
+        let (rf, rb) = (err(QuantMethod::Rtn, true), err(QuantMethod::Rtn, false));
+        let (sf, sb) = (
+            err(QuantMethod::Search, true),
+            err(QuantMethod::Search, false),
+        );
+        eprintln!("full err rtn {rf:.3} search {sf:.3}; base err rtn {rb:.3} search {sb:.3}");
+        assert!(sf + sb < rf + rb);
+    }
+
+    #[test]
+    fn nested_roundtrip_and_kernels() {
+        for rows in [37usize, 40] {
+            let cols = 256;
+            let mut s = 0x1234_5678_9abc_def1u64;
+            let w: Vec<f32> = (0..rows * cols).map(|_| rng(&mut s) * 0.05).collect();
+            let x: Vec<f32> = (0..2 * cols).map(|_| rng(&mut s)).collect();
+            let (base, low) = quantize_matrix_nested(&w, rows, cols);
+            let xq = Xq::new(&x, 2, cols);
+            // dequantised reference with the same quantised activations
+            let xd: Vec<f32> = (0..2 * cols)
+                .map(|i| xq.qs[i] as f32 * xq.d[i / G])
+                .collect();
+            let bpr = base.len() / rows;
+            let lpr = low.len() / rows;
+            let mut row = vec![0f32; cols];
+            for full in [true, false] {
+                let mut out = vec![0f32; 2 * rows];
+                matmul_nested(
+                    &base,
+                    if full { Some(&low) } else { None },
+                    rows,
+                    cols,
+                    &xq,
+                    &mut out,
+                );
+                for r in 0..rows {
+                    dequant_row_nested(
+                        &base[r * bpr..(r + 1) * bpr],
+                        if full {
+                            Some(&low[r * lpr..(r + 1) * lpr])
+                        } else {
+                            None
+                        },
+                        &mut row,
+                    );
+                    if full {
+                        // full reconstruction is within half a step of the original
+                        for g in 0..cols / G {
+                            let wg = &w[r * cols + g * G..r * cols + (g + 1) * G];
+                            let mx = wg.iter().cloned().fold(f32::MIN, f32::max);
+                            let mn = wg.iter().cloned().fold(f32::MAX, f32::min);
+                            let step = (mx - mn) / 15.0;
+                            for i in 0..G {
+                                assert!((row[g * G + i] - wg[i]).abs() <= step * 0.51 + 1e-4);
+                            }
+                        }
+                    }
+                    for b in 0..2 {
+                        let refv: f32 = row
+                            .iter()
+                            .zip(&xd[b * cols..(b + 1) * cols])
+                            .map(|(a, c)| a * c)
+                            .sum();
+                        let got = out[b * rows + r];
+                        assert!(
+                            (got - refv).abs() < 1e-3 * (1.0 + refv.abs()),
+                            "full={full} r={r} {got} vs {refv}"
+                        );
+                        let sc = dot_nested_scalar(
+                            &base[r * bpr..(r + 1) * bpr],
+                            if full {
+                                Some(&low[r * lpr..(r + 1) * lpr])
+                            } else {
+                                None
+                            },
+                            xq.row(b).0,
+                            xq.row(b).1,
+                            xq.row(b).2,
+                        );
+                        assert!((got - sc).abs() < 1e-4 * (1.0 + sc.abs()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_kernels_agree() {
+        let (rows, cols) = (52, 192);
+        let mut s = 99u64;
+        let w: Vec<f32> = (0..rows * cols).map(|_| rng(&mut s)).collect();
+        let x: Vec<f32> = (0..3 * cols).map(|_| rng(&mut s)).collect();
+        let wb: Vec<u16> = w
+            .iter()
+            .map(|v| half::bf16::from_f32(*v).to_bits())
+            .collect();
+        let mut wq = vec![0u8; q8_bytes(rows, cols)];
+        for r in 0..rows {
+            quantize_row_q8(
+                &w[r * cols..(r + 1) * cols],
+                &mut wq[r * (cols / G) * Q8_GROUP..(r + 1) * (cols / G) * Q8_GROUP],
+            );
+        }
+        let mut of = vec![0f32; 3 * rows];
+        let mut ob = vec![0f32; 3 * rows];
+        let mut oq = vec![0f32; 3 * rows];
+        matmul_dense(&Dense::F32(&w), rows, cols, &x, 3, &mut of);
+        matmul_dense(&Dense::Bf16(&wb), rows, cols, &x, 3, &mut ob);
+        matmul_dense(&Dense::Q8(&wq), rows, cols, &x, 3, &mut oq);
+        for i in 0..3 * rows {
+            assert!((of[i] - ob[i]).abs() < 0.05, "bf16 {} {}", of[i], ob[i]);
+            assert!((of[i] - oq[i]).abs() < 0.15, "q8 {} {}", of[i], oq[i]);
+        }
+        let xq = Xq::new(&x, 3, cols);
+        let bpr = (cols / G) * Q8_GROUP;
+        for r in 0..rows {
+            for b in 0..3 {
+                let (qs, d, _) = xq.row(b);
+                let a = dot_q8_scalar(&wq[r * bpr..(r + 1) * bpr], qs, d);
+                assert!((a - oq[b * rows + r]).abs() < 1e-3 * (1.0 + a.abs()));
+                let c =
+                    dot_bf16_scalar(&wb[r * cols..(r + 1) * cols], &x[b * cols..(b + 1) * cols]);
+                assert!((c - ob[b * rows + r]).abs() < 1e-3 * (1.0 + c.abs()));
+            }
+        }
+    }
+}

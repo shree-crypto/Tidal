@@ -1,0 +1,9 @@
+cg-llama-q4km 8.759455
+cg-llama-q2k 22.392263
+cg-tidal-t2-c500 15.96 19.6 83
+cg-tidal-t4-c500 16.05 15.8 94
+cg-llama-q4km 9.524522
+cg-llama-q2k 24.060141
+cg-tidal-t2-c500 16.44 14.1 90
+cg-tidal-t4-c500 16.43 13.4 95
+DONE

@@ -1,0 +1,12 @@
+/target/
+/dist/
+*.gguf
+*.safetensors
+/packs/
+/models/
+tools/parity/out/
+tools/aws/state.json
+tools/aws/kit.zip
+tools/aws/aws-results/
+__pycache__/
+*.pyc

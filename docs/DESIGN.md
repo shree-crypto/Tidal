@@ -1,0 +1,74 @@
+# Tidal design
+
+## Storage layout (`tidal pack`)
+
+* `base.bin`: per (layer, expert), the base planes of gate, up and down. Per 64 weights: f16 scale,
+  f16 min and 64 two-bit high codes = 2.5 bits per weight. Loaded whole into RAM.
+* `low.bin`: per (layer, expert), the 64 two-bit low codes per group = 2.0 bits per weight, one
+  4096-aligned record per expert, read unbuffered.
+* `dense.bin`: attention, embeddings and head as bf16 (exact), Q8 or nested 4-bit (both planes in
+  RAM); norms and routers in f32.
+* Reconstruction: base only, `w = min + (4*hi + 1.5) * scale` (midpoint of the four codes the low
+  plane could add). Base + low: the exact asymmetric 4-bit value `min + (4*hi + lo) * scale`.
+* Inside a 16-byte plane, byte j holds the codes of elements j, j+16, j+32, j+48, so AVX2 unpacks
+  a plane with two shifts and a mask.
+
+## Decode policy (`--mode tidal`)
+
+Per layer and token, the router picks top-k experts. The top `--refine-top` of them by gate weight
+run refined if their low planes are in RAM. If not, a read is queued if the token's byte budget
+(`--budget-mb`) still allows it, and the expert runs on its base plane now. With lookahead (default
+on), the next layer's router is applied to the current hidden state and the predicted experts'
+reads are queued one layer early. Prefill reads every used expert's low planes and runs exact
+4-bit. `--mode full` refines every expert and waits for the SSD; `--mode base` never refines.
+
+## SSD reads
+
+Reads go through magnitude's `seismic-io` engine (vendored): io_uring + O_DIRECT on Linux,
+overlapped `ReadFile` with `FILE_FLAG_NO_BUFFERING` on Windows. A blocking fetch is submitted as
+due now; a decode refinement is submitted as read-ahead, which the engine orders behind due reads.
+`TIDAL_IO=direct` switches to Tidal's own positional direct reader.
+
+## Memory lending (`sched.rs`)
+
+Each active agent holds a KV reservation (context length x bytes per token). When an agent pauses,
+its KV is written once to a file and 75% of its reservation (`--guard 0.25` keeps the rest back) is
+added to the refinement cache. On resume, the cache shrinks first (least recently used entries are
+evicted), then the KV is read back.
+
+## Kernels
+
+* Activations are quantized to int8 per 64 values (as llama.cpp does).
+* Nested and Q8 matrix-vector kernels process 4 rows per pass, use F16C for scales and AVX-VNNI
+  `vpdpbusd` where the CPU has it (Zen 4/5, Intel Alder Lake and later), AVX2 `maddubs` otherwise,
+  and a portable fallback. `TIDAL_NO_VNNI=1` and `TIDAL_NO_SIMD=1` force the slower paths.
+* Several agents' decode tokens can run in one forward pass (`forward_batch`, `bench --batch on`),
+  so dense weights are read once per step instead of once per agent.
+
+## 4-bit KV cache
+
+Asymmetric 4-bit with f16 scale and min per 32 values (5 bits per value). Attention reads the packed
+form directly.
+
+## Why llama.cpp is still faster when everything fits in RAM
+
+Measured with perf on the same VM. In order of likely size:
+
+1. Expert parallelism. Tidal runs each expert's three matrix products on one thread and spreads
+   experts over threads; llama.cpp's `mul_mat_id` splits the rows of all experts over all threads,
+   which balances better at 8 experts on 4 to 8 threads.
+2. Thread dispatch. Tidal starts about 100 rayon parallel regions per token; ggml keeps a persistent
+   pool with spin barriers.
+3. Allocation. Tidal allocates new vectors per layer (page faults and zeroing are about 5% of
+   time); ggml plans its buffers once.
+4. Shared activation quantization. q, k and v quantize the same input three times in Tidal.
+
+What was already brought in: int8 activations and the sign trick, 4-row kernels, VNNI, 4-bit dense
+weights, batched decoding. Gap at one agent went from about 2.4x to about 1.5x.
+
+## What applies from vLLM on a CPU laptop
+
+vLLM is built for GPUs: PagedAttention kernels, CUDA graphs and FlashAttention do not apply on a
+CPU. Continuous batching does, and Tidal now batches concurrent agents (1.4x more total tokens/s at
+4 agents). Paged KV blocks would help memory when agents share prompt prefixes; that is not built
+yet.

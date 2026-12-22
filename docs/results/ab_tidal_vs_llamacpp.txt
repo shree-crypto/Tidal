@@ -1,0 +1,18 @@
+tidal-full-1 16.63
+tidal-t25-1 17.65 16.2
+tidal-fullssd-1 6.07 201.3
+tidal-full-4batch 22.99
+llama-q4km-1 24.854846
+llama-q4km-4batch-TG     39.33 
+tidal-full-1 15.34
+tidal-t25-1 18.59 18.0
+tidal-fullssd-1 7.44 201.3
+tidal-full-4batch 23.05
+llama-q4km-1 24.102612
+llama-q4km-4batch-TG     38.07 
+tidal-full-1 16.15
+tidal-t25-1 16.38 21.9
+tidal-fullssd-1 7.12 201.3
+tidal-full-4batch 22.18
+llama-q4km-1 24.389270
+llama-q4km-4batch-TG     31.69 

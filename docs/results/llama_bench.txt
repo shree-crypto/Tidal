@@ -1,0 +1,4 @@
+llama.cpp q4_k_m pp 105.895113
+llama.cpp q4_k_m tg 25.572487
+llama.cpp q2_k pp 91.200393
+llama.cpp q2_k tg 28.554303

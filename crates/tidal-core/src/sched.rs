@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Several agents (sessions) sharing one model, with pause-driven memory lending: when an agent
+//! pauses (for example while it waits on a tool call) its KV cache is written once to SSD and the
+//! RAM it held is lent to the refinement cache. On resume the cache shrinks back first, then the
+//! KV is read back. A guard fraction of each lent reservation is held back so a burst of resumes
+//! cannot overrun the budget.
+
+use crate::kv::KvMode;
+use crate::model::{Model, Session};
+use anyhow::Result;
+use std::path::PathBuf;
+
+pub struct Agent {
+    pub sess: Session,
+    pub paused: bool,
+    pub spilled: bool,
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct LendStats {
+    pub pauses: u64,
+    pub spill_bytes: u64,
+    pub restore_bytes: u64,
+    pub spill_s: f64,
+    pub restore_s: f64,
+}
+
+pub struct Engine {
+    pub model: Model,
+    pub agents: Vec<Agent>,
+    /// total RAM budget for the engine (bytes)
+    pub budget: usize,
+    /// RAM held back for buffers and the runtime
+    pub runtime_reserve: usize,
+    /// KV reservation per active agent (context length x bytes per token)
+    pub kv_reserve: usize,
+    pub lending: bool,
+    /// fraction of a paused agent's reservation that is NOT lent
+    pub guard: f64,
+    pub spill_dir: PathBuf,
+    pub stats: LendStats,
+}
+
+impl Engine {
+    pub fn new(
+        model: Model,
+        n_agents: usize,
+        kv: KvMode,
+        ctx: usize,
+        budget: usize,
+        runtime_reserve: usize,
+        lending: bool,
+        guard: f64,
+        spill_dir: PathBuf,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(&spill_dir)?;
+        let agents: Vec<Agent> = (0..n_agents)
+            .map(|_| Agent {
+                sess: model.new_session(kv),
+                paused: false,
+                spilled: false,
+            })
+            .collect();
+        let kv_reserve = ctx * agents[0].sess.kv.bytes_per_token();
+        let e = Self {
+            model,
+            agents,
+            budget,
+            runtime_reserve,
+            kv_reserve,
+            lending,
+            guard,
+            spill_dir,
+            stats: LendStats::default(),
+        };
+        let cap = e.cache_capacity();
+        if cap == 0 {
+            eprintln!(
+            "warning: no room for refinement planes: {:.2} GB budget < dense {:.2} + base {:.2} + KV {:.2} + reserve {:.2} GB",
+            budget as f64 / 1e9,
+            e.model.dense_bytes() as f64 / 1e9,
+            e.model.store.base_bytes_total() as f64 / 1e9,
+            (n_agents * kv_reserve) as f64 / 1e9,
+            runtime_reserve as f64 / 1e9
+            );
+        }
+        e.model.store.set_capacity(cap);
+        Ok(e)
+    }
+
+    /// RAM left for refinement planes under the current pause state.
+    pub fn cache_capacity(&self) -> usize {
+        let fixed =
+            self.model.dense_bytes() + self.model.store.base_bytes_total() + self.runtime_reserve;
+        let mut kv = 0f64;
+        for a in &self.agents {
+            if a.paused && self.lending {
+                kv += self.kv_reserve as f64 * self.guard;
+            } else {
+                kv += self.kv_reserve as f64;
+            }
+        }
+        self.budget.saturating_sub(fixed + kv as usize)
+    }
+
+    fn spill_path(&self, i: usize) -> PathBuf {
+        self.spill_dir.join(format!("agent{i}.kv"))
+    }
+
+    pub fn pause(&mut self, i: usize) -> Result<()> {
+        if self.agents[i].paused {
+            return Ok(());
+        }
+        self.stats.pauses += 1;
+        if self.lending {
+            let p = self.spill_path(i);
+            let t = std::time::Instant::now();
+            let n = self.agents[i].sess.kv.spill(&p)?;
+            self.stats.spill_s += t.elapsed().as_secs_f64();
+            self.stats.spill_bytes += n as u64;
+            self.agents[i].spilled = true;
+        }
+        self.agents[i].paused = true;
+        let cap = self.cache_capacity();
+        self.model.store.set_capacity(cap);
+        Ok(())
+    }
+
+    pub fn resume(&mut self, i: usize) -> Result<()> {
+        if !self.agents[i].paused {
+            return Ok(());
+        }
+        self.agents[i].paused = false;
+        // shrink the cache before the KV comes back
+        let cap = self.cache_capacity();
+        self.model.store.set_capacity(cap);
+        if self.agents[i].spilled {
+            let p = self.spill_path(i);
+            let t = std::time::Instant::now();
+            let n = self.agents[i].sess.kv.restore(&p)?;
+            self.stats.restore_s += t.elapsed().as_secs_f64();
+            self.stats.restore_bytes += n as u64;
+            self.agents[i].spilled = false;
+            std::fs::remove_file(&p).ok();
+        }
+        Ok(())
+    }
+}

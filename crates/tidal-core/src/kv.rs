@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! KV cache: f32 (exact) or 4-bit (asymmetric, groups of 32 inside each head vector, f16 scale and
+//! min: 5 bits per value). Attention runs directly on the packed form.
+
+use anyhow::Result;
+use half::f16;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+pub const KG: usize = 32;
+const KQ_GROUP: usize = 4 + KG / 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvMode {
+    F32,
+    Q4,
+}
+
+impl KvMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "f32" => Some(Self::F32),
+            "q4" => Some(Self::Q4),
+            _ => None,
+        }
+    }
+}
+
+pub struct KvCache {
+    pub mode: KvMode,
+    pub layers: usize,
+    pub kv_dim: usize,
+    pub head_dim: usize,
+    pub len: usize,
+    /// read-only prefix blocks shared with other sessions (see `PrefixPool`)
+    shared: Vec<Arc<KvBlock>>,
+    shared_hashes: Vec<u64>,
+    /// private K/V per layer for positions shared_len()..len
+    k: Vec<Vec<u8>>,
+    v: Vec<Vec<u8>>,
+}
+
+pub fn quantize_kv(x: &[f32], out: &mut [u8]) {
+    for (g, o) in out.chunks_exact_mut(KQ_GROUP).enumerate() {
+        let v = &x[g * KG..(g + 1) * KG];
+        let mn = v.iter().cloned().fold(f32::INFINITY, f32::min);
+        let mx = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let s16 = f16::from_f32((mx - mn) / 15.0);
+        let m16 = f16::from_f32(mn);
+        let (s, m) = (s16.to_f32(), m16.to_f32());
+        o[0..2].copy_from_slice(&s16.to_le_bytes());
+        o[2..4].copy_from_slice(&m16.to_le_bytes());
+        for j in 0..KG / 2 {
+            let q = |x: f32| {
+                if s > 0.0 {
+                    ((x - m) / s + 0.5).floor().clamp(0.0, 15.0) as u8
+                } else {
+                    0
+                }
+            };
+            o[4 + j] = q(v[2 * j]) | (q(v[2 * j + 1]) << 4);
+        }
+    }
+}
+
+fn dequant_kv(p: &[u8], out: &mut [f32]) {
+    for (g, o) in p.chunks_exact(KQ_GROUP).enumerate() {
+        let s = f16::from_le_bytes([o[0], o[1]]).to_f32();
+        let m = f16::from_le_bytes([o[2], o[3]]).to_f32();
+        for j in 0..KG / 2 {
+            out[g * KG + 2 * j] = m + (o[4 + j] & 15) as f32 * s;
+            out[g * KG + 2 * j + 1] = m + (o[4 + j] >> 4) as f32 * s;
+        }
+    }
+}
+
+impl KvCache {
+    pub fn new(mode: KvMode, layers: usize, kv_dim: usize, head_dim: usize) -> Self {
+        assert!(head_dim % KG == 0);
+        Self {
+            mode,
+            layers,
+            kv_dim,
+            head_dim,
+            len: 0,
+            shared: Vec::new(),
+            shared_hashes: Vec::new(),
+            k: vec![Vec::new(); layers],
+            v: vec![Vec::new(); layers],
+        }
+    }
+
+    /// Positions held in shared prefix blocks.
+    pub fn shared_len(&self) -> usize {
+        self.shared.len() * BLOCK
+    }
+
+    /// bytes for one token in one layer, for K or V
+    pub fn tok_bytes(&self) -> usize {
+        match self.mode {
+            KvMode::F32 => self.kv_dim * 4,
+            KvMode::Q4 => self.kv_dim / KG * KQ_GROUP,
+        }
+    }
+    pub fn bytes_per_token(&self) -> usize {
+        2 * self.layers * self.tok_bytes()
+    }
+    /// Private bytes held by this session (shared prefix blocks are counted by the pool).
+    pub fn bytes(&self) -> usize {
+        self.k
+            .iter()
+            .chain(self.v.iter())
+            .map(|v| v.capacity())
+            .sum()
+    }
+
+    /// Append K and V for token position `pos` (must equal the current length of that layer).
+    pub fn push(&mut self, layer: usize, k: &[f32], v: &[f32]) {
+        let tb = self.tok_bytes();
+        for (store, x) in [(&mut self.k[layer], k), (&mut self.v[layer], v)] {
+            let at = store.len();
+            store.resize(at + tb, 0);
+            match self.mode {
+                KvMode::F32 => {
+                    for (i, f) in x.iter().enumerate() {
+                        store[at + 4 * i..at + 4 * i + 4].copy_from_slice(&f.to_le_bytes());
+                    }
+                }
+                KvMode::Q4 => quantize_kv(x, &mut store[at..at + tb]),
+            }
+        }
+    }
+
+    pub fn truncate(&mut self, n: usize) {
+        let tb = self.tok_bytes();
+        let sl = self.shared_len();
+        if n < sl {
+            // copy the kept part of the first dropped shared block into private storage
+            let keep = n / BLOCK;
+            let rem = n - keep * BLOCK;
+            let blk = self.shared[keep].clone();
+            for l in 0..self.layers {
+                self.k[l] = blk.k[l][..rem * tb].to_vec();
+                self.v[l] = blk.v[l][..rem * tb].to_vec();
+            }
+            self.shared.truncate(keep);
+            self.shared_hashes.truncate(keep);
+        } else {
+            for s in self.k.iter_mut().chain(self.v.iter_mut()) {
+                s.truncate((n - sl) * tb);
+            }
+        }
+        self.len = n;
+    }
+
+    #[inline]
+    fn k_at(&self, layer: usize, t: usize, tb: usize) -> &[u8] {
+        let sl = self.shared.len() * BLOCK;
+        if t < sl {
+            let o = (t % BLOCK) * tb;
+            &self.shared[t / BLOCK].k[layer][o..o + tb]
+        } else {
+            let o = (t - sl) * tb;
+            &self.k[layer][o..o + tb]
+        }
+    }
+
+    #[inline]
+    fn v_at(&self, layer: usize, t: usize, tb: usize) -> &[u8] {
+        let sl = self.shared.len() * BLOCK;
+        if t < sl {
+            let o = (t % BLOCK) * tb;
+            &self.shared[t / BLOCK].v[layer][o..o + tb]
+        } else {
+            let o = (t - sl) * tb;
+            &self.v[layer][o..o + tb]
+        }
+    }
+
+    /// Attention for one query token over the first `n` cached positions of `layer`.
+    /// q: [heads * head_dim], out: [heads * head_dim]
+    pub fn attend(&self, layer: usize, q: &[f32], heads: usize, n: usize, out: &mut [f32]) {
+        let hd = self.head_dim;
+        let kvh = self.kv_dim / hd;
+        let rep = heads / kvh;
+        let tb = self.tok_bytes();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mode = self.mode;
+        out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
+            let kh = h / rep;
+            let qh = &q[h * hd..(h + 1) * hd];
+            let mut sc = vec![0f32; n];
+            let mut tmp = vec![0f32; hd];
+            match mode {
+                KvMode::F32 => {
+                    for t in 0..n {
+                        let ks = self.k_at(layer, t, tb);
+                        let base = kh * hd * 4;
+                        let mut s = 0f32;
+                        for i in 0..hd {
+                            let b = &ks[base + 4 * i..base + 4 * i + 4];
+                            s += f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * qh[i];
+                        }
+                        sc[t] = s * scale;
+                    }
+                }
+                KvMode::Q4 => {
+                    let gpb = hd / KG;
+                    let qsum: Vec<f32> = (0..gpb)
+                        .map(|g| qh[g * KG..(g + 1) * KG].iter().sum())
+                        .collect();
+                    for t in 0..n {
+                        let ks = self.k_at(layer, t, tb);
+                        let base = kh * gpb * KQ_GROUP;
+                        let mut s = 0f32;
+                        for g in 0..gpb {
+                            let o = &ks[base + g * KQ_GROUP..base + (g + 1) * KQ_GROUP];
+                            let gs = f16::from_le_bytes([o[0], o[1]]).to_f32();
+                            let gm = f16::from_le_bytes([o[2], o[3]]).to_f32();
+                            let qq = &qh[g * KG..(g + 1) * KG];
+                            let mut d = 0f32;
+                            for j in 0..KG / 2 {
+                                d += (o[4 + j] & 15) as f32 * qq[2 * j]
+                                    + (o[4 + j] >> 4) as f32 * qq[2 * j + 1];
+                            }
+                            s += gm * qsum[g] + gs * d;
+                        }
+                        sc[t] = s * scale;
+                    }
+                }
+            }
+            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            for s in sc.iter_mut() {
+                *s = (*s - mx).exp();
+                sum += *s;
+            }
+            o.iter_mut().for_each(|x| *x = 0.0);
+            for t in 0..n {
+                let p = sc[t] / sum;
+                match mode {
+                    KvMode::F32 => {
+                        let vs = self.v_at(layer, t, tb);
+                        let base = kh * hd * 4;
+                        for i in 0..hd {
+                            let b = &vs[base + 4 * i..base + 4 * i + 4];
+                            o[i] += p * f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        }
+                    }
+                    KvMode::Q4 => {
+                        let gpb = hd / KG;
+                        let vs = self.v_at(layer, t, tb);
+                        let base = kh * gpb * KQ_GROUP;
+                        dequant_kv(&vs[base..base + gpb * KQ_GROUP], &mut tmp);
+                        for i in 0..hd {
+                            o[i] += p * tmp[i];
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Write the private part of the cache to a file (write-once snapshot) and free its memory.
+    /// Shared prefix blocks stay in RAM: other sessions use them too.
+    pub fn spill(&mut self, path: &Path) -> Result<usize> {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut n = 0;
+        f.write_all(&(self.len as u64).to_le_bytes())?;
+        for s in self.k.iter().chain(self.v.iter()) {
+            f.write_all(&(s.len() as u64).to_le_bytes())?;
+            f.write_all(s)?;
+            n += s.len();
+        }
+        f.flush()?;
+        for s in self.k.iter_mut().chain(self.v.iter_mut()) {
+            *s = Vec::new();
+        }
+        Ok(n)
+    }
+
+    pub fn restore(&mut self, path: &Path) -> Result<usize> {
+        let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut b8 = [0u8; 8];
+        f.read_exact(&mut b8)?;
+        self.len = u64::from_le_bytes(b8) as usize;
+        debug_assert!(self.len >= self.shared_len());
+        let mut n = 0;
+        for s in self.k.iter_mut().chain(self.v.iter_mut()) {
+            f.read_exact(&mut b8)?;
+            let l = u64::from_le_bytes(b8) as usize;
+            let mut v = vec![0u8; l];
+            f.read_exact(&mut v)?;
+            n += l;
+            *s = v;
+        }
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------- prefix caching
+
+/// Tokens per shared KV block (vLLM's default block size).
+pub const BLOCK: usize = 16;
+
+/// K and V of BLOCK consecutive tokens, all layers. Immutable once built.
+pub struct KvBlock {
+    k: Vec<Vec<u8>>,
+    v: Vec<Vec<u8>>,
+}
+
+/// Chained block hash, as in vLLM's `hash_block_tokens`: a block is identified by the hash of its
+/// parent block plus its own token ids, so equal hashes mean equal prefixes.
+pub fn block_hash(parent: u64, toks: &[u32]) -> u64 {
+    // FNV-1a over (parent, tokens): stable across runs and platforms
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in parent.to_le_bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    for t in toks {
+        for b in t.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Pool of shared prefix blocks with hash lookup and LRU eviction of blocks no session holds.
+/// Design ported from vLLM v1 (vllm/v1/core/block_pool.py, kv_cache_utils.py; Apache-2.0):
+/// full blocks are published under a chained hash, a new session reuses the longest cached
+/// chain matching its prompt and skips prefill for it, and reference counts keep blocks alive.
+pub struct PrefixPool {
+    mode: KvMode,
+    map: HashMap<u64, (Arc<KvBlock>, u64)>,
+    clock: u64,
+    /// most blocks kept, held or not
+    pub cap_blocks: usize,
+    pub hits: u64,
+    pub lookups: u64,
+    pub reused_tokens: u64,
+}
+
+impl PrefixPool {
+    pub fn new(mode: KvMode, cap_blocks: usize) -> Self {
+        Self {
+            mode,
+            map: HashMap::new(),
+            clock: 0,
+            cap_blocks,
+            hits: 0,
+            lookups: 0,
+            reused_tokens: 0,
+        }
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.map.len()
+    }
+
+    /// RAM held by the pool's blocks.
+    pub fn bytes(&self) -> usize {
+        self.map
+            .values()
+            .map(|(b, _)| b.k.iter().chain(b.v.iter()).map(|x| x.len()).sum::<usize>())
+            .sum()
+    }
+
+    /// Attach the longest cached chain of full blocks that prefixes `prompt` to an empty cache.
+    /// At most `max_tokens` positions are attached. Returns the number of positions attached.
+    pub fn attach(&mut self, kv: &mut KvCache, prompt: &[u32], max_tokens: usize) -> usize {
+        assert!(kv.len == 0 && kv.mode == self.mode);
+        self.lookups += 1;
+        let mut parent = 0u64;
+        for c in prompt.chunks_exact(BLOCK).take(max_tokens / BLOCK) {
+            let h = block_hash(parent, c);
+            self.clock += 1;
+            match self.map.get_mut(&h) {
+                Some((b, used)) => {
+                    *used = self.clock;
+                    kv.shared.push(b.clone());
+                    kv.shared_hashes.push(h);
+                    parent = h;
+                }
+                None => break,
+            }
+        }
+        let n = kv.shared_len();
+        kv.len = n;
+        if n > 0 {
+            self.hits += 1;
+            self.reused_tokens += n as u64;
+        }
+        n
+    }
+
+    /// Move the session's completed private blocks into the pool (or onto identical blocks
+    /// already there), so later sessions with the same prefix can reuse them.
+    pub fn publish(&mut self, kv: &mut KvCache, tokens: &[u32]) {
+        if kv.mode != self.mode {
+            return;
+        }
+        let tb = kv.tok_bytes();
+        let bb = BLOCK * tb;
+        while kv.len - kv.shared_len() >= BLOCK && tokens.len() >= kv.shared_len() + BLOCK {
+            let start = kv.shared_len();
+            let parent = kv.shared_hashes.last().copied().unwrap_or(0);
+            let h = block_hash(parent, &tokens[start..start + BLOCK]);
+            self.clock += 1;
+            let clock = self.clock;
+            let blk = match self.map.get_mut(&h) {
+                Some((b, used)) => {
+                    *used = clock;
+                    b.clone()
+                }
+                None => {
+                    let b = Arc::new(KvBlock {
+                        k: kv.k.iter().map(|x| x[..bb].to_vec()).collect(),
+                        v: kv.v.iter().map(|x| x[..bb].to_vec()).collect(),
+                    });
+                    self.map.insert(h, (b.clone(), clock));
+                    b
+                }
+            };
+            for x in kv.k.iter_mut().chain(kv.v.iter_mut()) {
+                x.drain(..bb);
+            }
+            kv.shared.push(blk);
+            kv.shared_hashes.push(h);
+        }
+        self.evict();
+    }
+
+    /// Drop least recently used blocks that no session holds, down to `cap_blocks`.
+    fn evict(&mut self) {
+        if self.map.len() <= self.cap_blocks {
+            return;
+        }
+        let mut free: Vec<(u64, u64)> = self
+            .map
+            .iter()
+            .filter(|(_, (b, _))| Arc::strong_count(b) == 1)
+            .map(|(h, (_, u))| (*u, *h))
+            .collect();
+        free.sort_unstable();
+        for (_, h) in free {
+            if self.map.len() <= self.cap_blocks {
+                break;
+            }
+            self.map.remove(&h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn q4_attention_close_to_f32() {
+        let (layers, kvd, hd, heads, n) = (1, 64, 32, 4, 9);
+        let mut a = KvCache::new(KvMode::F32, layers, kvd, hd);
+        let mut b = KvCache::new(KvMode::Q4, layers, kvd, hd);
+        let mut s = 7u32;
+        let mut r = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        for _ in 0..n {
+            let k: Vec<f32> = (0..kvd).map(|_| r()).collect();
+            let v: Vec<f32> = (0..kvd).map(|_| r()).collect();
+            a.push(0, &k, &v);
+            b.push(0, &k, &v);
+        }
+        let q: Vec<f32> = (0..heads * hd).map(|_| r() * 4.0).collect();
+        let mut oa = vec![0f32; heads * hd];
+        let mut ob = vec![0f32; heads * hd];
+        a.attend(0, &q, heads, n, &mut oa);
+        b.attend(0, &q, heads, n, &mut ob);
+        for i in 0..oa.len() {
+            assert!((oa[i] - ob[i]).abs() < 0.05, "{} {}", oa[i], ob[i]);
+        }
+        let dir = std::env::temp_dir().join(format!("tidal-kv-{}", std::process::id()));
+        b.len = n;
+        b.spill(&dir).unwrap();
+        b.restore(&dir).unwrap();
+        let mut oc = vec![0f32; heads * hd];
+        b.attend(0, &q, heads, n, &mut oc);
+        assert_eq!(ob, oc);
+        std::fs::remove_file(&dir).ok();
+    }
+
+    #[test]
+    fn prefix_blocks_are_shared_and_exact() {
+        let (layers, kvd, hd, heads) = (2, 64, 32, 4);
+        let n = 3 * BLOCK + 5;
+        let toks: Vec<u32> = (0..n as u32).collect();
+        let mut s = 11u32;
+        let mut r = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let kvs: Vec<(Vec<f32>, Vec<f32>)> = (0..n)
+            .map(|_| {
+                (
+                    (0..kvd).map(|_| r()).collect(),
+                    (0..kvd).map(|_| r()).collect(),
+                )
+            })
+            .collect();
+        let q: Vec<f32> = (0..heads * hd).map(|_| r() * 4.0).collect();
+        let mut pool = PrefixPool::new(KvMode::Q4, 64);
+        let fill = |c: &mut KvCache, from: usize| {
+            for (k, v) in &kvs[from..] {
+                for l in 0..layers {
+                    c.push(l, k, v);
+                }
+                c.len += 1;
+            }
+        };
+        let mut a = KvCache::new(KvMode::Q4, layers, kvd, hd);
+        fill(&mut a, 0);
+        let mut want = vec![0f32; heads * hd];
+        a.attend(1, &q, heads, n, &mut want);
+        pool.publish(&mut a, &toks);
+        assert_eq!(a.shared_len(), 3 * BLOCK);
+        let mut got = vec![0f32; heads * hd];
+        a.attend(1, &q, heads, n, &mut got);
+        assert_eq!(want, got);
+        // a second session reuses the 3 blocks and computes only the tail
+        let mut b = KvCache::new(KvMode::Q4, layers, kvd, hd);
+        let m = pool.attach(&mut b, &toks, n - 1);
+        assert_eq!(m, 3 * BLOCK);
+        fill(&mut b, m);
+        let mut gb = vec![0f32; heads * hd];
+        b.attend(1, &q, heads, n, &mut gb);
+        assert_eq!(want, gb);
+        assert!(b.bytes() < a.bytes() + 1);
+        // truncating into the shared region keeps results exact
+        b.truncate(BLOCK + 3);
+        let mut c = KvCache::new(KvMode::Q4, layers, kvd, hd);
+        for (k, v) in &kvs[..BLOCK + 3] {
+            for l in 0..layers {
+                c.push(l, k, v);
+            }
+            c.len += 1;
+        }
+        let (mut x, mut y) = (vec![0f32; heads * hd], vec![0f32; heads * hd]);
+        b.attend(0, &q, heads, BLOCK + 3, &mut x);
+        c.attend(0, &q, heads, BLOCK + 3, &mut y);
+        assert_eq!(x, y);
+    }
+}
