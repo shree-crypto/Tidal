@@ -12,7 +12,7 @@ use crate::quant::{self, Dense, Xq};
 use crate::store::ExpertStore;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -92,6 +92,18 @@ pub struct RunOpts {
     /// also run non-candidate experts refined when their planes are already in RAM (PagedMoE
     /// serves any request its resident prefix covers); queues no reads for them
     pub use_resident: bool,
+    /// Agent priority (technique 6): per-session weights for splitting a batch's SSD budget, by
+    /// session index in `forward_batch`. Empty: one pooled budget, as before.
+    pub priority: Vec<f32>,
+    /// Prefill forecast (technique 5): after a prefill, protect this many of the session's
+    /// highest-gate-mass refinements from eviction and queue reads for the ones not in RAM. 0: off.
+    pub forecast_slots: usize,
+    /// How many engine tokens a forecast protection lasts.
+    pub forecast_tokens: usize,
+    /// Tail prefill (technique 4): a prefill longer than this runs all but its last
+    /// `prefill_tail` tokens under the decode rule (never waits) and the tail at exact 4-bit.
+    /// 0: off. Only applies when `prefill_full` is set.
+    pub prefill_tail: usize,
 }
 
 impl Default for RunOpts {
@@ -105,6 +117,10 @@ impl Default for RunOpts {
             prefetch_hot: true,
             refine_rank: RefineRank::Profile,
             use_resident: true,
+            priority: Vec::new(),
+            forecast_slots: 0,
+            forecast_tokens: 64,
+            prefill_tail: 0,
         }
     }
 }
@@ -130,6 +146,8 @@ pub struct ModelStats {
     pub lookahead_issued: AtomicU64,
     /// Refinement reads issued for high-gate-mass experts with leftover budget.
     pub hot_issued: AtomicU64,
+    /// Refinement reads issued by the prefill forecast (technique 5).
+    pub forecast_issued: AtomicU64,
 }
 
 impl ModelStats {
@@ -145,6 +163,7 @@ impl ModelStats {
             &self.issued,
             &self.lookahead_issued,
             &self.hot_issued,
+            &self.forecast_issued,
         ] {
             a.store(0, Relaxed);
         }
@@ -157,6 +176,39 @@ pub struct Session {
     pub kv: KvCache,
     /// Tokens already run through the model (or reused from the prefix cache).
     pub tokens: Vec<u32>,
+    /// Decode uses of this session that were refinement candidates (top-R), and those refined.
+    pub cand_uses: u64,
+    /// Candidate uses of this session that ran refined.
+    pub cand_refined: u64,
+    /// Decayed gate mass per expert record (`layer * experts + expert`) of this session's recent
+    /// tokens, prefill and decode: its working set (half-life [`WS_HALF_LIFE`] tokens).
+    pub mass: HashMap<u32, f32>,
+}
+
+/// Half-life, in the session's own tokens, of [`Session::mass`].
+pub const WS_HALF_LIFE: f32 = 64.0;
+
+impl Session {
+    /// The session's `n` heaviest expert records by recent gate mass, heaviest first.
+    pub fn working_set(&self, n: usize) -> Vec<u32> {
+        let mut v: Vec<(f32, u32)> = self.mass.iter().map(|(&k, &m)| (m, k)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        v.into_iter().take(n).map(|(_, k)| k).collect()
+    }
+}
+
+/// Per-pass bookkeeping that `moe` fills for `forward_batch`.
+struct PassCtx {
+    /// session of each token in the batch
+    sess: Vec<usize>,
+    /// budget bucket of each token (all 0 when the budget is pooled)
+    bucket: Vec<usize>,
+    /// SSD bytes still allowed per bucket
+    budget: Vec<usize>,
+    /// gate mass per expert record, per session, in this pass
+    usage: Vec<HashMap<u32, f32>>,
+    /// (candidate uses, refined candidate uses) per session in this pass
+    cand: Vec<(u64, u64)>,
 }
 
 /// One token's use of an expert: (token index in the batch, gate weight, rank among that
@@ -328,6 +380,31 @@ impl Model {
         n
     }
 
+    /// Sensitivity-allocated floor (technique 9): pin the refinements with the highest
+    /// `gate mass x base error energy` in RAM, up to `bytes`, so those experts never drop to
+    /// their 2-bit base plane. `mass` is per expert record, from a calibration pass. With
+    /// `use_energy` false the score is gate mass alone. Returns how many were pinned.
+    pub fn pin_floor(&mut self, mass: &HashMap<u32, f32>, bytes: usize, use_energy: bool) -> usize {
+        let slots = bytes / self.store.low_rec.max(1);
+        let ex = self.cfg.experts;
+        let mut v: Vec<(f64, u32)> = mass
+            .iter()
+            .map(|(&k, &m)| {
+                let (l, e) = (k as usize / ex, k as usize % ex);
+                let err = if use_energy {
+                    self.store.base_error_energy(l, e)
+                } else {
+                    1.0
+                };
+                (m as f64 * err, k)
+            })
+            .filter(|x| x.0 > 0.0)
+            .collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let keys: Vec<u32> = v.into_iter().take(slots).map(|(_, k)| k).collect();
+        self.store.pin(&keys)
+    }
+
     /// Bytes of dense weights held in RAM.
     pub fn dense_bytes(&self) -> usize {
         self.meta.dense_bytes
@@ -467,6 +544,9 @@ impl Model {
         Session {
             kv: KvCache::new(kv, self.cfg.layers, self.cfg.kv_dim(), self.cfg.head_dim),
             tokens: Vec::new(),
+            cand_uses: 0,
+            cand_refined: 0,
+            mass: HashMap::new(),
         }
     }
 
@@ -513,13 +593,20 @@ impl Model {
         n: usize,
         decode: bool,
         opts: &RunOpts,
-        budget: &mut usize,
+        pc: &mut PassCtx,
     ) -> Vec<f32> {
         let cfg = &self.cfg;
         let h = cfg.hidden;
         let routes = self.route(l, x, n);
         self.store
             .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
+        for (t, r) in routes.iter().enumerate() {
+            let u = &mut pc.usage[pc.sess[t]];
+            for &(e, w) in r {
+                *u.entry((l * cfg.experts + e) as u32).or_insert(0.0) += w;
+            }
+        }
+        let rec = self.store.low_rec;
 
         // candidate order: by gate, or by gate^2 * error score (PagedMoE's pre-I/O allocator)
         let by_profile = opts.refine_rank == RefineRank::Profile;
@@ -535,13 +622,14 @@ impl Model {
         // lookahead: queue refinements for the predicted top-R experts of the next layer
         if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {
             let pred = self.route(l + 1, x, n);
-            for p in &pred {
+            for (t, p) in pred.iter().enumerate() {
+                let b = pc.bucket[t];
                 for &(e, _) in order(l + 1, p).iter().take(opts.refine_top) {
-                    if *budget >= self.store.low_rec
+                    if pc.budget[b] >= rec
                         && self.store.state(l + 1, e) == 0
                         && self.store.request(l + 1, e)
                     {
-                        *budget -= self.store.low_rec;
+                        pc.budget[b] -= rec;
                         self.stats.issued.fetch_add(1, Relaxed);
                         self.stats.lookahead_issued.fetch_add(1, Relaxed);
                     }
@@ -580,9 +668,18 @@ impl Model {
                     match self.store.try_low(l, e) {
                         Some(b) => Some(b),
                         None => {
-                            if *budget >= self.store.low_rec && self.store.request(l, e) {
-                                *budget -= self.store.low_rec;
-                                self.stats.issued.fetch_add(1, Relaxed);
+                            // charge the candidate token's bucket with the most budget left, so
+                            // a waited-on agent's share pays for experts it shares with others
+                            let b = uses
+                                .iter()
+                                .filter(|u| u.2 < opts.refine_top)
+                                .map(|u| pc.bucket[u.0])
+                                .max_by_key(|&b| pc.budget[b]);
+                            if let Some(b) = b {
+                                if pc.budget[b] >= rec && self.store.request(l, e) {
+                                    pc.budget[b] -= rec;
+                                    self.stats.issued.fetch_add(1, Relaxed);
+                                }
                             }
                             None
                         }
@@ -605,6 +702,22 @@ impl Model {
                 self.stats.cand_uses.fetch_add(c, Relaxed);
                 if low.is_some() {
                     self.stats.cand_refined.fetch_add(c, Relaxed);
+                }
+                for u in uses.iter().filter(|u| u.2 < opts.refine_top) {
+                    let cs = &mut pc.cand[pc.sess[u.0]];
+                    cs.0 += 1;
+                    if low.is_some() {
+                        cs.1 += 1;
+                    }
+                }
+            }
+            if decode && blocking {
+                // blocking modes refine every use (a failed read is counted in the model's
+                // totals below, not here)
+                for u in &uses {
+                    let cs = &mut pc.cand[pc.sess[u.0]];
+                    cs.0 += 1;
+                    cs.1 += 1;
                 }
             }
             plan.push((e, uses, low));
@@ -770,6 +883,24 @@ impl Model {
         opts: &RunOpts,
         all_logits: bool,
     ) -> Vec<f32> {
+        let tail = opts.prefill_tail;
+        if tail >= 2 && opts.prefill_full && tokens.len() > tail + 1 {
+            // technique 4: the head never waits (decode rule), the tail runs at exact 4-bit, so
+            // the tokens nearest the next decode see exact experts
+            let h = tokens.len() - tail;
+            let mut head = opts.clone();
+            head.prefill_full = false;
+            head.prefill_tail = 0;
+            let mut rest = opts.clone();
+            rest.prefill_tail = 0;
+            let mut a = self.forward(sess, &tokens[..h], &head, all_logits);
+            let b = self.forward(sess, &tokens[h..], &rest, all_logits);
+            if all_logits {
+                a.extend_from_slice(&b);
+                return a;
+            }
+            return b;
+        }
         let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
         let mut s = [sess];
         let mut out = self.forward_batch(&mut s, &toks, opts, all_logits);
@@ -803,10 +934,42 @@ impl Model {
         // one token per session is decode; anything longer is prefill
         let decode = count.iter().all(|&c| c <= 1);
         // the per-token SSD budget scales with the batch in decode; prefill gets one token's worth
-        let mut budget = if decode {
+        let total = if decode {
             opts.budget_bytes * n
         } else {
             opts.budget_bytes
+        };
+        let sess_of: Vec<usize> = toks.iter().map(|t| t.0).collect();
+        let mut pc = if opts.priority.len() >= ns && decode {
+            // technique 6: split the batch's budget by the weights of the sessions in it
+            let w: Vec<f64> = (0..ns)
+                .map(|s| {
+                    if count[s] > 0 {
+                        opts.priority[s].max(0.0) as f64
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let sum: f64 = w.iter().sum::<f64>().max(1e-12);
+            PassCtx {
+                bucket: sess_of.clone(),
+                budget: w
+                    .iter()
+                    .map(|x| (total as f64 * x / sum) as usize)
+                    .collect(),
+                sess: sess_of,
+                usage: vec![HashMap::new(); ns],
+                cand: vec![(0, 0); ns],
+            }
+        } else {
+            PassCtx {
+                bucket: vec![0; n],
+                budget: vec![total],
+                sess: sess_of,
+                usage: vec![HashMap::new(); ns],
+                cand: vec![(0, 0); ns],
+            }
         };
         if decode {
             self.stats.decode_tokens.fetch_add(n as u64, Relaxed);
@@ -869,14 +1032,52 @@ impl Model {
             let fnorm = self.vecf(&format!("l{l}.ffn_norm"));
             x.par_chunks_mut(hdim)
                 .for_each(|r| rmsnorm(r, fnorm, cfg.rms_eps));
-            let y = self.moe(l, &x, n, decode, opts, &mut budget);
+            let y = self.moe(l, &x, n, decode, opts, &mut pc);
             for i in 0..n * hdim {
                 hs[i] += y[i];
             }
         }
         self.store.tick(n);
+        // fold this pass into each session's working set; after a prefill, forecast its decode
+        let decay = |c: usize| (-(c as f32) * std::f32::consts::LN_2 / WS_HALF_LIFE).exp();
+        for (s, sess) in sessions.iter_mut().enumerate() {
+            let (cu, cr) = pc.cand[s];
+            sess.cand_uses += cu;
+            sess.cand_refined += cr;
+            if count[s] == 0 {
+                continue;
+            }
+            let f = decay(count[s]);
+            sess.mass.retain(|_, m| {
+                *m *= f;
+                *m > 1e-3
+            });
+            for (&k, &w) in &pc.usage[s] {
+                *sess.mass.entry(k).or_insert(0.0) += w;
+            }
+            if !decode && opts.forecast_slots > 0 && opts.decode == Precision::Tidal {
+                // technique 5: this prefill's heaviest experts are the forecast of the session's
+                // next decode; keep their refinements resident and fetch the evicted ones now
+                let mut v: Vec<(f32, u32)> = pc.usage[s].iter().map(|(&k, &m)| (m, k)).collect();
+                v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let keys: Vec<u32> = v
+                    .into_iter()
+                    .take(opts.forecast_slots)
+                    .map(|(_, k)| k)
+                    .collect();
+                self.store.protect(&keys, opts.forecast_tokens as u64);
+                for &k in &keys {
+                    let (l, e) = (k as usize / cfg.experts, k as usize % cfg.experts);
+                    if self.store.request(l, e) {
+                        self.stats.issued.fetch_add(1, Relaxed);
+                        self.stats.forecast_issued.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+        let left: usize = pc.budget.iter().sum();
         if opts.decode == Precision::Tidal && opts.prefetch_hot {
-            for (l, e) in self.store.hot_missing(budget / self.store.low_rec.max(1)) {
+            for (l, e) in self.store.hot_missing(left / self.store.low_rec.max(1)) {
                 if self.store.request_if_heavier(l, e) {
                     self.stats.issued.fetch_add(1, Relaxed);
                     self.stats.hot_issued.fetch_add(1, Relaxed);
@@ -892,7 +1093,7 @@ impl Model {
         if let Some(p) = &self.prefix {
             let mut p = p.lock();
             for s in sessions.iter_mut() {
-                let Session { kv, tokens } = &mut **s;
+                let Session { kv, tokens, .. } = &mut **s;
                 p.publish(kv, tokens);
             }
         }

@@ -38,6 +38,7 @@ pub mod model;
 pub mod pack;
 #[cfg(all(feature = "pjrt", target_os = "linux"))]
 pub mod pjrt;
+pub mod power;
 pub mod profile;
 pub mod quant;
 pub mod sched;
