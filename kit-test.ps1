@@ -37,4 +37,7 @@ Kit 'bad-models' '.\new.ps1' 'all' $true
 Expect 'exit 0' ($code -eq 0)
 Expect 'both models skipped' ($log -match 'llama-bench failed on q4_k_m' -and $log -match 'llama-bench failed on q2_k')
 Expect 'benches in the results' ($res -match 'b1-full-allram' -and $res -match 'g6-agents4-batch-on')
+Copy-Item tools\tasks\tool_* .
+Kit 'tasks' '.\new.ps1' 'tasks' $false
+Expect 'tasks step finishes' ($code -eq 0 -and $log -match 'no battery reading')
 if($fail){ exit 1 }
