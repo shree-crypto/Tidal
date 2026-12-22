@@ -250,21 +250,6 @@ files when it is dropped. On Linux each spill is written through to the device a
 page cache (`fdatasync` + `POSIX_FADV_DONTNEED`), since its RAM was lent to the refinement cache;
 other systems keep or drop the pages as they like.
 
-### Reading KV back in the background (`bench --kv-lead L --kv-async on`)
-
-The deadline-aware KV restore above (`Engine::prefetch_kv`, `--kv-lead L`) reads an agent's
-snapshot back L steps before its tool is expected to return, but the read blocks the engine loop,
-so the agents still decoding wait for it. With `--kv-async on` the read runs in a background
-thread instead: lending ends and the KV is charged to the budget when the read starts, and the
-resume installs it, waiting only for what is left. While any KV read runs (background, blocking
-or at a resume), the SSD reader threads start no optional refinement read
-(`ExpertStore::hold_optional`); blocking fetches still go ahead. So the one read that unblocks an
-agent is not queued behind expert read-ahead on the same device.
-
-Builds on ToolKV (restoring KV during tool calls) and Ferry (measuring the transfer window before
-a deadline); new here: the KV restore and the optional expert upgrades share one SSD queue, and
-the required read is given the device first, off the decode thread.
-
 ### Adaptive lending (`bench --lend-min-pause N`)
 
 Each agent keeps a running estimate of its pause length in engine steps (`Agent::pause_est`, the

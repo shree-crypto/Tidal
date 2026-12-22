@@ -9,7 +9,6 @@
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
 //!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
-//!                [--kv-async on]  (with --kv-lead: read the KV back in the background instead of blocking)
 //!                [--lend-min-pause N]  (lend only pauses predicted to last N+ steps; 0: always lend)
 //!                [--spill incremental|full]  (incremental: a pause writes only the KV added since the last one)
 //!                [--kv-account reserve|used]  (used: charge each agent its KV pages, not --ctx; the cache
@@ -794,7 +793,6 @@ fn cmd_bench(a: &Args) -> Result<()> {
         a.n("guard", 0.25f64)?,
         spill,
     )?;
-    eng.kv_async = a.on("kv-async", false);
     eng.lend_min_pause = a.n("lend-min-pause", 0.0f64)?;
     eng.incremental_spill = match a.s("spill", "incremental").as_str() {
         "incremental" => true,
@@ -1093,7 +1091,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "refused_reads": eng.model.store.stats.refused.load(Relaxed),
         "pauses": ls.pauses, "kv_spill_mb": ls.spill_bytes as f64 / 1e6, "kv_restore_mb": ls.restore_bytes as f64 / 1e6,
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,
-        "kv_async": eng.kv_async, "lend_min_pause": eng.lend_min_pause,
+        "lend_min_pause": eng.lend_min_pause,
         "lend_skipped": ls.lend_skipped, "resume_wait_s": ls.resume_wait_s, "resume_wait_max_s": ls.resume_wait_max_s,
         "spill": a.s("spill", "incremental"),
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),

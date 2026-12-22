@@ -350,34 +350,6 @@ fn incremental_spill_writes_only_new_kv_on_the_second_pause() {
 }
 
 #[test]
-fn async_kv_prefetch_reads_in_the_background_and_charges_the_kv_early() {
-    let (root, mut e) = engine("sched-prefetch", true, 0.25);
-    e.kv_async = true;
-    paused_agent_matches(&mut e, |e| {
-        let active = e.cache_capacity();
-        e.pause(0).unwrap();
-        assert!(e.cache_capacity() > active, "lent while the tool runs");
-        assert_eq!(
-            e.prefetch_kv(0).unwrap(),
-            0,
-            "the read runs in the background"
-        );
-        assert!(e.agents[0].kv_pending.is_some());
-        assert_eq!(e.prefetch_kv(0).unwrap(), 0, "a second call starts nothing");
-        assert_eq!(
-            e.cache_capacity(),
-            active,
-            "reclaimed when the restore starts"
-        );
-        e.resume(0).unwrap();
-        assert!(e.agents[0].kv_pending.is_none());
-        assert_eq!(e.stats.kv_prefetches, 1);
-        assert_eq!(e.stats.restore_bytes, e.stats.spill_bytes);
-    });
-    std::fs::remove_dir_all(&root).ok();
-}
-
-#[test]
 fn adaptive_lending_keeps_short_pauses_in_ram() {
     let (root, mut e) = engine("sched-adaptive", true, 0.25);
     e.lend_min_pause = 4.0;
