@@ -33,6 +33,8 @@
 //!   --gpu on|off               run experts on the GPU through Vulkan/DirectX 12/Metal (builds with
 //!                              --features gpu); base planes are copied to GPU memory
 //!   --gpu-slots 128            refinement planes kept on the GPU (OLMoE: about 1.5 MB each)
+//!   --gpu-share 1.0            share of expert work sent to the GPU; the CPU runs the rest at the
+//!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
 #![recursion_limit = "256"]
@@ -140,7 +142,10 @@ fn load_model(a: &Args) -> Result<Model> {
     }
     if a.on("gpu", false) {
         #[cfg(feature = "gpu")]
-        eprintln!("gpu: {}", m.enable_gpu(a.n("gpu-slots", 128usize)?)?);
+        {
+            eprintln!("gpu: {}", m.enable_gpu(a.n("gpu-slots", 128usize)?)?);
+            m.gpu_share = a.n("gpu-share", 1.0f32)?;
+        }
         #[cfg(not(feature = "gpu"))]
         bail!("--gpu on: this build has no GPU support (build with --features gpu)");
     }
@@ -630,7 +635,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
         "threads": rayon::current_num_threads(),
-        "gpu": gpu_info(&eng.model), "gpu_slot_misses": gpu_misses(&eng.model),
+        "gpu": gpu_info(&eng.model), "gpu_slot_misses": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
     });
     println!("{}", res);
     if let Some(p) = a.get("outs") {

@@ -190,7 +190,8 @@ Vulkan driver that runs on the CPU. These rows check correctness; the speed is n
 
 Tidal mode (cache 300 MB, 25 MB/token, 128 tokens of WikiText-2, context 128): perplexity 12.06 on
 the CPU, 11.85 with GPU experts, with the same 22.3 MB/token of SSD reads. The kernel test checks
-every expert output against an f32 reference to 1e-3.
+every expert output against an f32 reference to 1e-3. With `--gpu-share 0.5` (half the experts on
+the CPU at the same time) OLMoE parity is top-1 0.977, KL 1.6e-4.
 
 ## Not measured yet
 

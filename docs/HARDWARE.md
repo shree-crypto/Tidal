@@ -52,6 +52,9 @@ at run time, so no GPU SDK is needed to build. Each layer's experts go in one GP
   When every slot is in use, an expert runs on its base plane, as on the CPU.
 - Activations stay f32 on the GPU (the CPU uses int8), so GPU results are slightly closer to the
   original model. Attention, norms and dense weights stay on the CPU.
+- `--gpu-share 0.5` splits each layer's experts: the ones with the most tokens go to the GPU and
+  the CPU runs the rest at the same time (default 1: all on the GPU). On a shared-memory iGPU both
+  units read the same memory, so the best share has to be measured on the machine.
 - If the GPU fails, Tidal prints one warning and uses the CPU.
 
 Checked here: a kernel test against an f32 reference, a model test (GPU vs CPU on a tiny model),
@@ -60,8 +63,8 @@ builds the Windows binary with the GPU backend.
 
 Not known yet: the speed on a real GPU. On the Radeon 820M the GPU shares memory with the CPU, so
 the base planes are held twice (about 2 GB more RAM), and decode may not beat the CPU, since both
-read the same memory. The PC kit's `gpu` step measures this. Per-call GPU buffers are created for
-each layer; reusing them is the first speed fix if the 820M is close.
+read the same memory. The PC kit's `gpu` step measures this. GPU scratch buffers are reused between calls
+(on lavapipe this cut the GPU model test from 1.75 s to 0.26 s).
 
 ## Plan
 

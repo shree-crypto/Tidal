@@ -159,6 +159,10 @@ pub struct Model {
     /// experts on the GPU (see gpu/mod.rs)
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuExperts>,
+    /// share of each layer's expert token-uses sent to the GPU (1 = all); the rest run on the
+    /// CPU at the same time
+    #[cfg(feature = "gpu")]
+    pub gpu_share: f32,
 }
 
 /// A device that can run some dense matmuls. Returns false to fall back to the CPU.
@@ -216,6 +220,8 @@ impl Model {
             offload: None,
             #[cfg(feature = "gpu")]
             gpu: None,
+            #[cfg(feature = "gpu")]
+            gpu_share: 1.0,
         })
     }
 
@@ -448,7 +454,7 @@ impl Model {
         budget: &mut usize,
     ) -> Vec<f32> {
         let cfg = &self.cfg;
-        let (h, inter) = (cfg.hidden, cfg.inter);
+        let h = cfg.hidden;
         let routes = self.route(l, x, n);
         self.store
             .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
@@ -524,106 +530,156 @@ impl Model {
             plan.push((e, uses, low));
         }
 
-        #[cfg(feature = "gpu")]
-        if let Some(g) = &self.gpu {
-            let jobs: Vec<crate::gpu::Job> = plan
-                .iter()
-                .map(|(e, uses, low)| crate::gpu::Job {
-                    expert: *e,
-                    tokens: uses.len(),
-                    low: low.as_ref().map(|b| b.as_slice()),
-                })
-                .collect();
-            let mut xs = Vec::with_capacity(jobs.iter().map(|j| j.tokens).sum::<usize>() * h);
-            for (_, uses, _) in &plan {
-                for u in uses {
-                    xs.extend_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
-                }
-            }
-            match g.run_layer(l, &jobs, &xs) {
-                Ok(ys) => {
-                    let mut out = vec![0f32; n * h];
-                    let mut row = 0;
-                    for (_, uses, _) in &plan {
-                        for u in uses {
-                            let o = &mut out[u.0 * h..(u.0 + 1) * h];
-                            for j in 0..h {
-                                o[j] += u.1 * ys[row * h + j];
-                            }
-                            row += 1;
-                        }
-                    }
-                    return out;
-                }
-                Err(e) => {
-                    static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED.call_once(|| {
-                        eprintln!("warning: GPU experts failed ({e:#}); using the CPU")
-                    });
-                }
-            }
-        }
-        let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
-            .into_par_iter()
-            .map(|(e, uses, low)| {
-                let m = uses.len();
-                let mut xe = vec![0f32; m * h];
-                for (i, u) in uses.iter().enumerate() {
-                    xe[i * h..(i + 1) * h].copy_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
-                }
-                let base = self.store.base(l, e);
-                let lp = low.as_ref().map(|b| b.as_slice());
-                let xq = Xq::new(&xe, m, h);
-                let mut g = vec![0f32; m * inter];
-                let mut u = vec![0f32; m * inter];
-                let bo = &self.eoff_base;
-                let lo = &self.eoff_low;
-                let bg = quant::base_bytes(inter, h);
-                let lg = quant::low_bytes(inter, h);
-                quant::matmul_nested(
-                    &base[bo[0]..bo[0] + bg],
-                    lp.map(|p| &p[lo[0]..lo[0] + lg]),
-                    inter,
-                    h,
-                    &xq,
-                    &mut g,
-                );
-                quant::matmul_nested(
-                    &base[bo[1]..bo[1] + bg],
-                    lp.map(|p| &p[lo[1]..lo[1] + lg]),
-                    inter,
-                    h,
-                    &xq,
-                    &mut u,
-                );
-                for i in 0..m * inter {
-                    g[i] = silu(g[i]) * u[i];
-                }
-                let aq = Xq::new(&g, m, inter);
-                let mut y = vec![0f32; m * h];
-                let bd = quant::base_bytes(h, inter);
-                let ld = quant::low_bytes(h, inter);
-                quant::matmul_nested(
-                    &base[bo[2]..bo[2] + bd],
-                    lp.map(|p| &p[lo[2]..lo[2] + ld]),
-                    h,
-                    inter,
-                    &aq,
-                    &mut y,
-                );
-                (uses, y)
-            })
-            .collect();
         let mut out = vec![0f32; n * h];
-        for (uses, y) in results {
+        let add = |out: &mut [f32], uses: &[ExpertUse], y: &[f32]| {
             for (i, u) in uses.iter().enumerate() {
                 let o = &mut out[u.0 * h..(u.0 + 1) * h];
                 for j in 0..h {
                     o[j] += u.1 * y[i * h + j];
                 }
             }
+        };
+        #[cfg(feature = "gpu")]
+        if let Some(g) = &self.gpu {
+            // the experts with the most tokens go to the GPU (bigger batches suit it best) until
+            // its share of token-uses is reached; the CPU runs the rest at the same time
+            let mut plan = plan;
+            plan.sort_by_key(|p| std::cmp::Reverse(p.1.len()));
+            let total: usize = plan.iter().map(|p| p.1.len()).sum();
+            let want = (self.gpu_share.clamp(0.0, 1.0) * total as f32).round() as usize;
+            let (mut k, mut acc) = (0, 0);
+            while k < plan.len() && acc < want {
+                acc += plan[k].1.len();
+                k += 1;
+            }
+            let cpu_part = plan.split_off(k);
+            let gpu_part = plan;
+            let (gpu_res, cpu_res) = std::thread::scope(|sc| {
+                let gpu_thread = sc.spawn(|| {
+                    if gpu_part.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let jobs: Vec<crate::gpu::Job> = gpu_part
+                        .iter()
+                        .map(|(e, uses, low)| crate::gpu::Job {
+                            expert: *e,
+                            tokens: uses.len(),
+                            low: low.as_ref().map(|b| b.as_slice()),
+                        })
+                        .collect();
+                    let mut xs = Vec::with_capacity(acc * h);
+                    for (_, uses, _) in &gpu_part {
+                        for u in uses {
+                            xs.extend_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
+                        }
+                    }
+                    g.run_layer(l, &jobs, &xs)
+                });
+                let cpu: Vec<_> = cpu_part
+                    .into_par_iter()
+                    .map(|(e, uses, low)| {
+                        let y = self.expert_cpu(l, e, &uses, low.as_deref(), x);
+                        (uses, y)
+                    })
+                    .collect();
+                (gpu_thread.join().expect("GPU thread panicked"), cpu)
+            });
+            for (uses, y) in &cpu_res {
+                add(&mut out, uses, y);
+            }
+            match gpu_res {
+                Ok(ys) => {
+                    let mut row = 0;
+                    for (_, uses, _) in &gpu_part {
+                        add(&mut out, uses, &ys[row * h..(row + uses.len()) * h]);
+                        row += uses.len();
+                    }
+                }
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        eprintln!("warning: GPU experts failed ({e:#}); using the CPU")
+                    });
+                    let ys: Vec<_> = gpu_part
+                        .par_iter()
+                        .map(|(e, uses, low)| self.expert_cpu(l, *e, uses, low.as_deref(), x))
+                        .collect();
+                    for ((_, uses, _), y) in gpu_part.iter().zip(&ys) {
+                        add(&mut out, uses, y);
+                    }
+                }
+            }
+            return out;
+        }
+        let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
+            .into_par_iter()
+            .map(|(e, uses, low)| {
+                let y = self.expert_cpu(l, e, &uses, low.as_deref(), x);
+                (uses, y)
+            })
+            .collect();
+        for (uses, y) in &results {
+            add(&mut out, uses, y);
         }
         out
+    }
+
+    /// One expert (gate, up, SiLU, down) on the CPU for the tokens in `uses`; returns their rows.
+    fn expert_cpu(
+        &self,
+        l: usize,
+        e: usize,
+        uses: &[ExpertUse],
+        low: Option<&AlignedBuf>,
+        x: &[f32],
+    ) -> Vec<f32> {
+        let (h, inter) = (self.cfg.hidden, self.cfg.inter);
+        let m = uses.len();
+        let mut xe = vec![0f32; m * h];
+        for (i, u) in uses.iter().enumerate() {
+            xe[i * h..(i + 1) * h].copy_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
+        }
+        let base = self.store.base(l, e);
+        let lp = low.map(|b| b.as_slice());
+        let xq = Xq::new(&xe, m, h);
+        let mut g = vec![0f32; m * inter];
+        let mut u = vec![0f32; m * inter];
+        let bo = &self.eoff_base;
+        let lo = &self.eoff_low;
+        let bg = quant::base_bytes(inter, h);
+        let lg = quant::low_bytes(inter, h);
+        quant::matmul_nested(
+            &base[bo[0]..bo[0] + bg],
+            lp.map(|p| &p[lo[0]..lo[0] + lg]),
+            inter,
+            h,
+            &xq,
+            &mut g,
+        );
+        quant::matmul_nested(
+            &base[bo[1]..bo[1] + bg],
+            lp.map(|p| &p[lo[1]..lo[1] + lg]),
+            inter,
+            h,
+            &xq,
+            &mut u,
+        );
+        for i in 0..m * inter {
+            g[i] = silu(g[i]) * u[i];
+        }
+        let aq = Xq::new(&g, m, inter);
+        let mut y = vec![0f32; m * h];
+        let bd = quant::base_bytes(h, inter);
+        let ld = quant::low_bytes(h, inter);
+        quant::matmul_nested(
+            &base[bo[2]..bo[2] + bd],
+            lp.map(|p| &p[lo[2]..lo[2] + ld]),
+            h,
+            inter,
+            &aq,
+            &mut y,
+        );
+        y
     }
 
     /// Run `tokens` through the model, appending to the session's KV cache.
