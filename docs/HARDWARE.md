@@ -38,11 +38,37 @@ So for this laptop:
 
 ## GPU experts (built, checked on software Vulkan only)
 
-    cargo build --release -p tidal-cli --features gpu
+Two GPU backends run the experts; dense weights and attention stay on the CPU for now.
+
+### llama.cpp's own GPU code (default)
+
+    cargo build --release -p tidal-cli --features vulkan     # or cuda (CUDA toolkit needed)
     tidal devices --gpu
     tidal run --pack olmoe.tidal --gpu on --prompt "..."
 
-`--gpu on` runs every expert matmul (gate, up, SiLU, down) on the GPU through wgpu, which talks to
+This links llama.cpp's ggml (vendor/ggml, MIT, same commit as the CPU kernels) with its Vulkan or
+CUDA backend and runs each MoE layer as the same graph llama.cpp builds: `mul_mat_id` over a bank of
+experts, `swiglu`, `mul_mat_id`. The GPU kernels are llama.cpp's, not Tidal's.
+
+- Tidal's nested planes convert exactly to ggml's Q4_1 blocks: a refined expert is
+  `m + (4 hi + lo) s` (Q4_1 with scale s), a base-only expert is `m + (4 hi + 1.5) s` (Q4_1 with
+  scale 4s and min m + 1.5s, rounded to f16). So the GPU keeps a cache of converted experts,
+  `--gpu-slots` of them (at least one layer's worth; OLMoE: 3.9 MB each), least recently used
+  out, like llama.cpp's own MoE cache (`--moe-cache-mib`). Refinement still follows Tidal's
+  budget: a refined and a base-only copy of an expert are separate cache entries.
+- ggml quantizes activations to 8 bits on the GPU, as Tidal's CPU kernels do.
+- Building the Vulkan backend downloads Shaderc and its dependencies (llama.cpp compiles its
+  shaders at run time); `GGML_VULKAN_SHADERC_SOURCE_DIR` points at a local checkout for offline
+  builds. ggml hides CPU-type Vulkan devices such as Mesa's lavapipe unless
+  `GGML_VK_VISIBLE_DEVICES=0` is set.
+- CUDA builds in CI (one architecture, `TIDAL_CUDA_ARCH`) but has never run on an NVIDIA GPU.
+
+### Tidal's wgpu shaders
+
+    cargo build --release -p tidal-cli --features gpu
+    tidal run --pack olmoe.tidal --gpu on --gpu-backend wgpu --prompt "..."
+
+This runs every expert matmul (gate, up, SiLU, down) on the GPU through wgpu, which talks to
 Vulkan on Linux and Windows, DirectX 12 on Windows and Metal on macOS. The shaders are WGSL compiled
 at run time, so no GPU SDK is needed to build. Each layer's experts go in one GPU submission.
 
@@ -52,16 +78,19 @@ at run time, so no GPU SDK is needed to build. Each layer's experts go in one GP
   When every slot is in use, an expert runs on its base plane, as on the CPU.
 - Activations stay f32 on the GPU (the CPU uses int8), so GPU results are slightly closer to the
   original model. Attention, norms and dense weights stay on the CPU.
+- `--gpu-share 0.5` splits each layer's experts: the ones with the most tokens go to the GPU and
+  the CPU runs the rest at the same time (default 1: all on the GPU). On a shared-memory iGPU both
+  units read the same memory, so the best share has to be measured on the machine.
 - If the GPU fails, Tidal prints one warning and uses the CPU.
 
-Checked here: a kernel test against an f32 reference, a model test (GPU vs CPU on a tiny model),
-and OLMoE parity (see RESULTS.md), all on Mesa's lavapipe. CI runs the same tests on lavapipe and
-builds the Windows binary with the GPU backend.
+Checked here, for both backends: a model test (GPU vs CPU on a tiny model) and OLMoE parity (see
+RESULTS.md), on Mesa's lavapipe; also a kernel test (wgpu) and a Q4_1 conversion test (ggml). CI runs the same tests on lavapipe and
+builds the Windows binary with both backends.
 
 Not known yet: the speed on a real GPU. On the Radeon 820M the GPU shares memory with the CPU, so
 the base planes are held twice (about 2 GB more RAM), and decode may not beat the CPU, since both
-read the same memory. The PC kit's `gpu` step measures this. Per-call GPU buffers are created for
-each layer; reusing them is the first speed fix if the 820M is close.
+read the same memory. The PC kit's `gpu` step measures this. GPU scratch buffers are reused between calls
+(on lavapipe this cut the GPU model test from 1.75 s to 0.26 s).
 
 ## Plan
 

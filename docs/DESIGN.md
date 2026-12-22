@@ -16,14 +16,54 @@
 
 ## Decode policy (`--mode tidal`)
 
-Per layer and token, the router picks top-k experts. The top `--refine-top` of them by gate weight
-run refined if their low planes are in RAM. If not, a read is queued if the token's byte budget
-(`--budget-mb`) still allows it, and the expert runs on its base plane now. With lookahead (default
+Per layer and token, the router picks top-k experts. The top `--refine-top` of them, ranked by
+`gate^2 x error score` when the pack has a `profile.bin` (by gate weight otherwise, or with
+`--refine-rank gate`), are the refinement candidates. A candidate runs refined if its low planes
+are in RAM. If not, a read is queued if the token's byte budget (`--budget-mb`) still allows it,
+and the expert runs on its base plane now. Any other routed expert whose low planes happen to be in
+RAM also runs refined (`--use-resident`, default on); no read is queued for it. With lookahead (default
 on), the next layer's router is applied to the current hidden state and the predicted experts'
 reads are queued one layer early. Prefill reads every used expert's low planes and runs exact
-4-bit by default; `--prefill decode` runs it under the same rule as decode, so a Tidal prefill
+4-bit by default, starting each expert as soon as its own planes are in RAM; `--prefill decode` runs it under the same rule as decode, so a Tidal prefill
 never waits: it uses the refinements already cached and queues the rest within the budget.
 `--mode full` refines every expert and waits for the SSD; `--mode base` never refines.
+
+### What came from PagedMoE
+
+PagedMoE (Lin et al., arXiv 2611.03173, November 2026) stores each expert once as bit-planes,
+picks a 1-8-bit prefix per token and expert before any read, and serves a request from whatever
+prefix is already in RAM. Tidal's two 2-bit planes are its two-level case. No PagedMoE code was
+released; these are written from the paper. Measurements are in
+[RESULTS.md](RESULTS.md#pagedmoe-techniques-december-22).
+
+- **Error-score ranking (`tidal profile`, `--refine-rank profile`, the default).** `tidal profile`
+  runs every expert on 10 Gaussian inputs, once on its base planes and once exact, and stores
+  `eps = (mean ||y_base - y_exact|| / ||z||)^2` in `profile.bin` (PagedMoE section 6.1). Decode
+  ranks a token's experts by `gate^2 x eps` (section 6.2) instead of by gate. With two levels and a
+  fixed number of refinements, PagedMoE's greedy marginal-gain allocation is exactly this ranking.
+  Scores differ about 7x across OLMoE's experts. Packs without `profile.bin` rank by gate.
+- **Resident planes for every expert (`--use-resident`, default on).** PagedMoE serves any request
+  its resident prefix covers. Tidal used to run only its top candidates refined, even when other
+  routed experts' planes were already cached. Now every routed expert with cached planes runs
+  refined, at no extra SSD read. On OLMoE (top-2, 300 MB cache) this raised the share of expert uses
+  that ran refined from 18% to 45% and gave the largest quality gain here.
+- **Pipelined blocking fetch.** In exact prefill and `--mode full`, every read is queued first and
+  each expert now waits for its own planes inside the parallel loop, ready experts first, instead
+  of all reads finishing before any expert starts (PagedMoE section 7.2). With the GPU backend on,
+  the layer still fetches everything first, because the GPU runs the layer in one submission.
+
+Tried and removed: **base tables** (PagedMoE section 5.2). PagedMoE reconstructs a truncated code
+at the frequency-weighted mean of the codes below it. The equivalent for Tidal's base plane is a
+per-matrix table: for each high code, the scale^2-weighted mean 4-bit code, instead of the midpoint
+`4*hi + 1.5`. On the searched-scale OLMoE pack it lowered the base-plane weight error by only 1.6%
+and made perplexity worse: base only 10.26 -> 10.98, top-2 8.50 -> 8.92. The mean moves each
+reconstruction towards the group centre, which shrinks weights systematically; the midpoint
+does not. The code is on branch `pagedmoe-base-tables`.
+
+Not taken: PagedMoE's 8-plane k-means tree codebook with 1-8-bit prefixes (a new pack format;
+Tidal keeps 2 + 2 bits), its AVX-512 bit-plane kernel (Tidal targets AVX2 laptops; AVX-512 is
+unused so far), the average-bit budget across more than two levels, and waiting for missing planes
+in decode (Tidal never waits).
 
 ### What came from APRO-MoE
 
@@ -50,6 +90,49 @@ No APRO code was released; these are written from the paper. Measurements are in
 Not taken: APRO's 4-bit base with 8-bit upgrades (Tidal's planes are 2 + 2 bits; changing it
 changes every pack), CPU/GPU placement by invocation share (the GPU backend runs every expert for now), and whole-set
 swaps at checkpoints with a coverage-gain threshold.
+
+## Six techniques from the Tidal techniques study (December 22)
+
+Each is behind a flag and off by default unless a measurement below says otherwise. Novelty was
+rechecked on December 22 against papers since October 2026; none copies prior work, and each
+names what it builds on. Measurements are in [RESULTS.md](RESULTS.md#six-techniques-december-22).
+
+- **Agent priority (`bench --priority on --fg-share 0.75`).** Builds on CoMixKV (per-agent KV
+  precision) and Agent.xpu (agent-aware scheduling); new here: the per-token SSD *weight*
+  refinement budget is split by which agent a person is waiting on. `RunOpts::priority` gives
+  each session in a batch a weight; each session gets its share of the batch's budget, and a
+  refinement wanted by several sessions is charged to the one with the most budget left.
+  Without the flag the budget stays pooled, as before.
+- **Tail prefill (`--prefill tail:N`).** Builds on APRO-MoE's non-waiting prefill, Mix-Quant and
+  PMPD (mixed-precision prefill); new here: only the last N prompt tokens run at exact 4-bit,
+  the rest under the decode rule (cached refinements, nothing waits). The tokens nearest the next
+  decode get exact experts and an exact KV, which is where `--prefill decode` lost quality.
+- **Prefill forecast (`--forecast-slots N --forecast-tokens T`).** Builds on Patterns behind
+  Chaos, MoE-Infinity and DuoServe-MoE (prefill routing predicts decode); new here: per session,
+  in a cache shared by several agents. After a prefill (a prompt or a tool result) the N
+  refinements with the most gate mass in that prefill are protected from eviction for T engine
+  tokens (`ExpertStore::protect`, protected entries are evicted last) and evicted ones are read
+  again in the background.
+- **Resume-time restore (`bench --restore on --restore-slots S --restore-lead L`).** Builds on
+  JointServe (whole-model reload) and TokenCake/TripleKV (KV reload around tool calls); new here:
+  each session keeps a decayed gate-mass working set (`Session::mass`, half-life 64 tokens); on
+  pause it is snapshotted, and L steps before the tool is expected back `Engine::prepare_resume`
+  queues reads for its heaviest S refinements (at most half of the cache the agent will have)
+  and protects them, using the idle SSD during the tool wait.
+- **Power- and heat-aware budget (`--power-aware on`, `tidal power`).** Builds on GreenDynaMix
+  and MNN-AECS; new here: the control target is the SSD refinement budget, which in Tidal changes
+  quality, never speed. `power.rs` reads the power source and the NVMe temperature every
+  `--power-every` tokens: on battery the budget is multiplied by `--battery-scale` (0.5), and
+  from `--ssd-temp-soft` (65 °C) to `--ssd-temp-hard` (75 °C) it falls linearly to
+  `--heat-min-scale` (0). Linux reads sysfs; Windows reads `GetSystemPowerStatus` (power source
+  only). Untested on a laptop: the VM has no battery or NVMe sensor, so the measurements use
+  `TIDAL_FAKE_BATTERY` / `TIDAL_FAKE_SSD_TEMP`.
+- **Sensitivity floor (`--floor-mb M --floor-calib FILE`).** Builds on GEMQ (per-expert static
+  mixed precision), MatQuant and MatMoE (nested bit planes); new here: under a fixed pinned-RAM
+  cap, the refinements with the highest calibration gate mass x base-plane error energy (sum of
+  squared group scales) are pinned in RAM for good, so those experts never drop to 2 bits, and
+  the rest share the cache. The floor is 2 or 4 bits per expert; a 3-bit floor would need the
+  low plane split into two 1-bit planes and a new kernel, and is not built.
 
 ## SSD reads
 

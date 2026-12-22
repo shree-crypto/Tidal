@@ -18,12 +18,8 @@ const SHADER: &str = include_str!("nested.wgsl");
 /// Uniform slots are this far apart (WebGPU's minimum uniform offset alignment).
 const PARAM_STRIDE: u64 = 256;
 
-/// One expert to run in a layer: its id, how many tokens, and its low planes if refined.
-pub struct Job<'a> {
-    pub expert: usize,
-    pub tokens: usize,
-    pub low: Option<&'a [u8]>,
-}
+use crate::experts_gpu::ExpertGpu;
+pub use crate::experts_gpu::{Job, Shape};
 
 struct LowSlots {
     /// (layer * experts + expert) -> (slot, last use)
@@ -33,19 +29,6 @@ struct LowSlots {
 }
 
 /// Geometry of the expert matrices, in bytes unless noted.
-#[derive(Clone, Copy)]
-pub struct Shape {
-    pub layers: usize,
-    pub experts: usize,
-    pub hidden: usize,
-    pub inter: usize,
-    pub base_rec: usize,
-    pub low_payload: usize,
-    /// byte offsets of gate, up, down inside one expert's base record and low record
-    pub eoff_base: [usize; 3],
-    pub eoff_low: [usize; 3],
-}
-
 pub struct GpuExperts {
     pub info: String,
     device: wgpu::Device,
@@ -62,7 +45,8 @@ pub struct GpuExperts {
     dummy: wgpu::Buffer,
     shape: Shape,
     /// serialises submissions (one layer at a time)
-    run: Mutex<()>,
+    /// scratch buffers reused across calls (grown when a call needs more); also serializes calls
+    run: Mutex<Option<Scratch>>,
     /// refined experts that ran on base planes because no GPU slot was free
     pub slot_misses: std::sync::atomic::AtomicU64,
 }
@@ -223,7 +207,7 @@ impl GpuExperts {
             }),
             dummy,
             shape,
-            run: Mutex::new(()),
+            run: Mutex::new(None),
             slot_misses: Default::default(),
         })
     }
@@ -263,7 +247,7 @@ impl GpuExperts {
 
     /// Run the experts of layer `l`. `x` holds, per job and in job order, that job's token rows
     /// ([tokens, hidden] each, concatenated). Returns each job's output rows the same way.
-    pub fn run_layer(&self, l: usize, jobs: &[Job], x: &[f32]) -> Result<Vec<f32>> {
+    fn run_layer_impl(&self, l: usize, jobs: &[Job], x: &[f32]) -> Result<Vec<f32>> {
         let sh = self.shape;
         let (h, inter) = (sh.hidden, sh.inter);
         let total: usize = jobs.iter().map(|j| j.tokens).sum();
@@ -271,7 +255,7 @@ impl GpuExperts {
         if total == 0 {
             return Ok(Vec::new());
         }
-        let _g = self.run.lock();
+        let mut scratch = self.run.lock();
         // refinement slots first (uploads are queued ahead of this submission)
         let mut busy = Vec::new();
         let slots: Vec<Option<usize>> = jobs
@@ -290,30 +274,24 @@ impl GpuExperts {
             .collect();
         let d = &self.device;
         let f = 4u64;
-        let xin = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("x"),
-            contents: as_bytes(x),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let act = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("act"),
-            size: (2 * total * inter) as u64 * f,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
         let out_bytes = (total * h) as u64 * f;
-        let out = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("y"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: out_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let need = [
+            (total * h) as u64 * f,
+            (2 * total * inter) as u64 * f,
+            out_bytes,
+            (jobs.len() * 4) as u64 * PARAM_STRIDE,
+        ];
+        if scratch
+            .as_ref()
+            .is_none_or(|s| s.cap.iter().zip(&need).any(|(c, n)| c < n))
+        {
+            // grow to 1.5x what this call needs, so slowly growing batches don't reallocate often
+            let cap = need.map(|n| (n + n / 2).next_multiple_of(256));
+            *scratch = Some(Scratch::new(d, cap));
+        }
+        let sc = scratch.as_ref().unwrap();
+        let (xin, act, out, staging, pbuf) = (&sc.xin, &sc.act, &sc.out, &sc.staging, &sc.params);
+        self.queue.write_buffer(xin, 0, as_bytes(x));
         // 4 dispatches per job: gate, up, silu*up, down
         let mut params: Vec<u8> = vec![0; jobs.len() * 4 * PARAM_STRIDE as usize];
         let mut put = |k: usize, v: [u32; 8]| {
@@ -374,11 +352,7 @@ impl GpuExperts {
             xo += m * h;
             ao += 2 * m * inter;
         }
-        let pbuf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("params"),
-            contents: &params,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        self.queue.write_buffer(pbuf, 0, &params);
         let low_buf = |c: Option<usize>| match c {
             Some(c) => &self.low_chunks[c],
             None => self.low_chunks.first().unwrap_or(&self.dummy),
@@ -407,7 +381,7 @@ impl GpuExperts {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &pbuf,
+                            buffer: pbuf,
                             offset: 0,
                             size: wgpu::BufferSize::new(32),
                         }),
@@ -419,7 +393,7 @@ impl GpuExperts {
         for &(_, c) in &plan {
             groups
                 .entry(c)
-                .or_insert_with(|| (bind(c, &xin, &act), bind(c, &act, &out)));
+                .or_insert_with(|| (bind(c, xin, act), bind(c, act, out)));
         }
         let mut enc = d.create_command_encoder(&Default::default());
         {
@@ -441,9 +415,9 @@ impl GpuExperts {
                 pass.dispatch_workgroups(wg(h), m as u32, 1);
             }
         }
-        enc.copy_buffer_to_buffer(&out, 0, &staging, 0, out_bytes);
+        enc.copy_buffer_to_buffer(out, 0, staging, 0, out_bytes);
         self.queue.submit([enc.finish()]);
-        let slice = staging.slice(..);
+        let slice = staging.slice(..out_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -461,6 +435,50 @@ impl GpuExperts {
         drop(v);
         staging.unmap();
         Ok(y)
+    }
+}
+
+impl ExpertGpu for GpuExperts {
+    fn info(&self) -> &str {
+        &self.info
+    }
+    fn run_layer(&self, l: usize, jobs: &[Job], x: &[f32]) -> Result<Vec<f32>> {
+        self.run_layer_impl(l, jobs, x)
+    }
+    fn uploads(&self) -> u64 {
+        self.slot_misses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Per-call buffers kept between calls: input rows, activations, output, readback, parameters.
+struct Scratch {
+    cap: [u64; 4],
+    xin: wgpu::Buffer,
+    act: wgpu::Buffer,
+    out: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    params: wgpu::Buffer,
+}
+
+impl Scratch {
+    fn new(d: &wgpu::Device, cap: [u64; 4]) -> Self {
+        use wgpu::BufferUsages as U;
+        let mk = |label, size, usage| {
+            d.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            cap,
+            xin: mk("x", cap[0], U::STORAGE | U::COPY_DST),
+            act: mk("act", cap[1], U::STORAGE),
+            out: mk("y", cap[2], U::STORAGE | U::COPY_SRC),
+            staging: mk("readback", cap[2], U::MAP_READ | U::COPY_DST),
+            params: mk("params", cap[3], U::UNIFORM | U::COPY_DST),
+        }
     }
 }
 
@@ -573,16 +591,19 @@ mod tests {
                 Job {
                     expert: 0,
                     tokens: 2,
+                    base: &base[(l * experts + 0) * base_rec..(l * experts + 0 + 1) * base_rec],
                     low: Some(&lows[l][0]),
                 },
                 Job {
                     expert: 2,
                     tokens: 1,
+                    base: &base[(l * experts + 2) * base_rec..(l * experts + 2 + 1) * base_rec],
                     low: None,
                 },
                 Job {
                     expert: 1,
                     tokens: 1,
+                    base: &base[(l * experts + 1) * base_rec..(l * experts + 1 + 1) * base_rec],
                     low: Some(&lows[l][1]),
                 },
             ];

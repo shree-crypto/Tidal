@@ -121,6 +121,10 @@ struct Cache {
     free: Vec<AlignedBuf>,
     /// when set, eviction and admission follow gate mass instead of recency
     mass: Option<Mass>,
+    /// tokens run so far (all passes), the clock for `protect`
+    tok: u64,
+    /// keys protected from eviction until the token clock passes the value (forecast, restore)
+    protect: HashMap<u32, u64>,
 }
 
 impl Cache {
@@ -156,11 +160,17 @@ impl Cache {
                 .iter()
                 .filter_map(|(k, e)| match e {
                     Entry::Ready { last, buf } if Arc::strong_count(buf) == 1 => {
-                        Some((self.rank(*k, *last), *k))
+                        // protected entries go last, whatever their rank
+                        let prot = self.protect.get(k).is_some_and(|&u| u > self.tok);
+                        Some(((prot, self.rank(*k, *last)), *k))
                     }
                     _ => None,
                 })
-                .min_by(|a, b| a.0 .0.total_cmp(&b.0 .0).then(a.0 .1.cmp(&b.0 .1)));
+                .min_by(|a, b| {
+                    let ((pa, (ma, la)), (pb, (mb, lb))) = (a.0, b.0);
+                    pa.cmp(&pb).then(ma.total_cmp(&mb)).then(la.cmp(&lb))
+                })
+                .map(|((_, r), k)| (r, k));
             match victim {
                 Some(((m, _), _)) if floor.is_some_and(|f| m >= f) => return false,
                 Some((_, k)) => {
@@ -202,6 +212,8 @@ pub struct ExpertStore {
     /// reader, always for 3FS.
     pub direct: bool,
     file: Arc<Backend>,
+    /// refinements pinned in RAM outside the cache (sensitivity floor, technique 9)
+    pinned: HashMap<u32, Arc<AlignedBuf>>,
 }
 
 impl ExpertStore {
@@ -300,6 +312,8 @@ impl ExpertStore {
                 clock: 0,
                 free: Vec::new(),
                 mass: None,
+                tok: 0,
+                protect: HashMap::new(),
             }),
             Condvar::new(),
         ));
@@ -373,11 +387,13 @@ impl ExpertStore {
             stats,
             direct,
             file,
+            pinned: HashMap::new(),
         })
     }
 
+    /// Record key of expert `e` in layer `l` (`layer * experts + expert`).
     #[inline]
-    fn key(&self, l: usize, e: usize) -> u32 {
+    pub fn key(&self, l: usize, e: usize) -> u32 {
         (l * self.experts + e) as u32
     }
 
@@ -403,6 +419,9 @@ impl ExpertStore {
     /// The refinement planes if they are already in RAM (marks them recently used).
     pub fn try_low(&self, l: usize, e: usize) -> Option<Arc<AlignedBuf>> {
         let k = self.key(l, e);
+        if let Some(b) = self.pinned.get(&k) {
+            return Some(b.clone());
+        }
         let mut c = self.cache.0.lock();
         c.clock += 1;
         let now = c.clock;
@@ -417,6 +436,9 @@ impl ExpertStore {
 
     /// Cache state of an expert's low planes: 0 absent, 1 loading, 2 ready.
     pub fn state(&self, l: usize, e: usize) -> u8 {
+        if self.pinned.contains_key(&self.key(l, e)) {
+            return 2;
+        }
         let c = self.cache.0.lock();
         match c.map.get(&self.key(l, e)) {
             None => 0,
@@ -439,6 +461,9 @@ impl ExpertStore {
 
     fn request_with(&self, l: usize, e: usize, admission: bool) -> bool {
         let k = self.key(l, e);
+        if self.pinned.contains_key(&k) {
+            return false;
+        }
         let mut c = self.cache.0.lock();
         if c.map.contains_key(&k) {
             return false;
@@ -458,6 +483,9 @@ impl ExpertStore {
     /// None only if the read fails.
     pub fn fetch_blocking(&self, l: usize, e: usize) -> Option<Arc<AlignedBuf>> {
         let k = self.key(l, e);
+        if let Some(b) = self.pinned.get(&k) {
+            return Some(b.clone());
+        }
         let mut issued = false;
         loop {
             {
@@ -554,11 +582,72 @@ impl ExpertStore {
         }
     }
 
-    /// Advance the mass clock by `tokens` (call once per forward pass, after `observe`).
+    /// Advance the mass and protection clocks by `tokens` (once per forward pass, after
+    /// `observe`).
     pub fn tick(&self, tokens: usize) {
-        if let Some(m) = &mut self.cache.0.lock().mass {
+        let mut c = self.cache.0.lock();
+        c.tok += tokens as u64;
+        let now = c.tok;
+        c.protect.retain(|_, u| *u > now);
+        if let Some(m) = &mut c.mass {
             m.t += tokens as u64;
         }
+    }
+
+    /// Keep the refinements of `keys` out of eviction for the next `tokens` tokens (they go
+    /// last, after every unprotected entry). Prefill forecast and resume-time restore use it.
+    pub fn protect(&self, keys: &[u32], tokens: u64) {
+        let mut c = self.cache.0.lock();
+        let until = c.tok + tokens;
+        for &k in keys {
+            let u = c.protect.entry(k).or_insert(0);
+            *u = (*u).max(until);
+        }
+    }
+
+    /// Keys currently protected from eviction.
+    pub fn protected(&self) -> usize {
+        let c = self.cache.0.lock();
+        c.protect.values().filter(|&&u| u > c.tok).count()
+    }
+
+    /// Pin the refinements of `keys` in RAM outside the cache, for good (technique 9's floor):
+    /// they read as always ready and never count against the cache capacity. Reads blocking.
+    /// Returns how many were newly pinned.
+    pub fn pin(&mut self, keys: &[u32]) -> usize {
+        let mut n = 0;
+        for &k in keys {
+            if self.pinned.contains_key(&k) {
+                continue;
+            }
+            let (l, e) = (k as usize / self.experts, k as usize % self.experts);
+            if let Some(b) = self.read_private(l, e) {
+                // drop a cached copy so it doesn't hold a second slot
+                self.cache.0.lock().map.remove(&k);
+                self.pinned.insert(k, Arc::new(b));
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Bytes of refinements pinned outside the cache.
+    pub fn pinned_bytes(&self) -> usize {
+        self.pinned.len() * self.low_rec
+    }
+
+    /// Sum of squared group scales over an expert's base planes: proportional to the error of
+    /// running it on its base plane (the dropped low code is about 1.1 scale steps off on
+    /// average), so a per-expert sensitivity proxy that needs no calibration pass.
+    pub fn base_error_energy(&self, l: usize, e: usize) -> f64 {
+        use crate::quant::BASE_GROUP;
+        self.base(l, e)
+            .chunks_exact(BASE_GROUP)
+            .map(|g| {
+                let s = half::f16::from_le_bytes([g[0], g[1]]).to_f32() as f64;
+                s * s
+            })
+            .sum()
     }
 
     /// Up to `n` experts not in the cache whose mass beats the lightest evictable entry (or any
@@ -646,6 +735,8 @@ mod tests {
             clock: 1,
             free: vec![AlignedBuf::new(4096)],
             mass: None,
+            tok: 0,
+            protect: HashMap::new(),
         };
         assert!(cache.make_room(0, &StoreStats::default(), None));
         assert_eq!(cache.used(), 0);

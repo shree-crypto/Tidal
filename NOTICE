@@ -14,9 +14,12 @@ This project includes or builds on third-party work:
    with AGPL-3.0 code; the vendored files keep their Apache-2.0 terms.
 
 2. ggml from llama.cpp (https://github.com/ggml-org/llama.cpp, commit 927f2a29), MIT.
-   Vendored unchanged in vendor/ggml (quantization formats and CPU kernels for Q8_0, Q4_K, Q6_K;
-   file list in vendor/ggml/README.md),
-   compiled with the cc crate and called from crates/tidal-core/src/ggml.rs. MIT text in
+   Vendored unchanged in vendor/ggml (quantization formats and CPU kernels for Q8_0, Q4_K, Q6_K,
+   compiled with the cc crate and called from crates/tidal-core/src/ggml.rs; and, with the vulkan
+   or cuda features, the ggml core with its Vulkan and CUDA backends, built with CMake and called
+   from crates/tidal-core/csrc/ggml_gpu.c; file list in vendor/ggml/README.md). The Vulkan build
+   downloads Shaderc, glslang and SPIRV-Tools (Apache-2.0) and SPIRV-Headers (MIT), pinned in
+   vendor/ggml/src/ggml-vulkan/cmake/shaderc/sources.json. MIT text in
    vendor/ggml/LICENSE.
 
 3. vLLM (https://github.com/vllm-project/vllm), Apache License 2.0. The shared-prefix KV block
@@ -51,6 +54,10 @@ This project includes or builds on third-party work:
    - APRO-MoE (Xiong et al., arXiv 2612.16084): non-waiting prefill, reusing unpacked weights
      across tokens, and the optional gate-mass cache policy (exponentially decayed gate weights).
      Implemented from the paper (no code was released); see docs/DESIGN.md.
+   - PagedMoE (Lin et al., arXiv 2611.03173): per-expert error scores from Gaussian inputs and
+     ranking refinements by gate^2 x score, serving any expert from refinement planes already in
+     RAM, and starting each expert as soon as its own planes arrive. Implemented from the paper
+     (no code was released); see docs/DESIGN.md.
    - Pre-gated MoE and related work: predicting the next layer's experts from the current
      hidden state (Tidal's lookahead).
 
