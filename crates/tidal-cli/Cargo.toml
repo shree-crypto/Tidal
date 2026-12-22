@@ -33,3 +33,5 @@ default = []
 pjrt = ["tidal-core/pjrt"]
 # DeepSeek 3FS reader (Linux; TIDAL_IO=3fs; untested without a 3FS cluster)
 hf3fs = ["tidal-core/hf3fs"]
+# experts on the GPU through wgpu: Vulkan, DirectX 12, Metal (untested on real GPUs)
+gpu = ["tidal-core/gpu"]

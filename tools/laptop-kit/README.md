@@ -3,7 +3,7 @@
 Runs Tidal and llama.cpp side by side on the same model (OLMoE-1B-7B) on your PC and writes one
 results file.
 
-1. Put `tidal.exe` (from a release, or built with `cargo build --release`) next to
+1. Put `tidal.exe` (from a release, or built with `cargo build --release --features tidal-cli/gpu`) next to
    `tidal-laptop.ps1`.
 2. Plug in the charger and close other apps.
 3. In PowerShell in that folder: `powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all`
@@ -13,9 +13,11 @@ results file.
 6. The results are in `%USERPROFILE%\tidal-kit\results\tidal-results.txt`. Please attach
    that file to an issue in the repository.
 
-Single steps can be run on their own with `-Step check|setup|pack|bench|llama|summary`; `-Work`
+Single steps can be run on their own with `-Step check|setup|pack|bench|gpu|llama|summary`; `-Work`
 changes the work folder (default `%USERPROFILE%\tidal-kit`). `all` runs check, setup, pack, bench,
-llama and summary.
+gpu, llama and summary. `gpu` repeats three benches and one perplexity check with Tidal's experts
+on the integrated GPU (Vulkan or DirectX 12); it is skipped if tidal.exe was built without GPU
+support or no GPU driver is found.
 
 Status: the script has not been run end to end on a Windows machine yet. If a step fails, the
 error and the log in the results folder are useful to report.

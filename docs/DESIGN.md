@@ -48,7 +48,7 @@ No APRO code was released; these are written from the paper. Measurements are in
   predicts the next token better than accumulated mass at this cache size and run length.
 
 Not taken: APRO's 4-bit base with 8-bit upgrades (Tidal's planes are 2 + 2 bits; changing it
-changes every pack), CPU/GPU placement by invocation share (no GPU backend yet), and whole-set
+changes every pack), CPU/GPU placement by invocation share (the GPU backend runs every expert for now), and whole-set
 swaps at checkpoints with a coverage-gain threshold.
 
 ## SSD reads

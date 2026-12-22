@@ -156,6 +156,9 @@ pub struct Model {
     pub prefix: Option<parking_lot::Mutex<crate::kv::PrefixPool>>,
     /// an accelerator that runs dense matmuls (see pjrt.rs); experts stay on the host
     pub offload: Option<Box<dyn DenseOffload>>,
+    /// experts on the GPU (see gpu/mod.rs)
+    #[cfg(feature = "gpu")]
+    pub gpu: Option<crate::gpu::GpuExperts>,
 }
 
 /// A device that can run some dense matmuls. Returns false to fall back to the CPU.
@@ -211,7 +214,30 @@ impl Model {
             names,
             prefix: None,
             offload: None,
+            #[cfg(feature = "gpu")]
+            gpu: None,
         })
+    }
+
+    /// Run experts on the GPU: uploads every base plane and keeps `low_slots` refinement
+    /// records on the device. Returns a description of the device.
+    #[cfg(feature = "gpu")]
+    pub fn enable_gpu(&mut self, low_slots: usize) -> Result<String> {
+        let c = &self.cfg;
+        let shape = crate::gpu::Shape {
+            layers: c.layers,
+            experts: c.experts,
+            hidden: c.hidden,
+            inter: c.inter,
+            base_rec: self.store.base_rec,
+            low_payload: self.store.low_payload,
+            eoff_base: self.eoff_base,
+            eoff_low: self.eoff_low,
+        };
+        let g = crate::gpu::GpuExperts::new(shape, self.store.base_all(), low_slots)?;
+        let info = g.info.clone();
+        self.gpu = Some(g);
+        Ok(info)
     }
 
     /// Share full 16-token KV blocks between sessions with the same prompt prefix.
@@ -498,6 +524,45 @@ impl Model {
             plan.push((e, uses, low));
         }
 
+        #[cfg(feature = "gpu")]
+        if let Some(g) = &self.gpu {
+            let jobs: Vec<crate::gpu::Job> = plan
+                .iter()
+                .map(|(e, uses, low)| crate::gpu::Job {
+                    expert: *e,
+                    tokens: uses.len(),
+                    low: low.as_ref().map(|b| b.as_slice()),
+                })
+                .collect();
+            let mut xs = Vec::with_capacity(jobs.iter().map(|j| j.tokens).sum::<usize>() * h);
+            for (_, uses, _) in &plan {
+                for u in uses {
+                    xs.extend_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
+                }
+            }
+            match g.run_layer(l, &jobs, &xs) {
+                Ok(ys) => {
+                    let mut out = vec![0f32; n * h];
+                    let mut row = 0;
+                    for (_, uses, _) in &plan {
+                        for u in uses {
+                            let o = &mut out[u.0 * h..(u.0 + 1) * h];
+                            for j in 0..h {
+                                o[j] += u.1 * ys[row * h + j];
+                            }
+                            row += 1;
+                        }
+                    }
+                    return out;
+                }
+                Err(e) => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        eprintln!("warning: GPU experts failed ({e:#}); using the CPU")
+                    });
+                }
+            }
+        }
         let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
             .into_par_iter()
             .map(|(e, uses, low)| {
