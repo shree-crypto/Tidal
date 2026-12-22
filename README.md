@@ -1,4 +1,9 @@
-<h1 align="center">Tidal</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img alt="Tidal" src="assets/logo.svg" width="300">
+  </picture>
+</h1>
 
 <p align="center">
   <b>Run mixture-of-experts LLMs on a machine with less RAM than the model, without stalling on the SSD.</b>
