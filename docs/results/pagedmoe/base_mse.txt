@@ -1,0 +1,1 @@
+{"sampled_experts": 64, "base_mse_mid": 9492.66647720337, "base_mse_table": 9339.153774261475, "reduction_pct": 1.6171715640758588}

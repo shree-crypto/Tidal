@@ -16,14 +16,54 @@
 
 ## Decode policy (`--mode tidal`)
 
-Per layer and token, the router picks top-k experts. The top `--refine-top` of them by gate weight
-run refined if their low planes are in RAM. If not, a read is queued if the token's byte budget
-(`--budget-mb`) still allows it, and the expert runs on its base plane now. With lookahead (default
+Per layer and token, the router picks top-k experts. The top `--refine-top` of them, ranked by
+`gate^2 x error score` when the pack has a `profile.bin` (by gate weight otherwise, or with
+`--refine-rank gate`), are the refinement candidates. A candidate runs refined if its low planes
+are in RAM. If not, a read is queued if the token's byte budget (`--budget-mb`) still allows it,
+and the expert runs on its base plane now. Any other routed expert whose low planes happen to be in
+RAM also runs refined (`--use-resident`, default on); no read is queued for it. With lookahead (default
 on), the next layer's router is applied to the current hidden state and the predicted experts'
 reads are queued one layer early. Prefill reads every used expert's low planes and runs exact
-4-bit by default; `--prefill decode` runs it under the same rule as decode, so a Tidal prefill
+4-bit by default, starting each expert as soon as its own planes are in RAM; `--prefill decode` runs it under the same rule as decode, so a Tidal prefill
 never waits: it uses the refinements already cached and queues the rest within the budget.
 `--mode full` refines every expert and waits for the SSD; `--mode base` never refines.
+
+### What came from PagedMoE
+
+PagedMoE (Lin et al., arXiv 2611.03173, November 2026) stores each expert once as bit-planes,
+picks a 1-8-bit prefix per token and expert before any read, and serves a request from whatever
+prefix is already in RAM. Tidal's two 2-bit planes are its two-level case. No PagedMoE code was
+released; these are written from the paper. Measurements are in
+[RESULTS.md](RESULTS.md#pagedmoe-techniques-december-22).
+
+- **Error-score ranking (`tidal profile`, `--refine-rank profile`, the default).** `tidal profile`
+  runs every expert on 10 Gaussian inputs, once on its base planes and once exact, and stores
+  `eps = (mean ||y_base - y_exact|| / ||z||)^2` in `profile.bin` (PagedMoE section 6.1). Decode
+  ranks a token's experts by `gate^2 x eps` (section 6.2) instead of by gate. With two levels and a
+  fixed number of refinements, PagedMoE's greedy marginal-gain allocation is exactly this ranking.
+  Scores differ about 7x across OLMoE's experts. Packs without `profile.bin` rank by gate.
+- **Resident planes for every expert (`--use-resident`, default on).** PagedMoE serves any request
+  its resident prefix covers. Tidal used to run only its top candidates refined, even when other
+  routed experts' planes were already cached. Now every routed expert with cached planes runs
+  refined, at no extra SSD read. On OLMoE (top-2, 300 MB cache) this raised the share of expert uses
+  that ran refined from 18% to 45% and gave the largest quality gain here.
+- **Pipelined blocking fetch.** In exact prefill and `--mode full`, every read is queued first and
+  each expert now waits for its own planes inside the parallel loop, ready experts first, instead
+  of all reads finishing before any expert starts (PagedMoE section 7.2). With the GPU backend on,
+  the layer still fetches everything first, because the GPU runs the layer in one submission.
+
+Tried and removed: **base tables** (PagedMoE section 5.2). PagedMoE reconstructs a truncated code
+at the frequency-weighted mean of the codes below it. The equivalent for Tidal's base plane is a
+per-matrix table: for each high code, the scale^2-weighted mean 4-bit code, instead of the midpoint
+`4*hi + 1.5`. On the searched-scale OLMoE pack it lowered the base-plane weight error by only 1.6%
+and made perplexity worse: base only 10.26 -> 10.98, top-2 8.50 -> 8.92. The mean moves each
+reconstruction towards the group centre, which shrinks weights systematically; the midpoint
+does not. The code is on branch `pagedmoe-base-tables`.
+
+Not taken: PagedMoE's 8-plane k-means tree codebook with 1-8-bit prefixes (a new pack format;
+Tidal keeps 2 + 2 bits), its AVX-512 bit-plane kernel (Tidal targets AVX2 laptops; AVX-512 is
+unused so far), the average-bit budget across more than two levels, and waiting for missing planes
+in decode (Tidal never waits).
 
 ### What came from APRO-MoE
 

@@ -10,6 +10,7 @@
 //!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
 //!   tidal info   --pack DIR
+//!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
 //!   tidal devices --gpu              (GPUs that --gpu on can use; builds with --features gpu)
 //!
@@ -20,6 +21,9 @@
 //!   --budget-mb 25             SSD MB that may be queued per decode token (tidal)
 //!   --refine-top 2             refinement candidates per token per layer (tidal)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
+//!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
+//!                              gate weight; packs without profile.bin always rank by gate
+//!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
 //!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
 //!   --half-life 1024           gate-mass half-life in tokens (mass policy)
 //!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
@@ -39,11 +43,11 @@
 // the large serde_json::json! reports below need more macro recursion than the default 128
 #![recursion_limit = "256"]
 
-use tidal_core::{kv, model, pack, quant, sched};
+use tidal_core::{kv, model, pack, profile, quant, sched};
 
 use anyhow::{bail, Context, Result};
 use kv::KvMode;
-use model::{argmax, logprob, Model, Precision, RunOpts};
+use model::{argmax, logprob, Model, Precision, RefineRank, RunOpts};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -117,6 +121,9 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         budget_bytes: (a.n("budget-mb", 25.0f64)? * 1e6) as usize,
         lookahead: a.on("lookahead", true),
         prefetch_hot: a.on("prefetch-hot", true),
+        refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))
+            .context("--refine-rank must be gate or profile")?,
+        use_resident: a.on("use-resident", true),
     })
 }
 
@@ -223,6 +230,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        "profile" => cmd_profile(&a),
         "run" => cmd_run(&a),
         "ppl" => cmd_ppl(&a),
         "logits" => cmd_logits(&a),
@@ -330,6 +338,32 @@ fn cmd_logits(a: &Args) -> Result<()> {
     Ok(())
 }
 
+fn cmd_profile(a: &Args) -> Result<()> {
+    let dir = PathBuf::from(a.req("pack")?);
+    let t0 = Instant::now();
+    let p = profile::build(&dir, a.n("samples", 10usize)?)?;
+    let meta = pack::PackMeta::load(&dir)?;
+    let c = &meta.config;
+    // report the spread of the scores
+    let mut s: Vec<f32> = (0..c.layers)
+        .flat_map(|l| (0..c.experts).map(move |e| (l, e)))
+        .map(|(l, e)| p.score(l, e))
+        .collect();
+    s.sort_by(f32::total_cmp);
+    let q = |f: f64| s[((s.len() - 1) as f64 * f) as usize];
+    println!(
+        "{}",
+        serde_json::json!({
+            "profile": dir.join(profile::FILE).display().to_string(),
+            "experts": s.len(),
+            "score_min": q(0.0), "score_p10": q(0.1), "score_median": q(0.5),
+            "score_p90": q(0.9), "score_max": q(1.0),
+            "seconds": t0.elapsed().as_secs_f64(),
+        })
+    );
+    Ok(())
+}
+
 fn cmd_ppl(a: &Args) -> Result<()> {
     let m = load_model(a)?;
     let opts = run_opts(a)?;
@@ -380,6 +414,8 @@ fn cmd_ppl(a: &Args) -> Result<()> {
     let res = serde_json::json!({
         "mode": a.s("mode", "tidal"), "budget_mb": opts.budget_bytes as f64 / 1e6, "refine_top": opts.refine_top,
         "kv": a.s("kv", "q4"), "lookahead": opts.lookahead, "cache_mb": a.n("cache-mb", 1024.0f64)?,
+        "refine_rank": format!("{:?}", opts.refine_rank), "use_resident": opts.use_resident,
+        "profile": m.profile.is_some(),
         "tokens_scored": cnt, "ppl": ppl, "top1_acc": agree_n as f64 / cnt.max(1) as f64,
         "cand_refined_pct": 100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
         "all_refined_pct": 100.0 * st.all_refined.load(Relaxed) as f64 / st.all_uses.load(Relaxed).max(1) as f64,
