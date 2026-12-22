@@ -66,7 +66,7 @@
 //!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod http;
 mod server;
