@@ -123,6 +123,8 @@ fn build_ggml_gpu(v: &std::path::Path) {
         if let Ok(v) = std::env::var("GGML_CUDA_CCCL_VERSION") {
             c.define("GGML_CUDA_CCCL_VERSION", v);
         }
+        // NCCL (multi-GPU collectives) would add a link dependency Tidal does not need
+        c.define("GGML_CUDA_NCCL", "OFF");
         c.define("GGML_CUDA", "ON").define(
             "CMAKE_CUDA_ARCHITECTURES",
             std::env::var("TIDAL_CUDA_ARCH").unwrap_or_else(|_| "75;86;89".into()),
