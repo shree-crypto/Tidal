@@ -245,6 +245,25 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Drop paused agent `i`'s KV without reading it back, because its conversation will not
+    /// continue (`tidal serve` evicts a parked session this way). Deletes the spill file and
+    /// takes the lent RAM back from the cache. The session itself is left as it is: replace it
+    /// before using the agent again.
+    pub fn discard(&mut self, i: usize) {
+        if !self.agents[i].paused {
+            return;
+        }
+        if self.agents[i].spilled {
+            std::fs::remove_file(self.spill_path(i)).ok();
+        }
+        let a = &mut self.agents[i];
+        a.paused = false;
+        a.spilled = false;
+        a.ws.clear();
+        let cap = self.cache_capacity();
+        self.model.store.set_capacity(cap);
+    }
 }
 
 /// Create the spill directory if needed (private to the user on Unix) and refuse one that other

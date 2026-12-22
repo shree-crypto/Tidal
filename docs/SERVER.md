@@ -31,6 +31,9 @@ over to the next request in that slot.
 | `--max-tokens` | `512` | token limit when a request gives none |
 | `--deadline-s` | `600` | longest a request may take, queue time included |
 | `--mem-gb`, `--reserve-mb`, `--cache-mb` | | RAM budget, as for `tidal bench` |
+| `--park-ttl-s` | `600` | a parked session unused this long is dropped |
+| `--lending`, `--guard` | `on`, `0.25` | lend a parked session's KV RAM to the expert cache, as in `tidal bench` |
+| `--restore`, `--restore-slots` | `off`, `256` | on resume, read the session's heaviest refinements back first (technique 7) |
 | `--chat-template` | the pack's | a Jinja chat template file for `/v1/chat/completions` |
 | `--alias` | pack folder name | the model id the OpenAI endpoints report |
 
@@ -59,6 +62,7 @@ The request and reply follow llama.cpp's server, so its clients work unchanged.
 | `stop` | none | a string or an array; the text before the first match is returned |
 | `ignore_eos` | `false` | keep going past end-of-sequence tokens |
 | `deadline_ms` | `--deadline-s` | the job ends with what it has when this passes |
+| `session_id` | none | keep the KV cache for the next request with this id, see below |
 
 The text is not tokenized with special tokens; put a BOS token in the prompt yourself if the
 model needs one.
@@ -105,9 +109,10 @@ templates against transformers' output, character for character.
 | `top_p`, `seed`, `stop` | | as for `/completion` |
 | `tools`, `tool_choice` | | tools are passed to the template; `tool_choice: "none"` leaves them out |
 | `chat_template_kwargs` | | extra template variables, as in vLLM, for example `{"enable_thinking": false}` for Qwen3 |
-| `deadline_ms`, `ignore_eos` | | as for `/completion` |
+| `deadline_ms`, `ignore_eos`, `session_id` | | as for `/completion` |
 
-`n` must be 1; `model` is accepted and ignored. The reply has `choices[0].message`, `usage`, and
+`n` must be 1; `model` is accepted and ignored. The reply has `choices[0].message`, `usage`
+(with `prompt_tokens_details.cached_tokens`), and
 `tidal_finish` with the engine's own reason (`deadline` shows as `length` in `finish_reason`).
 
 Tool calls are read from the two common output formats: Hermes/Qwen
@@ -119,6 +124,46 @@ Assistant `tool_calls` in the request may carry `arguments` as a JSON string, as
 it is parsed into an object for the template.
 
 `GET /v1/models` lists the one model.
+
+## Sessions: pausing for tools, cancelling, retrying
+
+An agent that calls a tool waits, then sends the next turn with the tool's result. Give its
+requests a `session_id` and the server keeps the conversation's KV cache between turns:
+
+1. When a request with a `session_id` ends, its slot is parked rather than reset. The engine
+   pauses it (`sched::Engine::pause`): its KV cache is written to SSD once and, with
+   `--lending on`, the RAM it held is lent to the expert cache while the agent waits. `GET
+   /health` shows `sessions_parked`, `kv_spill_bytes` and `expert_cache_bytes`.
+2. The next request with the same id resumes the slot: the KV comes back from SSD (with
+   `--restore on`, the session's heaviest expert refinements are read back first), the part
+   that matches the new prompt's longest common prefix is kept, and only the rest is
+   prefilled. `cached_tokens` (`tokens_cached` on `/completion`) says how many prompt tokens
+   were reused. The result is the same as a cold prefill; the tests check this.
+3. A new request that finds no free slot takes the slot of the session parked longest; that
+   session starts over on its next request. Parked sessions unused for `--park-ttl-s` are
+   dropped. A cancelled or disconnected request's session is not kept.
+
+| Endpoint | |
+|---|---|
+| `POST /v1/sessions/{id}/cancel` | stop the session's running request; it ends with `cancelled` |
+| `DELETE /v1/sessions/{id}` | forget a parked session and delete its KV snapshot |
+
+A second request for a session that is still running gets `409`.
+
+**Safe retry.** Send an `Idempotency-Key` header (as in Stripe's and OpenAI's APIs) on requests
+that may be retried. The first request with a key runs and its reply is recorded; a client that
+drops it does not cancel it. A retry with the same key gets the recorded reply, with an
+`Idempotent-Replay: true` header, and waits for it if the first try is still running. So an
+agent that loses its connection and retries gets the same reply, with the same tool call ids,
+and runs each tool once. The same key on a different request gets `422`. Error replies are not
+recorded, so a retry after one runs again. Replies are kept for 10 minutes, at most 1,024.
+
+## Measured
+
+On a small trained Mixtral (TinyMixtral-4x248M) on a 4-vCPU VM: one request 37–39 tok/s, four at
+once 76–82 tok/s in all, and an agent's second turn of 564 tokens in 1.4–1.5 s with its session
+against 6.3 s without. See [RESULTS.md](RESULTS.md#server-december-22);
+`tools/bench/serve_bench.py` measures your own machine.
 
 ## Limits
 

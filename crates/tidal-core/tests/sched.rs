@@ -206,3 +206,28 @@ fn resume_time_restore_reads_the_working_set_back() {
     e.resume(0).unwrap();
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn discard_drops_a_paused_kv_and_takes_the_lent_ram_back() {
+    let (root, mut e) = engine("sched-discard", true, 0.25);
+    let prompt: Vec<u32> = (0..10).map(|i| i * 7).collect();
+    {
+        let Engine { model, agents, .. } = &mut e;
+        model.forward(&mut agents[0].sess, &prompt, &opts(), false);
+    }
+    let cap_active = e.cache_capacity();
+    e.pause(0).unwrap();
+    let spill = root.join("spill").join("agent0.kv");
+    assert!(spill.exists());
+    assert!(e.cache_capacity() > cap_active);
+    e.discard(0);
+    assert!(!spill.exists(), "the snapshot is deleted");
+    assert!(!e.agents[0].paused && !e.agents[0].spilled);
+    assert_eq!(e.cache_capacity(), cap_active);
+    assert_eq!(e.model.store.capacity(), cap_active);
+    assert_eq!(e.stats.restore_bytes, 0, "nothing was read back");
+    // discarding an active agent does nothing
+    e.discard(1);
+    assert_eq!(e.cache_capacity(), cap_active);
+    std::fs::remove_dir_all(&root).ok();
+}

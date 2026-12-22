@@ -87,12 +87,28 @@ fn serve(root: &Path, pack: &Path, extra: &[&str]) -> Server {
 
 /// Send a request; return the open stream positioned after the response head, and the status.
 fn send(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, BufReader<TcpStream>) {
+    let (code, _, r) = send_h(port, method, path, body, &[]);
+    (code, r)
+}
+
+/// `send` with extra request headers; also returns the response headers.
+fn send_h(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    headers: &[(&str, &str)],
+) -> (u16, String, BufReader<TcpStream>) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let b = body.map(|b| b.to_string()).unwrap_or_default();
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
     write!(
         s,
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{b}",
         b.len()
     )
     .unwrap();
@@ -100,14 +116,16 @@ fn send(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, BufR
     let mut line = String::new();
     r.read_line(&mut line).unwrap();
     let code = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let mut head = String::new();
     loop {
         line.clear();
         r.read_line(&mut line).unwrap();
         if line == "\r\n" {
             break;
         }
+        head.push_str(&line);
     }
-    (code, r)
+    (code, head, r)
 }
 
 fn call(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
@@ -319,7 +337,9 @@ fn queue_bound_deadline_and_disconnect_cleanup() {
 }
 
 /// A chat template over the tiny tokenizer's words: role markers are words it knows.
-const TEMPLATE: &str = "{% for m in messages %}{{ 'w1' if m.role == 'user' else 'w2' }} {{ m.content }} {% endfor %}{% if tools %}w3 {% endif %}{% if add_generation_prompt %}w4{% endif %}";
+/// Like real templates, the generation prompt (`w2`) is how an assistant turn starts, so a
+/// conversation's next prompt extends the last one.
+const TEMPLATE: &str = "{% if tools %}w3 {% endif %}{% for m in messages %}{{ 'w1' if m.role == 'user' else 'w2' }} {{ m.content }} {% endfor %}{% if add_generation_prompt %}w2{% endif %}";
 
 #[test]
 fn openai_chat_completions() {
@@ -352,7 +372,7 @@ fn openai_chat_completions() {
         "POST",
         "/completion",
         Some(
-            &json!({"prompt": "w1 w10 w11 w2 w12 w1 w13 w4", "n_predict": 12, "ignore_eos": true}),
+            &json!({"prompt": "w1 w10 w11 w2 w12 w1 w13 w2", "n_predict": 12, "ignore_eos": true}),
         ),
     );
     assert_eq!(c["content"], msg["content"]);
@@ -421,6 +441,207 @@ fn chat_needs_a_template() {
         .as_str()
         .unwrap()
         .contains("--chat-template"));
+    drop(srv);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+fn chat_body(session: Option<&str>, msgs: &Value, n: usize) -> Value {
+    let mut b = json!({"messages": msgs, "max_tokens": n, "temperature": 0, "ignore_eos": true});
+    if let Some(id) = session {
+        b["session_id"] = id.into();
+    }
+    b
+}
+
+#[test]
+fn sessions_park_on_ssd_and_resume_exactly() {
+    let root = temp_dir("serve-sess");
+    let pack = packed_with(&root, Some(TEMPLATE));
+    let srv = serve(&root, &pack, &["--slots", "2"]);
+    let p = srv.port;
+    let cache0 = health(p)["expert_cache_bytes"].as_u64().unwrap();
+    // turn 1: the agent asks; its slot parks while it would run a tool
+    let m1 = json!([{"role": "user", "content": "w10 w11"}]);
+    let (code, r1) = call(
+        p,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(Some("a"), &m1, 8)),
+    );
+    assert_eq!(code, 200, "{r1}");
+    // the slot parks right after the reply goes out
+    let h = wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
+    assert!(
+        h["kv_spill_bytes"].as_u64().unwrap() > 0,
+        "the KV went to SSD: {h}"
+    );
+    assert!(
+        h["expert_cache_bytes"].as_u64().unwrap() > cache0,
+        "its RAM was lent: {h}"
+    );
+    // turn 2: the tool result comes back
+    let a1 = r1["choices"][0]["message"]["content"].as_str().unwrap();
+    let m2 = json!([
+        {"role": "user", "content": "w10 w11"},
+        {"role": "assistant", "content": a1},
+        {"role": "user", "content": "w20 w21 w22"},
+    ]);
+    let (_, r2) = call(
+        p,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(Some("a"), &m2, 8)),
+    );
+    let cached = r2["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .unwrap();
+    let prompt = r2["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(
+        cached >= 3 && cached < prompt,
+        "cached {cached} of {prompt}"
+    );
+    let h = wait_for(p, "parked again after turn 2", |h| {
+        h["sessions_parked"] == 1 && h["slots_busy"] == 0
+    });
+    assert_eq!(h["sessions_resumed"], 1);
+    assert!(h["kv_restore_bytes"].as_u64().unwrap() > 0, "{h}");
+    // the same turn from scratch gives the same reply: the restored KV is exact
+    let (_, cold) = call(
+        p,
+        "POST",
+        "/v1/chat/completions",
+        Some(&chat_body(None, &m2, 8)),
+    );
+    assert_eq!(cold["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    assert_eq!(
+        cold["choices"][0]["message"]["content"],
+        r2["choices"][0]["message"]["content"]
+    );
+    drop(srv);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_retry_after_a_dropped_connection_runs_the_job_once() {
+    let root = temp_dir("serve-retry");
+    let pack = packed_with(&root, Some(TEMPLATE));
+    let srv = serve(&root, &pack, &["--slots", "2"]);
+    let p = srv.port;
+    let msgs = json!([{"role": "user", "content": "w30 w31"}]);
+    let mut body = chat_body(Some("agent"), &msgs, 200);
+    body["stream"] = true.into();
+    let key = [("Idempotency-Key", "turn-1")];
+    // the connection drops after the first chunk
+    let (code, _, mut r) = send_h(p, "POST", "/v1/chat/completions", Some(&body), &key);
+    assert_eq!(code, 200);
+    let mut first = String::new();
+    r.read_line(&mut first).unwrap();
+    let id0: Value =
+        serde_json::from_str(first.trim_end().strip_prefix("data: ").unwrap()).unwrap();
+    drop(r);
+    // a keyed job is not cancelled by the drop: it finishes and its reply is kept
+    wait_for(p, "the dropped job to finish", |h| h["completed"] == 1);
+    // the agent retries with the same key: the same reply, not a second run
+    let mut actions: std::collections::HashMap<String, u32> = Default::default();
+    for _ in 0..2 {
+        let (code, head, r) = send_h(p, "POST", "/v1/chat/completions", Some(&body), &key);
+        assert_eq!(code, 200);
+        assert!(head.contains("Idempotent-Replay: true"), "{head}");
+        let ev = events(r);
+        assert_eq!(ev.last().unwrap(), "[DONE]");
+        assert!(ev.iter().all(|e| e == "[DONE]" || e["id"] == id0["id"]));
+        // the mock tool runs once per reply id, however often the reply arrives
+        let rid = ev[0]["id"].as_str().unwrap().to_string();
+        *actions.entry(rid).or_default() += 1;
+    }
+    assert_eq!(actions.len(), 1, "one reply, so one tool action");
+    let h = wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
+    assert_eq!(h["completed"], 1, "the engine ran the job once: {h}");
+    // the same key on another request is refused
+    let other = chat_body(
+        Some("agent"),
+        &json!([{"role": "user", "content": "w9"}]),
+        4,
+    );
+    let (code, _, _) = send_h(p, "POST", "/v1/chat/completions", Some(&other), &key);
+    assert_eq!(code, 422);
+    // a retry that arrives while the first try still runs waits for its reply
+    let long = json!({"prompt": "w5 w6", "n_predict": 1500, "ignore_eos": true});
+    let k2 = [("Idempotency-Key", "turn-2")];
+    let body2 = long.clone();
+    let t = std::thread::spawn(move || {
+        let (_, _, mut r) = send_h(p, "POST", "/completion", Some(&body2), &k2);
+        let mut s = String::new();
+        r.read_to_string(&mut s).unwrap();
+        s
+    });
+    wait_for(p, "the first try to start", |h| h["slots_busy"] == 1);
+    let (code, head, mut r) = send_h(p, "POST", "/completion", Some(&long), &k2);
+    assert_eq!(code, 200);
+    assert!(head.contains("Idempotent-Replay"), "{head}");
+    let mut again = String::new();
+    r.read_to_string(&mut again).unwrap();
+    assert_eq!(again, t.join().unwrap());
+    assert_eq!(health(p)["completed"], 2);
+    drop(srv);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cancel_delete_evict_and_busy_sessions() {
+    let root = temp_dir("serve-cancel");
+    let pack = packed(&root);
+    let srv = serve(&root, &pack, &["--slots", "1", "--queue", "4"]);
+    let p = srv.port;
+    // cancel a running request by its session
+    let long = json!({"prompt": "w1 w2", "n_predict": 2000, "stream": true,
+                      "ignore_eos": true, "session_id": "c"});
+    let (code, r) = send(p, "POST", "/completion", Some(&long));
+    assert_eq!(code, 200);
+    wait_for(p, "the job to run", |h| h["slots_busy"] == 1);
+    // the same session cannot run twice at once
+    let (code, _) = call(
+        p,
+        "POST",
+        "/completion",
+        Some(&json!({"prompt": "w3", "session_id": "c"})),
+    );
+    assert_eq!(code, 409);
+    let (code, _) = call(p, "POST", "/v1/sessions/c/cancel", None);
+    assert_eq!(code, 200);
+    let last = events(r).pop().unwrap();
+    assert_eq!(last["stop_type"], "cancelled");
+    assert!(last["tokens_predicted"].as_u64().unwrap() < 2000);
+    let h = wait_for(p, "the slot to free", |h| h["slots_busy"] == 0);
+    assert_eq!(h["sessions_parked"], 0, "a cancelled session is not kept");
+    assert_eq!(call(p, "POST", "/v1/sessions/c/cancel", None).0, 404);
+    // park, then delete
+    let short =
+        |id: &str| json!({"prompt": "w4 w5", "n_predict": 3, "ignore_eos": true, "session_id": id});
+    call(p, "POST", "/completion", Some(&short("d")));
+    wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
+    assert_eq!(call(p, "DELETE", "/v1/sessions/d", None).0, 200);
+    let h = health(p);
+    assert_eq!(h["sessions_parked"], 0);
+    assert_eq!(h["sessions_evicted"], 1);
+    assert_eq!(call(p, "DELETE", "/v1/sessions/d", None).0, 404);
+    // with one slot, a new request takes a parked session's slot
+    let (_, e1) = call(p, "POST", "/completion", Some(&short("e")));
+    wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
+    call(
+        p,
+        "POST",
+        "/completion",
+        Some(&json!({"prompt": "w7", "n_predict": 2})),
+    );
+    let h = health(p);
+    assert_eq!(h["sessions_parked"], 0);
+    assert_eq!(h["sessions_evicted"], 2);
+    // the evicted session starts over, with the same result
+    let (_, e2) = call(p, "POST", "/completion", Some(&short("e")));
+    assert_eq!(e2["tokens_cached"], 0);
+    assert_eq!(e2["content"], e1["content"]);
+    assert_eq!(call(p, "GET", "/v1/sessions/e/cancel", None).0, 404);
     drop(srv);
     std::fs::remove_dir_all(&root).ok();
 }

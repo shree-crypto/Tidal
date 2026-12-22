@@ -115,6 +115,7 @@ fn reason(code: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        410 => "Gone",
         411 => "Length Required",
         413 => "Payload Too Large",
         422 => "Unprocessable Content",
@@ -127,14 +128,15 @@ fn reason(code: u16) -> &'static str {
 }
 
 /// Write a whole JSON response and close.
-pub fn json(mut s: &TcpStream, code: u16, v: &serde_json::Value) -> io::Result<()> {
+pub fn json(s: &TcpStream, code: u16, v: &serde_json::Value) -> io::Result<()> {
+    let mut s = s;
     json_with(s, code, v, &[])?;
     s.flush()
 }
 
 /// Write a whole JSON response with extra headers.
 pub fn json_with(
-    mut s: &TcpStream,
+    s: &TcpStream,
     code: u16,
     v: &serde_json::Value,
     extra: &[(&str, &str)],
@@ -149,6 +151,7 @@ pub fn json_with(
         h.push_str(&format!("{k}: {v}\r\n"));
     }
     h.push_str("\r\n");
+    let mut s = s;
     s.write_all(h.as_bytes())?;
     s.write_all(body.as_bytes())
 }
@@ -195,4 +198,98 @@ pub fn client_alive(s: &TcpStream) -> bool {
         Err(e) => e.kind() == io::ErrorKind::WouldBlock,
     };
     s.set_nonblocking(false).is_ok() && alive
+}
+
+/// What a response wrote, so a retried request with the same idempotency key can get it again.
+#[derive(Clone, Debug, Default)]
+pub enum Recording {
+    #[default]
+    None,
+    Json(u16, String),
+    /// A server-sent event stream: the `data:` payloads in order.
+    Events(Vec<String>),
+}
+
+/// A response being written to a client, and optionally recorded. After a failed write
+/// (the client left) it keeps recording without writing.
+pub struct Out<'a> {
+    pub s: &'a TcpStream,
+    /// Record the response (the request has an idempotency key).
+    pub keyed: bool,
+    broken: bool,
+    pub rec: Recording,
+}
+
+impl<'a> Out<'a> {
+    pub fn new(s: &'a TcpStream, keyed: bool) -> Self {
+        Self {
+            s,
+            keyed,
+            broken: false,
+            rec: Recording::None,
+        }
+    }
+
+    fn write(&mut self, f: impl FnOnce(&TcpStream) -> io::Result<()>) -> bool {
+        if !self.broken && f(self.s).is_err() {
+            self.broken = true;
+        }
+        !self.broken
+    }
+
+    pub fn json(&mut self, code: u16, v: &serde_json::Value) -> bool {
+        if self.keyed {
+            self.rec = Recording::Json(code, v.to_string());
+        }
+        self.write(|s| json(s, code, v))
+    }
+
+    pub fn error(&mut self, code: u16, msg: &str) -> bool {
+        if self.keyed {
+            // errors are not replayed: a retry runs again
+            self.rec = Recording::None;
+        }
+        self.write(|s| error(s, code, msg))
+    }
+
+    pub fn start_events(&mut self) -> bool {
+        if self.keyed {
+            self.rec = Recording::Events(Vec::new());
+        }
+        self.write(start_events)
+    }
+
+    pub fn event(&mut self, data: &str) -> bool {
+        if let Recording::Events(v) = &mut self.rec {
+            v.push(data.to_string());
+        }
+        self.write(|s| event(s, data))
+    }
+}
+
+/// Send a recorded response again.
+pub fn replay(s: &TcpStream, r: &Recording) -> io::Result<()> {
+    match r {
+        Recording::None => error(s, 500, "nothing was recorded"),
+        Recording::Json(code, body) => {
+            let mut w = s;
+            write!(
+                w,
+                "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nIdempotent-Replay: true\r\nConnection: close\r\n\r\n{body}",
+                reason(*code),
+                body.len()
+            )?;
+            w.flush()
+        }
+        Recording::Events(v) => {
+            let mut w = s;
+            w.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nIdempotent-Replay: true\r\nConnection: close\r\n\r\n",
+            )?;
+            for d in v {
+                event(s, d)?;
+            }
+            Ok(())
+        }
+    }
 }
