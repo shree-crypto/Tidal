@@ -124,7 +124,7 @@ impl Default for RunOpts {
             prefill_full: true,
             refine_top: 2,
             budget_bytes: 25_000_000,
-            wait_us: 1000,
+            wait_us: 2000,
             lookahead: true,
             prefetch_hot: true,
             refine_rank: RefineRank::Profile,
