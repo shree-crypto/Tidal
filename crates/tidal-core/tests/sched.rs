@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Several agents on one model with pause-driven memory lending: a paused agent's KV goes to SSD
+//! and its RAM is lent to the refinement cache; on resume the cache shrinks and the KV comes back
+//! unchanged.
+
+mod common;
+
+use common::{temp_dir, write_checkpoint, Family, Tiny};
+use tidal_core::kv::KvMode;
+use tidal_core::model::{Model, Precision, RunOpts};
+use tidal_core::pack::{pack, DType};
+use tidal_core::sched::Engine;
+
+const CTX: usize = 64;
+
+fn engine(name: &str, lending: bool, guard: f64) -> (std::path::PathBuf, Engine) {
+    let root = temp_dir(name);
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    write_checkpoint(&src, &Tiny::new(Family::Qwen3Moe), 9);
+    pack(&src, &out, DType::Bf16).unwrap();
+    let m = Model::load(&out, 0, 1, false).unwrap();
+    let kv_reserve = CTX * m.new_session(KvMode::Q4).kv.bytes_per_token();
+    // room for the fixed parts, two agents' KV and 1 MB of cache
+    let reserve = 1 << 20;
+    let budget = m.dense_bytes() + m.store.base_bytes_total() + reserve + 2 * kv_reserve + (1 << 20);
+    let e = Engine::new(
+        m,
+        2,
+        KvMode::Q4,
+        CTX,
+        budget,
+        reserve,
+        lending,
+        guard,
+        root.join("spill"),
+    )
+    .unwrap();
+    (root, e)
+}
+
+fn opts() -> RunOpts {
+    RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn lending_grows_the_cache_and_restores_kv_exactly() {
+    let (root, mut e) = engine("sched-lend", true, 0.25);
+    assert_eq!(e.model.store.capacity() / e.model.store.low_rec, e.cache_capacity() / e.model.store.low_rec);
+    let prompt: Vec<u32> = (0..10).map(|i| i * 7).collect();
+    for i in 0..2 {
+        let Engine { model, agents, .. } = &mut e;
+        model.forward(&mut agents[i].sess, &prompt, &opts(), false);
+    }
+    let cap_active = e.cache_capacity();
+    e.pause(0).unwrap();
+    // 75% of agent 0's KV reservation is lent to the cache
+    let lent = e.cache_capacity() - cap_active;
+    assert_eq!(lent, (e.kv_reserve as f64 * 0.75) as usize);
+    assert_eq!(e.agents[0].sess.kv.bytes(), 0, "paused KV leaves RAM");
+    let spill = root.join("spill").join("agent0.kv");
+    assert!(spill.exists());
+    assert!(e.stats.spill_bytes > 0);
+    // pausing twice is a no-op
+    e.pause(0).unwrap();
+    assert_eq!(e.stats.pauses, 1);
+    e.resume(0).unwrap();
+    assert_eq!(e.cache_capacity(), cap_active);
+    assert!(!spill.exists(), "the snapshot is removed after restore");
+    assert_eq!(e.stats.restore_bytes, e.stats.spill_bytes);
+    e.resume(0).unwrap();
+    // the restored agent continues exactly like the one that never paused
+    let Engine { model, agents, .. } = &mut e;
+    let (a, b) = agents.split_at_mut(1);
+    let la = model.forward(&mut a[0].sess, &[3], &opts(), false);
+    let lb = model.forward(&mut b[0].sess, &[3], &opts(), false);
+    assert_eq!(la, lb);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn without_lending_pause_keeps_kv_in_ram() {
+    let (root, mut e) = engine("sched-nolend", false, 0.25);
+    let prompt: Vec<u32> = (0..5).collect();
+    let Engine { model, agents, .. } = &mut e;
+    model.forward(&mut agents[0].sess, &prompt, &opts(), false);
+    let cap = e.cache_capacity();
+    let bytes = e.agents[0].sess.kv.bytes();
+    e.pause(0).unwrap();
+    assert!(e.agents[0].paused && !e.agents[0].spilled);
+    assert_eq!(e.cache_capacity(), cap);
+    assert_eq!(e.agents[0].sess.kv.bytes(), bytes);
+    assert_eq!(e.stats.spill_bytes, 0);
+    e.resume(0).unwrap();
+    assert!(!e.agents[0].paused);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_budget_too_small_leaves_no_cache() {
+    let root = temp_dir("sched-small");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    write_checkpoint(&src, &Tiny::new(Family::Qwen3Moe), 9);
+    pack(&src, &out, DType::Bf16).unwrap();
+    let m = Model::load(&out, 1 << 20, 1, false).unwrap();
+    let e = Engine::new(m, 1, KvMode::Q4, CTX, 1000, 0, true, 0.25, root.join("spill")).unwrap();
+    assert_eq!(e.cache_capacity(), 0);
+    assert_eq!(e.model.store.capacity(), 0);
+    std::fs::remove_dir_all(&root).ok();
+}

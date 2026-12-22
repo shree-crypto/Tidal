@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Expert store: asynchronous refinement reads, the bounded LRU cache, blocking fetches, and
+//! capacity changes at run time (memory lending). Runs on a tiny pack, for both read backends.
+
+mod common;
+
+use common::{temp_dir, write_checkpoint, Family, Tiny};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use tidal_core::pack::{pack, DType, PackMeta};
+use tidal_core::store::ExpertStore;
+
+/// A pack with more experts than the default tiny model, so capacity limits bite.
+fn tiny_pack(name: &str) -> (PathBuf, PathBuf) {
+    let root = temp_dir(name);
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    let mut t = Tiny::new(Family::Qwen3Moe);
+    t.experts = 16;
+    write_checkpoint(&src, &t, 5);
+    pack(&src, &out, DType::Bf16).unwrap();
+    (root, out)
+}
+
+fn open(dir: &Path, cache_slots: usize, magnitude: bool) -> ExpertStore {
+    let meta = PackMeta::load(dir).unwrap();
+    ExpertStore::open_with(dir, &meta, cache_slots * meta.low_rec, 2, false, magnitude).unwrap()
+}
+
+/// The low record of (l, e) as written in low.bin.
+fn low_record(dir: &Path, s: &ExpertStore, l: usize, e: usize) -> Vec<u8> {
+    let all = std::fs::read(dir.join("low.bin")).unwrap();
+    let k = l * s.experts + e;
+    all[k * s.low_rec..(k + 1) * s.low_rec].to_vec()
+}
+
+#[test]
+fn reads_land_in_cache_with_the_right_bytes() {
+    let (root, dir) = tiny_pack("store-read");
+    for magnitude in [true, false] {
+        let s = open(&dir, 64, magnitude);
+        assert_eq!(s.state(1, 3), 0);
+        assert!(s.try_low(1, 3).is_none());
+        assert!(s.request(1, 3));
+        assert!(!s.request(1, 3), "a second request for the same record is a no-op");
+        s.drain();
+        assert_eq!(s.state(1, 3), 2);
+        assert_eq!((s.resident(), s.loading()), (1, 0));
+        let got = s.try_low(1, 3).unwrap();
+        assert_eq!(got.as_slice(), &low_record(&dir, &s, 1, 3)[..], "magnitude={magnitude}");
+        // a blocking fetch of a resident record returns the same buffer without a new read
+        let reads = s.stats.reads.load(Relaxed);
+        let again = s.fetch_blocking(1, 3).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&got, &again));
+        assert_eq!(s.stats.reads.load(Relaxed), reads);
+        // base planes are pinned and sliced per expert
+        let meta = PackMeta::load(&dir).unwrap();
+        let base = std::fs::read(dir.join("base.bin")).unwrap();
+        let k = s.experts + 3;
+        assert_eq!(s.base(1, 3), &base[k * meta.base_rec..(k + 1) * meta.base_rec]);
+        assert_eq!(s.base_bytes_total(), base.len());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cache_stays_within_capacity_and_evicts_lru() {
+    let (root, dir) = tiny_pack("store-lru");
+    let s = open(&dir, 3, false);
+    assert_eq!(s.capacity(), 3 * s.low_rec);
+    for e in 0..3 {
+        assert!(s.request(0, e));
+        s.drain();
+    }
+    // touch expert 0, so expert 1 is now the least recently used
+    assert!(s.try_low(0, 0).is_some());
+    assert!(s.request(0, 5));
+    s.drain();
+    assert_eq!(s.resident(), 3);
+    assert_eq!(s.state(0, 1), 0, "the LRU entry should have been evicted");
+    for e in [0, 2, 5] {
+        assert_eq!(s.state(0, e), 2, "expert {e}");
+    }
+    assert_eq!(s.stats.evictions.load(Relaxed), 1);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn held_buffers_are_never_evicted() {
+    let (root, dir) = tiny_pack("store-held");
+    let s = open(&dir, 2, false);
+    s.request(0, 0);
+    s.request(0, 1);
+    s.drain();
+    let held = s.try_low(0, 0).unwrap();
+    s.set_capacity(0);
+    assert_eq!(s.resident(), 1, "the held entry stays until it is released");
+    assert_eq!(s.state(0, 0), 2);
+    // with no room, a request is refused and a blocking fetch reads into a private buffer
+    assert!(!s.request(0, 7));
+    let private = s.fetch_blocking(0, 7).unwrap();
+    assert_eq!(private.as_slice(), &low_record(&dir, &s, 0, 7)[..]);
+    assert_eq!(s.state(0, 7), 0);
+    drop(held);
+    s.set_capacity(0);
+    assert_eq!(s.resident(), 0);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn shrinking_while_reads_are_in_flight_stays_within_capacity() {
+    // Memory lending shrinks the cache at any time. Reads still in flight when it shrinks must
+    // not land in the cache past the new capacity.
+    let (root, dir) = tiny_pack("store-shrink");
+    for magnitude in [true, false] {
+        for round in 0..20 {
+            let s = open(&dir, 32, magnitude);
+            for l in 0..2 {
+                for e in 0..16 {
+                    s.request(l, e);
+                }
+            }
+            s.set_capacity(2 * s.low_rec);
+            s.drain();
+            assert!(
+                s.resident() <= 2,
+                "magnitude={magnitude} round {round}: {} entries resident with room for 2",
+                s.resident()
+            );
+            // a blocking fetch after the shrink still works
+            let b = s.fetch_blocking(1, 15).unwrap();
+            assert_eq!(b.as_slice(), &low_record(&dir, &s, 1, 15)[..]);
+        }
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn clear_empties_the_cache() {
+    let (root, dir) = tiny_pack("store-clear");
+    let s = open(&dir, 8, true);
+    for e in 0..4 {
+        s.request(1, e);
+    }
+    s.clear();
+    assert_eq!((s.resident(), s.loading()), (0, 0));
+    assert_eq!(s.stats.reads.load(Relaxed), 4);
+    assert_eq!(s.stats.bytes_read.load(Relaxed), 4 * s.low_rec as u64);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn open_rejects_a_truncated_base_file() {
+    let (root, dir) = tiny_pack("store-truncated");
+    let meta = PackMeta::load(&dir).unwrap();
+    let base = std::fs::read(dir.join("base.bin")).unwrap();
+    std::fs::write(dir.join("base.bin"), &base[..base.len() - 1]).unwrap();
+    let e = ExpertStore::open_with(&dir, &meta, 0, 1, false, false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("base.bin"), "{e}");
+    std::fs::remove_dir_all(&root).ok();
+}

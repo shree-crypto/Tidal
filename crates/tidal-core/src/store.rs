@@ -257,7 +257,10 @@ impl ExpertStore {
                     stats.bytes_read.fetch_add(rec as u64, Relaxed);
                     let mut c = cache.0.lock();
                     let still_wanted = matches!(c.map.get(&key), Some(Entry::Loading));
-                    if ok && still_wanted {
+                    // the cache may have shrunk while this read was in flight (memory lending);
+                    // `used()` counts this entry, so keep it only if it still fits
+                    let fits = c.used() <= c.cap_slots;
+                    if ok && still_wanted && fits {
                         c.clock += 1;
                         let last = c.clock;
                         c.map.insert(
