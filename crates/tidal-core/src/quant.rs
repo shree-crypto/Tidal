@@ -1381,8 +1381,9 @@ pub fn dense_uses_xq(w: &Dense) -> bool {
 /// Rows per parallel work item in the dense matmuls.
 const CH: usize = 16;
 
-/// Multiply-adds below which a dense matmul runs on the calling thread.
-const SERIAL: usize = 1 << 18;
+/// Multiply-adds below which a dense matmul runs on the calling thread. The router (64 x 2048 on
+/// OLMoE) is above it: read from RAM by one thread it took 1 ms of a 25 ms token.
+const SERIAL: usize = 1 << 16;
 
 /// Rows `r0..r0 + o.len() / n` of `W . x`, written as a `[rows][n]` tile into `o`.
 fn dense_tile(
