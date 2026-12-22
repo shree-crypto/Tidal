@@ -372,3 +372,58 @@ fn pack_rejects_bad_inputs() {
     assert!(Model::load(&src, 1 << 20, 1, false).is_err());
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn load_rejects_crafted_pack_metadata() {
+    // a pack is untrusted input: each tampered field must be an error at load, not UB or a panic
+    let root = temp_dir("pack-crafted");
+    let t = Tiny::new(Family::Qwen3Moe);
+    let out = packed(&root, &t, DType::Bf16);
+    let good = std::fs::read_to_string(out.join("tidal.json")).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&good).unwrap();
+    assert!(Model::load(&out, 1 << 20, 1, false).is_ok());
+    let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        (
+            "misaligned offset",
+            Box::new(|m| m["dense"]["norm"]["offset"] = 1.into()),
+        ),
+        (
+            "past the end",
+            Box::new(|m| m["dense"]["norm"]["offset"] = (1u64 << 40).into()),
+        ),
+        (
+            "wrong byte count",
+            Box::new(|m| m["dense"]["norm"]["bytes"] = 4.into()),
+        ),
+        (
+            "huge rows",
+            Box::new(|m| m["dense"]["embed"]["rows"] = (1u64 << 62).into()),
+        ),
+        (
+            "dense_bytes wraps",
+            Box::new(|m| m["dense_bytes"] = u64::MAX.into()),
+        ),
+        ("low_rec 0", Box::new(|m| m["low_rec"] = 0.into())),
+        (
+            "low_rec wraps",
+            Box::new(|m| m["low_rec"] = u64::MAX.into()),
+        ),
+        ("no heads", Box::new(|m| m["config"]["heads"] = 0.into())),
+        ("top_k 0", Box::new(|m| m["config"]["top_k"] = 0.into())),
+        (
+            "layers wrap",
+            Box::new(|m| m["config"]["layers"] = (1u64 << 60).into()),
+        ),
+    ];
+    for (what, edit) in cases {
+        let mut m = meta.clone();
+        edit(&mut m);
+        std::fs::write(out.join("tidal.json"), m.to_string()).unwrap();
+        assert!(
+            Model::load(&out, 1 << 20, 1, false).is_err(),
+            "{what} was accepted"
+        );
+    }
+    std::fs::write(out.join("tidal.json"), good).unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}

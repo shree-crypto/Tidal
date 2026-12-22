@@ -163,13 +163,18 @@ pub fn matmul(t: GgType, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize
         use rayon::prelude::*;
         let simd = init();
         let rb = row_bytes(t, cols);
-        assert!(w.len() >= rb * rows, "weights too short for {rows}x{cols}");
-        assert!(x.len() >= n * cols && out.len() >= n * rows);
+        // checked: a wrapped product would let undersized buffers through to the C kernels
+        let need = |a: usize, b: usize| a.checked_mul(b).expect("matrix size overflows");
+        assert!(
+            w.len() >= need(rb, rows),
+            "weights too short for {rows}x{cols}"
+        );
+        assert!(x.len() >= need(n, cols) && out.len() >= need(n, rows));
         // SAFETY: pure size arithmetic in the shim.
         let ab = unsafe { ffi::tidal_ggml_act_row_size(t as i32, cols as i64) };
         // activations are quantised once (Q8_0 for Q8_0 weights, Q8_K for the K-quants), as
         // ggml's vec_dot kernels expect
-        let mut xq = vec![0u8; ab * n];
+        let mut xq = vec![0u8; need(ab, n)];
         for b in 0..n {
             // SAFETY: `x[b * cols..]` has `cols` floats and `xq[b * ab..]` has `ab` bytes, the
             // size the shim reported for one quantised activation row.

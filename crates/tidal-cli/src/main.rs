@@ -448,15 +448,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
             + kvb
             + (a.n("cache-mb", 1024.0f64)? * 1e6) as usize
     };
-    let spill = PathBuf::from(
-        a.s(
-            "spill-dir",
-            &std::env::temp_dir()
-                .join("tidal-spill")
-                .display()
-                .to_string(),
-        ),
-    );
+    let spill = PathBuf::from(a.s("spill-dir", &default_spill_dir().display().to_string()));
     let mut eng = sched::Engine::new(
         m,
         n_agents,
@@ -612,4 +604,11 @@ fn cmd_bench(a: &Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Default spill directory: per user, so users of a shared /tmp don't collide (the engine also
+/// refuses a directory that others can write to).
+fn default_spill_dir() -> PathBuf {
+    let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME"));
+    std::env::temp_dir().join(format!("tidal-spill-{}", user.unwrap_or_default()))
 }

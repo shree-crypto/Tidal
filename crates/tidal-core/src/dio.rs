@@ -12,7 +12,7 @@ use std::path::Path;
 /// Alignment required by unbuffered I/O on both platforms (one page / sector multiple).
 pub const ALIGN: usize = 4096;
 
-/// Round `n` up to a multiple of [`ALIGN`].
+/// Round `n` up to a multiple of [`ALIGN`]. Panics if the result does not fit in `usize`.
 ///
 /// ```
 /// use tidal_core::dio::align_up;
@@ -22,7 +22,10 @@ pub const ALIGN: usize = 4096;
 /// assert_eq!(align_up(4097), 8192);
 /// ```
 pub fn align_up(n: usize) -> usize {
-    n.div_ceil(ALIGN) * ALIGN
+    // checked: a wrapped product would round a huge size (e.g. from a crafted pack) down to 0
+    n.div_ceil(ALIGN)
+        .checked_mul(ALIGN)
+        .expect("size overflows when rounded up to 4096")
 }
 
 /// A zero-initialised heap buffer aligned to 4096 bytes, its length rounded up to 4096.
@@ -182,6 +185,12 @@ mod tests {
         assert_eq!(b.len(), ALIGN);
         assert_eq!(b.as_slice().as_ptr() as usize % ALIGN, 0);
         assert!(b.as_slice().iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows")]
+    fn align_up_refuses_to_wrap() {
+        align_up(usize::MAX);
     }
 
     #[test]

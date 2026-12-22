@@ -72,8 +72,7 @@ impl Engine {
         spill_dir: PathBuf,
     ) -> Result<Self> {
         anyhow::ensure!(n_agents > 0, "the engine needs at least one agent");
-        std::fs::create_dir_all(&spill_dir)
-            .with_context(|| format!("create spill directory {}", spill_dir.display()))?;
+        prepare_spill_dir(&spill_dir)?;
         let agents: Vec<Agent> = (0..n_agents)
             .map(|_| Agent {
                 sess: model.new_session(kv),
@@ -167,4 +166,32 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// Create the spill directory if needed (private to the user on Unix) and refuse one that other
+/// users could write to: KV snapshots hold prompt data, and a writable shared directory would
+/// let another user read them or swap them between spill and restore.
+fn prepare_spill_dir(dir: &std::path::Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        b.mode(0o700);
+        b.create(dir)
+            .with_context(|| format!("create spill directory {}", dir.display()))?;
+        let m = std::fs::metadata(dir)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            m.is_dir() && m.uid() == me && m.permissions().mode() & 0o022 == 0,
+            "spill directory {} must be a directory you own that others cannot write to; \
+             pass another --spill-dir",
+            dir.display()
+        );
+    }
+    #[cfg(not(unix))]
+    b.create(dir)
+        .with_context(|| format!("create spill directory {}", dir.display()))?;
+    Ok(())
 }

@@ -298,7 +298,7 @@ impl KvCache {
     /// each as a byte count (u64) followed by the bytes.
     pub fn spill(&mut self, path: &Path) -> Result<usize> {
         let mut f = std::io::BufWriter::new(
-            std::fs::File::create(path)
+            open_snapshot(path, true)
                 .with_context(|| format!("create KV snapshot {}", path.display()))?,
         );
         let mut n = 0;
@@ -317,10 +317,10 @@ impl KvCache {
 
     /// Read back a snapshot written by [`KvCache::spill`]. Returns the bytes restored.
     pub fn restore(&mut self, path: &Path) -> Result<usize> {
-        let mut f = std::io::BufReader::new(
-            std::fs::File::open(path)
-                .with_context(|| format!("open KV snapshot {}", path.display()))?,
-        );
+        let file = open_snapshot(path, false)
+            .with_context(|| format!("open KV snapshot {}", path.display()))?;
+        let file_len = file.metadata()?.len();
+        let mut f = std::io::BufReader::new(file);
         let mut b8 = [0u8; 8];
         f.read_exact(&mut b8)?;
         let len = u64::from_le_bytes(b8) as usize;
@@ -330,18 +330,55 @@ impl KvCache {
             path.display(),
             self.shared_len()
         );
-        self.len = len;
+        // every per-layer K and V record holds the private positions exactly; check the sizes
+        // against the file before allocating, so a damaged or swapped file can't ask for more
+        let want = (len - self.shared_len())
+            .checked_mul(self.tok_bytes())
+            .filter(|w| {
+                (8 + *w as u128)
+                    .checked_mul(2 * self.layers as u128)
+                    .is_some_and(|t| t + 8 == file_len as u128)
+            })
+            .with_context(|| format!("KV snapshot {} does not match this cache", path.display()))?;
         let mut n = 0;
-        for s in self.k.iter_mut().chain(self.v.iter_mut()) {
+        let mut kv = Vec::with_capacity(2 * self.layers);
+        for _ in 0..2 * self.layers {
             f.read_exact(&mut b8)?;
             let l = u64::from_le_bytes(b8) as usize;
+            anyhow::ensure!(
+                l == want,
+                "KV snapshot {} does not match this cache",
+                path.display()
+            );
             let mut v = vec![0u8; l];
             f.read_exact(&mut v)?;
             n += l;
-            *s = v;
+            kv.push(v);
         }
+        let v = kv.split_off(self.layers);
+        self.k = kv;
+        self.v = v;
+        self.len = len;
         Ok(n)
     }
+}
+
+/// Open a KV snapshot for writing (created or truncated) or reading. On Unix the file is
+/// private (0600) and a symlink at `path` is refused, so a planted link in a shared spill
+/// directory can't redirect the write or the read.
+fn open_snapshot(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    if write {
+        o.write(true).create(true).truncate(true);
+    } else {
+        o.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    o.open(path)
 }
 
 // ---------------------------------------------------------------- prefix caching
@@ -353,10 +390,15 @@ pub const BLOCK: usize = 16;
 pub struct KvBlock {
     k: Vec<Vec<u8>>,
     v: Vec<Vec<u8>>,
+    /// hash of the parent block and this block's tokens, compared on every hit: a 64-bit hash
+    /// collision (cheap to find for FNV) must not hand one prompt another prompt's KV
+    parent: u64,
+    toks: Vec<u32>,
 }
 
 /// Chained block hash, as in vLLM's `hash_block_tokens`: a block is identified by the hash of its
-/// parent block plus its own token ids, so equal hashes mean equal prefixes.
+/// parent block plus its own token ids. Lookups also compare the parent hash and tokens stored
+/// in the block, so a hash collision is a miss rather than a wrong prefix.
 pub fn block_hash(parent: u64, toks: &[u32]) -> u64 {
     // FNV-1a over (parent, tokens): stable across runs and platforms
     let mut h: u64 = 0xcbf29ce484222325;
@@ -426,13 +468,13 @@ impl PrefixPool {
             let h = block_hash(parent, c);
             self.clock += 1;
             match self.map.get_mut(&h) {
-                Some((b, used)) => {
+                Some((b, used)) if b.parent == parent && b.toks == c => {
                     *used = self.clock;
                     kv.shared.push(b.clone());
                     kv.shared_hashes.push(h);
                     parent = h;
                 }
-                None => break,
+                _ => break,
             }
         }
         let n = kv.shared_len();
@@ -455,18 +497,23 @@ impl PrefixPool {
         while kv.len - kv.shared_len() >= BLOCK && tokens.len() >= kv.shared_len() + BLOCK {
             let start = kv.shared_len();
             let parent = kv.shared_hashes.last().copied().unwrap_or(0);
-            let h = block_hash(parent, &tokens[start..start + BLOCK]);
+            let toks = &tokens[start..start + BLOCK];
+            let h = block_hash(parent, toks);
             self.clock += 1;
             let clock = self.clock;
             let blk = match self.map.get_mut(&h) {
-                Some((b, used)) => {
+                Some((b, used)) if b.parent == parent && b.toks == toks => {
                     *used = clock;
                     b.clone()
                 }
+                // a different block under the same hash: keep this session's KV private
+                Some(_) => break,
                 None => {
                     let b = Arc::new(KvBlock {
                         k: kv.k.iter().map(|x| x[..bb].to_vec()).collect(),
                         v: kv.v.iter().map(|x| x[..bb].to_vec()).collect(),
+                        parent,
+                        toks: toks.to_vec(),
                     });
                     self.map.insert(h, (b.clone(), clock));
                     b
@@ -735,5 +782,64 @@ mod tests {
         pool.publish(&mut f, &toks);
         assert_eq!(pool.blocks(), 0);
         assert_eq!(f.shared_len(), 0);
+    }
+
+    #[test]
+    fn restore_rejects_snapshots_that_do_not_fit() {
+        let mut c = cache_with(KvMode::Q4, 2, 21, 5);
+        let path = std::env::temp_dir().join(format!("tidal-kv-bad-{}", std::process::id()));
+        c.spill(&path).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        // a huge first record length must not be allocated
+        let mut huge = good.clone();
+        huge[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&path, &huge).unwrap();
+        assert!(c.restore(&path).is_err());
+        // a position count that disagrees with the records
+        let mut more = good.clone();
+        more[..8].copy_from_slice(&22u64.to_le_bytes());
+        std::fs::write(&path, &more).unwrap();
+        assert!(c.restore(&path).is_err());
+        // truncated
+        std::fs::write(&path, &good[..good.len() - 1]).unwrap();
+        assert!(c.restore(&path).is_err());
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(c.restore(&path).unwrap(), 21 * c.bytes_per_token());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_refuses_a_planted_symlink() {
+        let dir = std::env::temp_dir().join(format!("tidal-kv-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = dir.join("agent0.kv");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let mut c = cache_with(KvMode::Q4, 2, 3, 1);
+        assert!(c.spill(&link).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prefix_hash_collision_is_a_miss() {
+        let a: Vec<u32> = (0..BLOCK as u32 + 1).collect();
+        let b: Vec<u32> = (100..100 + BLOCK as u32 + 1).collect();
+        let mut pool = PrefixPool::new(KvMode::Q4, 64);
+        let mut c = cache_with(KvMode::Q4, 2, BLOCK + 1, 3);
+        pool.publish(&mut c, &a);
+        assert_eq!(c.shared_len(), BLOCK);
+        // file prompt a's block under prompt b's hash, as a collision would
+        let ha = block_hash(0, &a[..BLOCK]);
+        let blk = pool.map.remove(&ha).unwrap();
+        pool.map.insert(block_hash(0, &b[..BLOCK]), blk);
+        let mut d = KvCache::new(KvMode::Q4, 2, 64, 32);
+        assert_eq!(pool.attach(&mut d, &b, b.len() - 1), 0);
+        // and publishing b doesn't reuse a's block either
+        let mut e = cache_with(KvMode::Q4, 2, BLOCK + 1, 4);
+        pool.publish(&mut e, &b);
+        assert_eq!(e.shared_len(), 0);
     }
 }

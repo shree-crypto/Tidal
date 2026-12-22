@@ -33,6 +33,7 @@ struct ctx {
 
 int tidal_hf3fs_open(const char *lib, const char *path, size_t cap, void **out, char *err, int len) {
     struct ctx *c = calloc(1, sizeof *c);
+    if (!c) { snprintf(err, len, "out of memory"); return -1; }
     void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
     if (!h) { snprintf(err, len, "dlopen %s: %s", lib, dlerror()); goto bad; }
     SYM(extract, "hf3fs_extract_mount_point");
@@ -70,6 +71,8 @@ int tidal_hf3fs_read(void *vc, void *dst, size_t off, size_t len, char *err, int
         do { r = c->f.wait(&c->ior, &cqe, 1, 1, NULL); } while (r == 0);
         if (r < 0 || cqe.result < 0) { snprintf(err, elen, "hf3fs read: %d/%ld", r, (long)cqe.result); return -1; }
         size_t got = (size_t)cqe.result;
+        // never copy more than was asked for, whatever the library reports
+        if (got > n) { snprintf(err, elen, "hf3fs read: %zu bytes for a %zu-byte request", got, n); return -1; }
         memcpy(dst, c->iov.base, got);
         if (got < n) return 0;  // end of file
         dst = (char *)dst + got; off += got; len -= got;
