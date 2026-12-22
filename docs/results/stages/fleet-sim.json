@@ -1,0 +1,56 @@
+{
+  "label": "SIMULATED (not measured); see docs/FLEET.md for assumptions",
+  "deployment of the 3.95 GB OLMoE pack at 1 GbE": {
+    "2": {
+      "one seed, whole pack per host, s": 63.0,
+      "one seed, shard only (2 stages), s": 32.0,
+      "peer-assisted, shard only (2 stages), s": 32.0
+    },
+    "4": {
+      "one seed, whole pack per host, s": 127.0,
+      "one seed, shard only (2 stages), s": 63.0,
+      "peer-assisted, shard only (2 stages), s": 32.0
+    },
+    "10": {
+      "one seed, whole pack per host, s": 317.0,
+      "one seed, shard only (2 stages), s": 158.0,
+      "peer-assisted, shard only (2 stages), s": 34.0
+    },
+    "25": {
+      "one seed, whole pack per host, s": 792.0,
+      "one seed, shard only (2 stages), s": 396.0,
+      "peer-assisted, shard only (2 stages), s": 38.0
+    }
+  },
+  "remote expert work vs local NVMe": {
+    "refinement read, local NVMe, ms per plane": 0.79,
+    "refinement fetched over 1 GbE, ms per plane": 12.58,
+    "planes per token if every routed expert misses": 128,
+    "all misses over 1 GbE, ms per token": 1610.6,
+    "remote execution, one batched round trip per layer, ms per token": 5.05,
+    "measured one-process decode gap, ms": 93.0
+  },
+  "placement of 2-stage replicas, 200 hosts, 10 racks": {
+    "replica spans two racks": {
+      "replicas": 995,
+      "spare stage slots": 217,
+      "replicas broken by the fault, to replay (mean)": 198.5,
+      "replicas after one rack fails (mean)": 984.5,
+      "worst case": 936
+    },
+    "replica in one rack, spares in every rack": {
+      "replicas": 992,
+      "spare stage slots": 217,
+      "replicas broken by the fault, to replay (mean)": 99.0,
+      "replicas after one rack fails (mean)": 986.8,
+      "worst case": 963
+    },
+    "pooled, all spares in one rack": {
+      "replicas": 993,
+      "spare stage slots": 220,
+      "replicas broken by the fault, to replay (mean)": 100.6,
+      "replicas after one rack fails (mean)": 988.4,
+      "worst case": 965
+    }
+  }
+}

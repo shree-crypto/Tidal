@@ -694,6 +694,92 @@ RAM while reads were still landing, so a key could change mid-sort and Rust's so
 Joules per token comes from Linux RAPL counters when they exist; the VM has none, so energy per
 task is still unmeasured.
 
+## Backlog cache and memory items (December 22)
+
+Section 3 of the Tidal feature-gap audit (precision, caching, session memory), minus the items
+in "Six techniques" above. Same VM, OLMoE-1B-7B, `--dense q4k --quant search` pack with
+`profile.bin`, 4 threads. "Bench" is `tidal bench` with 4 agents, `--ctx 4096`, `--cache-mb 300`
+(3.61 GB budget), refine top-2, 25 MB per token, a pause of 12 steps every 12 tokens with lending
+on, and `--force-text` on WikiText-2 test (192 tokens per agent, a different quarter each), so
+every setting is scored on the same tokens. Raw files and the script:
+[results/backlog/](results/backlog/README.md).
+
+### KV charged by the pages it holds (`--kv-account used`)
+
+Two rounds each, alternating; the rounds agreed to within 0.2 perplexity.
+
+| Accounting | Average cache | Expert uses refined | SSD MB/token | Perplexity, agents 0/1/2/3 | Mean | tok/s | Peak RSS |
+|---|---:|---:|---:|---|---:|---:|---:|
+| fixed `--ctx` reservation (before) | 453 MB | 52% | 20.3 | 15.3 / 15.2 / 13.4 / 13.0 | 14.2 | 15.9, 16.9 | 3.18 GB |
+| pages held (`used`) | 954 MB | 83% | 7.1 | 14.5 / 14.2 / 11.9 / 12.4 | 13.2 | 17.6, 16.8 | 3.57 GB |
+
+With fixed reservations each agent holds 168 MB for 4,096 positions it never reaches (about 300
+tokens here), so the cache gets that RAM only while the agent is paused. Charged by pages, the
+cache roughly doubles, SSD reads per token fall 65% and perplexity falls 7% for every agent. Peak
+RSS stays under the 3.61 GB budget (the 300 MB runtime reserve covers activations and buffers).
+No agent waited for a page (`kv_waits` 0); the backpressure path is covered by a unit test. The
+gain shrinks as sessions grow towards `--ctx`, where both rules charge the same.
+
+### Incremental KV spills (`--spill incremental`, now the default)
+
+Bench with `--tool-tokens 64` (after each pause the agent prefills 64 tokens of a tool result, so
+its context keeps growing), one run each; both rows write spills through to the device and drop
+them from the page cache.
+
+| Spill | KV written | Time writing | KV read back | Mean perplexity | tok/s |
+|---|---:|---:|---:|---:|---:|
+| whole KV at every pause (before) | 2,330 MB | 3.29 s | 2,330 MB | 64.9 | 11.9 |
+| only positions added since the last pause | 290 MB | 0.55 s | 2,330 MB | 65.2 | 11.4 |
+
+An earlier run before a VM reset gave the same bytes (2,330 vs 290 MB; 3.08 vs 0.51 s). Writes
+fall 88%; what is read back on resume does not change. The perplexity and speed differences are
+run-to-run noise (an identical pair of earlier runs differed by 1.0 perplexity).
+
+### Tried and dropped
+
+The raw output of these runs was lost when the VM was replaced; the numbers come from the run
+logs. `tidal ppl`, round-3 text (1,280 scored tokens), top-2, 300 MB cache, 25 MB/token. LRU, the
+default, ran four times: 8.12, 8.00, 8.12, 8.04 (mean 8.07).
+
+- **Error-aware global cache placement.** The cache kept refinements by decayed
+  `gate^2 x error score` (the profile's per-expert error, so one pool is shared across layers by
+  error saved), instead of by recency. Worse at every half-life: 16 tokens 8.14 / 8.09, 64 tokens
+  8.20 / 8.21, 256 tokens 8.27 / 8.32; it also refined fewer expert uses (42%, 39%, 37% vs 45%)
+  and read more (23.5 vs 21.6 MB/token). An error-aware LRU (among the W least recently used,
+  evict the lowest error score) was within noise: W = 4 8.08 / 8.10, W = 16 8.11 / 8.07, W = 64
+  8.19 / 8.28. As with the gate-mass policy above, recent demand predicts the next token better
+  than accumulated importance at this cache size.
+- **Joint signed expert-error allocation** (not built). A joint allocation differs from ranking
+  experts one by one only through the cross terms `2 g_i g_j <e_i, e_j>` of co-routed experts'
+  base-plane errors. Measured on 8 Gaussian inputs per layer over all 2,016 expert pairs of
+  every layer: mean cosine 0.001, mean absolute cosine 0.018, 99th percentile 0.06, which is what
+  unrelated vectors give in 2,048 dimensions (1/sqrt(2048) = 0.022). The cross terms are noise,
+  so the joint allocation reduces to the existing `gate^2 x error` ranking. Not checked on real
+  activations.
+- **Larger quantization groups (128 instead of 64 weights), quality only.** Emulated by sharing
+  one searched scale and min across two 64-weight groups in the current format. 128-weight groups
+  would cut the base planes from 2.5 to 2.25 bits per weight (OLMoE: 2.01 to 1.81 GB of RAM).
+  Base only 10.17 -> 10.28; exact 4-bit 7.46 -> 7.50; top-2 at 300 MB 8.09 / 8.08 -> 8.15 /
+  8.19; **top-2 at 500 MB, the same total RAM, 7.78 twice (-3.8%)**. Worth building, but it is a
+  new pack format and every kernel (portable, AVX2, VNNI, token-pair, GPU) reads one scale per 64
+  weights; not done here.
+
+### Not built
+
+- Fine-grained progressive precision (PagedMoE's 1-8-bit code tree, APRO's 4 -> 8-bit upgrades):
+  a new pack format. The audit's own pilot found that splitting a refinement budget across experts
+  lost to refining one whole expert (89.6 vs 86.7 perplexity on a small Mixtral).
+- Mixed CPU/GPU placement by invocation share: `--gpu-share` already splits experts between the
+  devices; a better placement can only be measured on a real GPU, and this VM has none.
+- Layer-at-a-time out-of-core prefill (TideKV): base planes are resident and prefill already
+  streams each layer's refinements with the pipelined fetch, so peak prefill RAM is the resident
+  weights, which a layer-at-a-time prefill would not lower.
+- KV-free verification (VeriCache): Tidal has no speculative decoding or verifier to save KV for.
+- Cross-position KV reuse of tool outputs: reusing KV computed under another prefix is
+  approximate (CacheBlend, EPIC); it needs selective recompute and a task-level quality test, and
+  re-rotating packed 4-bit keys to a new position adds error. Cheaper restoration is covered
+  instead by incremental spills and KV restore during the tool wait (below).
+
 ## TinyMixtral perplexity gap (December 22)
 
 The first laptop run (Radeon 820M, TinyMixtral-4x248M-MoE, `--dense q4k --quant search` pack)
