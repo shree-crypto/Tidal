@@ -96,6 +96,22 @@ enum Entry {
 /// A queued read: (record key, urgent). Urgent reads are blocking fetches someone waits on.
 type ReadReq = (u32, bool);
 
+/// Decayed gate-mass history per expert, after APRO-MoE (arXiv 2612.16084, section 3.3):
+/// `D = gamma^dt * D + g`, `gamma = 2^(-1/half_life)`, time counted in tokens. Every token adds
+/// a total gate weight of 1 per layer, so values compare across layers.
+struct Mass {
+    d: Vec<f32>,
+    stamp: Vec<u64>,
+    t: u64,
+    ln_gamma: f64,
+}
+
+impl Mass {
+    fn at(&self, k: usize) -> f32 {
+        self.d[k] * ((self.t - self.stamp[k]) as f64 * self.ln_gamma).exp() as f32
+    }
+}
+
 /// Keyed by `layer * experts + expert`; capacity is counted in records, not bytes.
 struct Cache {
     map: HashMap<u32, Entry>,
@@ -103,26 +119,44 @@ struct Cache {
     clock: u64,
     /// recycled record buffers, so steady-state reads do not allocate
     free: Vec<AlignedBuf>,
+    /// when set, eviction and admission follow gate mass instead of recency
+    mass: Option<Mass>,
 }
 
 impl Cache {
     fn used(&self) -> usize {
         self.map.len()
     }
-    /// Evict least recently used ready entries until `want_free` more entries fit under the
-    /// capacity. Entries still loading, or borrowed by a running expert (Arc shared), are never
-    /// evicted. Returns false if not enough room could be made.
-    fn make_room(&mut self, want_free: usize, stats: &StoreStats) -> bool {
+    /// Eviction rank of a key: lower goes first.
+    fn rank(&self, k: u32, last: u64) -> (f32, u64) {
+        match &self.mass {
+            Some(m) => (m.at(k as usize), last),
+            None => (0.0, last),
+        }
+    }
+    /// Evict ready entries until `want_free` more entries fit under the capacity: least recently
+    /// used first, or lowest gate mass first when mass tracking is on. Entries still loading, or
+    /// borrowed by a running expert (Arc shared), are never evicted. With mass tracking and an
+    /// `incoming` key, an entry with at least the incoming expert's mass is never evicted for it
+    /// (admission control). Returns false if not enough room could be made.
+    fn make_room(&mut self, want_free: usize, stats: &StoreStats, incoming: Option<u32>) -> bool {
+        let floor = match (&self.mass, incoming) {
+            (Some(m), Some(k)) => Some(m.at(k as usize)),
+            _ => None,
+        };
         while self.used() + want_free > self.cap_slots {
             let victim = self
                 .map
                 .iter()
                 .filter_map(|(k, e)| match e {
-                    Entry::Ready { last, buf } if Arc::strong_count(buf) == 1 => Some((*last, *k)),
+                    Entry::Ready { last, buf } if Arc::strong_count(buf) == 1 => {
+                        Some((self.rank(*k, *last), *k))
+                    }
                     _ => None,
                 })
-                .min();
+                .min_by(|a, b| a.0 .0.total_cmp(&b.0 .0).then(a.0 .1.cmp(&b.0 .1)));
             match victim {
+                Some(((m, _), _)) if floor.is_some_and(|f| m >= f) => return false,
                 Some((_, k)) => {
                     if let Some(Entry::Ready { buf, .. }) = self.map.remove(&k) {
                         if let Ok(b) = Arc::try_unwrap(buf) {
@@ -241,6 +275,7 @@ impl ExpertStore {
                 cap_slots: cache_bytes / meta.low_rec,
                 clock: 0,
                 free: Vec::new(),
+                mass: None,
             }),
             Condvar::new(),
         ));
@@ -364,12 +399,23 @@ impl ExpertStore {
     /// Queue an asynchronous read. Returns true if a new read was issued; false if the planes
     /// are already cached or loading, or no room could be made.
     pub fn request(&self, l: usize, e: usize) -> bool {
+        self.request_with(l, e, false)
+    }
+
+    /// Like `request`, but with mass tracking on, only evicts entries lighter than this expert
+    /// (for speculative reads, so they never push out a heavier refinement).
+    pub fn request_if_heavier(&self, l: usize, e: usize) -> bool {
+        self.request_with(l, e, true)
+    }
+
+    fn request_with(&self, l: usize, e: usize, admission: bool) -> bool {
         let k = self.key(l, e);
         let mut c = self.cache.0.lock();
         if c.map.contains_key(&k) {
             return false;
         }
-        if c.cap_slots == 0 || !c.make_room(1, &self.stats) {
+        let incoming = if admission { Some(k) } else { None };
+        if c.cap_slots == 0 || !c.make_room(1, &self.stats, incoming) {
             return false;
         }
         c.map.insert(k, Entry::Loading);
@@ -406,7 +452,7 @@ impl ExpertStore {
                             return self.read_private(l, e).map(Arc::new);
                         }
                         self.stats.blocking_fetches.fetch_add(1, Relaxed);
-                        if c.cap_slots == 0 || !c.make_room(1, &self.stats) {
+                        if c.cap_slots == 0 || !c.make_room(1, &self.stats, None) {
                             // no room in the cache: read straight into a private buffer
                             drop(c);
                             return self.read_private(l, e).map(Arc::new);
@@ -446,7 +492,77 @@ impl ExpertStore {
         let mut c = self.cache.0.lock();
         c.cap_slots = bytes / self.low_rec;
         let stats = self.stats.clone();
-        c.make_room(0, &stats);
+        c.make_room(0, &stats, None);
+    }
+
+    /// Rank cached refinements by decayed gate mass instead of recency, and refuse to evict an
+    /// expert for one with less mass (APRO-MoE's importance signal, arXiv 2612.16084).
+    /// `half_life` is in tokens.
+    pub fn track_mass(&self, half_life: f64) {
+        let n = self.layers * self.experts;
+        self.cache.0.lock().mass = Some(Mass {
+            d: vec![0.0; n],
+            stamp: vec![0; n],
+            t: 0,
+            ln_gamma: -std::f64::consts::LN_2 / half_life.max(1.0),
+        });
+    }
+
+    /// Whether gate-mass tracking is on.
+    pub fn tracks_mass(&self) -> bool {
+        self.cache.0.lock().mass.is_some()
+    }
+
+    /// Record the gate weights that layer `l`'s router gave its chosen experts in this pass.
+    pub fn observe(&self, l: usize, uses: impl Iterator<Item = (usize, f32)>) {
+        let mut c = self.cache.0.lock();
+        if let Some(m) = &mut c.mass {
+            for (e, w) in uses {
+                let k = l * self.experts + e;
+                m.d[k] = m.at(k) + w;
+                m.stamp[k] = m.t;
+            }
+        }
+    }
+
+    /// Advance the mass clock by `tokens` (call once per forward pass, after `observe`).
+    pub fn tick(&self, tokens: usize) {
+        if let Some(m) = &mut self.cache.0.lock().mass {
+            m.t += tokens as u64;
+        }
+    }
+
+    /// Up to `n` experts not in the cache whose mass beats the lightest evictable entry (or any
+    /// expert while the cache has free slots), heaviest first: candidates for proactive reads.
+    pub fn hot_missing(&self, n: usize) -> Vec<(usize, usize)> {
+        let c = self.cache.0.lock();
+        let Some(m) = &c.mass else { return Vec::new() };
+        if n == 0 || c.cap_slots == 0 {
+            return Vec::new();
+        }
+        let floor = if c.used() < c.cap_slots {
+            0.0
+        } else {
+            c.map
+                .iter()
+                .filter_map(|(k, e)| match e {
+                    Entry::Ready { buf, .. } if Arc::strong_count(buf) == 1 => {
+                        Some(m.at(*k as usize))
+                    }
+                    _ => None,
+                })
+                .fold(f32::INFINITY, f32::min)
+        };
+        let mut cand: Vec<(f32, usize)> = (0..m.d.len())
+            .filter(|k| !c.map.contains_key(&(*k as u32)))
+            .map(|k| (m.at(k), k))
+            .filter(|&(v, _)| v > floor && v > 0.0)
+            .collect();
+        cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        cand.into_iter()
+            .take(n)
+            .map(|(_, k)| (k / self.experts, k % self.experts))
+            .collect()
     }
     /// Current cache capacity in bytes (a whole number of records).
     pub fn capacity(&self) -> usize {

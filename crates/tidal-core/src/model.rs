@@ -62,6 +62,9 @@ pub struct RunOpts {
     /// predict the next layer's experts with its router on the current hidden state and queue
     /// their refinements one layer early (pre-gating; prior art, used here to hide read latency)
     pub lookahead: bool,
+    /// spend budget left after a pass on the highest-gate-mass experts not yet cached (needs
+    /// `ExpertStore::track_mass`; APRO-MoE's higher-precision set, filled incrementally)
+    pub prefetch_hot: bool,
 }
 
 impl Default for RunOpts {
@@ -72,6 +75,7 @@ impl Default for RunOpts {
             refine_top: 2,
             budget_bytes: 25_000_000,
             lookahead: true,
+            prefetch_hot: true,
         }
     }
 }
@@ -95,6 +99,8 @@ pub struct ModelStats {
     pub issued: AtomicU64,
     /// of those, queued by lookahead
     pub lookahead_issued: AtomicU64,
+    /// Refinement reads issued for high-gate-mass experts with leftover budget.
+    pub hot_issued: AtomicU64,
 }
 
 impl ModelStats {
@@ -109,6 +115,7 @@ impl ModelStats {
             &self.all_refined,
             &self.issued,
             &self.lookahead_issued,
+            &self.hot_issued,
         ] {
             a.store(0, Relaxed);
         }
@@ -417,6 +424,8 @@ impl Model {
         let cfg = &self.cfg;
         let (h, inter) = (cfg.hidden, cfg.inter);
         let routes = self.route(l, x, n);
+        self.store
+            .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
 
         // lookahead: queue refinements for the predicted top-R experts of the next layer
         if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {
@@ -453,7 +462,9 @@ impl Model {
         for (e, uses) in by_e {
             let low = if want_full_prefill || (decode && opts.decode == Precision::Full) {
                 self.store.fetch_blocking(l, e)
-            } else if decode && opts.decode == Precision::Tidal {
+            } else if opts.decode == Precision::Tidal {
+                // decode, or a prefill that follows decode (APRO-MoE: never wait in prefill
+                // either; use what is cached, queue the rest within the budget)
                 let best_rank = uses.iter().map(|u| u.2).min().unwrap();
                 if best_rank < opts.refine_top {
                     match self.store.try_low(l, e) {
@@ -661,6 +672,15 @@ impl Model {
             let y = self.moe(l, &x, n, decode, opts, &mut budget);
             for i in 0..n * hdim {
                 hs[i] += y[i];
+            }
+        }
+        self.store.tick(n);
+        if opts.decode == Precision::Tidal && opts.prefetch_hot {
+            for (l, e) in self.store.hot_missing(budget / self.store.low_rec.max(1)) {
+                if self.store.request_if_heavier(l, e) {
+                    self.stats.issued.fetch_add(1, Relaxed);
+                    self.stats.hot_issued.fetch_add(1, Relaxed);
+                }
             }
         }
         for (s, c) in count.iter().enumerate() {

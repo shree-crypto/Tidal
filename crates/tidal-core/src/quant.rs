@@ -390,6 +390,13 @@ fn has_avx2() -> bool {
     })
 }
 
+/// Whether nested matmuls unpack codes once per pair of tokens (`TIDAL_NO_TOKEN_REUSE` turns it
+/// off, for A/B measurements). Checked once and cached.
+fn token_reuse() -> bool {
+    static F: OnceLock<bool> = OnceLock::new();
+    *F.get_or_init(|| std::env::var_os("TIDAL_NO_TOKEN_REUSE").is_none())
+}
+
 /// True if the AVX-VNNI kernels may run: AVX2, FMA and F16C (unless `TIDAL_NO_SIMD`) plus
 /// AVX-VNNI, and `TIDAL_NO_VNNI` unset. Checked once and cached.
 pub fn has_vnni() -> bool {
@@ -775,6 +782,83 @@ mod avx2 {
         out
     }
 
+    /// `dot_nested_rows_vnni` for `T` tokens at once: each group's codes are unpacked once and
+    /// reused for every token (APRO-MoE reuses reconstructed weights across tokens the same
+    /// way, arXiv 2612.16084 section 3.5). Returns `out[t][r]`.
+    #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+    pub unsafe fn dot_nested_rows_vnni_tok<const T: usize>(
+        base: [*const u8; 4],
+        low: Option<[*const u8; 4]>,
+        xs: [(&[i8], &[f32], &[i32]); T],
+    ) -> [[f32; 4]; T] {
+        let groups = xs[0].1.len();
+        let mut acc = [[_mm256_setzero_ps(); 4]; T];
+        let mut sacc = [_mm_setzero_ps(); T];
+        let is_low = low.is_some();
+        for g in 0..groups {
+            let rd = |r: usize, o: usize| {
+                (base[r].add(g * BASE_GROUP + o) as *const u16).read_unaligned() as i16
+            };
+            let sm = _mm256_cvtph_ps(_mm_setr_epi16(
+                rd(0, 0),
+                rd(1, 0),
+                rd(2, 0),
+                rd(3, 0),
+                rd(0, 2),
+                rd(1, 2),
+                rd(2, 2),
+                rd(3, 2),
+            ));
+            let sv = _mm256_castps256_ps128(sm);
+            let mv = _mm256_extractf128_ps(sm, 1);
+            // per-token scale of the integer dot product and its min/offset term
+            let mut mula = [[0f32; 4]; T];
+            for t in 0..T {
+                let dg = *xs[t].1.get_unchecked(g);
+                let dsx = _mm_set1_ps(dg * *xs[t].2.get_unchecked(g) as f32);
+                let mulv = if is_low {
+                    sacc[t] = _mm_fmadd_ps(dsx, mv, sacc[t]);
+                    _mm_mul_ps(_mm_set1_ps(dg), sv)
+                } else {
+                    sacc[t] = _mm_fmadd_ps(dsx, _mm_fmadd_ps(_mm_set1_ps(1.5), sv, mv), sacc[t]);
+                    _mm_mul_ps(_mm_set1_ps(4.0 * dg), sv)
+                };
+                _mm_storeu_ps(mula[t].as_mut_ptr(), mulv);
+            }
+            for r in 0..4 {
+                let b = base[r].add(g * BASE_GROUP);
+                let (c0, c1) = match low {
+                    Some(l) => unpack_full(b.add(4), l[r].add(g * LOW_GROUP)),
+                    None => unpack(b.add(4)),
+                };
+                for t in 0..T {
+                    let xp = xs[t].0.as_ptr().add(g * G);
+                    let x0 = _mm256_loadu_si256(xp as *const __m256i);
+                    let x1 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+                    let p = _mm256_dpbusd_avx_epi32(
+                        _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), c0, x0),
+                        c1,
+                        x1,
+                    );
+                    acc[t][r] = _mm256_fmadd_ps(
+                        _mm256_cvtepi32_ps(p),
+                        _mm256_set1_ps(mula[t][r]),
+                        acc[t][r],
+                    );
+                }
+            }
+        }
+        let mut out = [[0f32; 4]; T];
+        for t in 0..T {
+            let mut sa = [0f32; 4];
+            _mm_storeu_ps(sa.as_mut_ptr(), sacc[t]);
+            for r in 0..4 {
+                out[t][r] = hsum(acc[t][r]) + sa[r];
+            }
+        }
+        out
+    }
+
     /// Same as `dot_q8_rows` with AVX-VNNI.
     #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
     pub unsafe fn dot_q8_rows_vnni<const R: usize>(
@@ -933,7 +1017,21 @@ pub fn matmul_nested(
                 std::array::from_fn(|i| base[(r + i) * bpr..(r + i + 1) * bpr].as_ptr());
             let lp: Option<[*const u8; 4]> =
                 low.map(|l| std::array::from_fn(|i| l[(r + i) * lpr..(r + i + 1) * lpr].as_ptr()));
-            for b in 0..n {
+            let mut b0 = 0;
+            if has_vnni() && token_reuse() {
+                // tokens in pairs: unpack each group of codes once for both
+                while b0 + 2 <= n {
+                    // SAFETY: as below; both token rows have `cols / G` groups
+                    let o = unsafe {
+                        avx2::dot_nested_rows_vnni_tok::<2>(bp, lp, [x.row(b0), x.row(b0 + 1)])
+                    };
+                    for (t, ot) in o.iter().enumerate() {
+                        out[(b0 + t) * rows + r..(b0 + t) * rows + r + 4].copy_from_slice(ot);
+                    }
+                    b0 += 2;
+                }
+            }
+            for b in b0..n {
                 let (qs, d, sum) = x.row(b);
                 // SAFETY: CPU features checked by has_avx2/has_vnni; the four row pointers come
                 // from bounds-checked slices of `cols / G` groups each, and `x.cols == cols`.
@@ -1144,18 +1242,18 @@ mod tests {
             let cols = 256;
             let mut s = 0x1234_5678_9abc_def1u64;
             let w: Vec<f32> = (0..rows * cols).map(|_| rng(&mut s) * 0.05).collect();
-            let x: Vec<f32> = (0..2 * cols).map(|_| rng(&mut s)).collect();
+            let x: Vec<f32> = (0..3 * cols).map(|_| rng(&mut s)).collect();
             let (base, low) = quantize_matrix_nested(&w, rows, cols);
-            let xq = Xq::new(&x, 2, cols);
+            let xq = Xq::new(&x, 3, cols);
             // dequantised reference with the same quantised activations
-            let xd: Vec<f32> = (0..2 * cols)
+            let xd: Vec<f32> = (0..3 * cols)
                 .map(|i| xq.qs[i] as f32 * xq.d[i / G])
                 .collect();
             let bpr = base.len() / rows;
             let lpr = low.len() / rows;
             let mut row = vec![0f32; cols];
             for full in [true, false] {
-                let mut out = vec![0f32; 2 * rows];
+                let mut out = vec![0f32; 3 * rows];
                 matmul_nested(
                     &base,
                     if full { Some(&low) } else { None },
@@ -1186,7 +1284,7 @@ mod tests {
                             }
                         }
                     }
-                    for b in 0..2 {
+                    for b in 0..3 {
                         let refv: f32 = row
                             .iter()
                             .zip(&xd[b * cols..(b + 1) * cols])

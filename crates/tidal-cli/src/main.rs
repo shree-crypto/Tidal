@@ -14,10 +14,14 @@
 //!
 //! run options:
 //!   --mode tidal|base|full     decode precision (default tidal)
-//!   --prefill full|base        prefill precision (default full)
+//!   --prefill full|decode      full: exact 4-bit, waits on the SSD (default); decode: same rule
+//!                              as --mode, so tidal prefill never waits ("base" is an alias)
 //!   --budget-mb 25             SSD MB that may be queued per decode token (tidal)
 //!   --refine-top 2             refinement candidates per token per layer (tidal)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
+//!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
+//!   --half-life 1024           gate-mass half-life in tokens (mass policy)
+//!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
 //!   --kv q4|f32                KV cache format (default q4)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
@@ -97,8 +101,8 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         Precision::parse(&a.s("mode", "tidal")).context("--mode must be tidal, base or full")?;
     let prefill_full = match a.s("prefill", "full").as_str() {
         "full" => true,
-        "base" => false,
-        o => bail!("--prefill {o}: use full or base"),
+        "decode" | "base" => false,
+        o => bail!("--prefill {o}: use full or decode"),
     };
     Ok(RunOpts {
         decode,
@@ -106,6 +110,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         refine_top: a.n("refine-top", 2usize)?,
         budget_bytes: (a.n("budget-mb", 25.0f64)? * 1e6) as usize,
         lookahead: a.on("lookahead", true),
+        prefetch_hot: a.on("prefetch-hot", true),
     })
 }
 
@@ -124,6 +129,11 @@ fn load_model(a: &Args) -> Result<Model> {
         a.n("readers", 4usize)?,
         a.on("direct", true),
     )?;
+    match a.s("cache-policy", "lru").as_str() {
+        "mass" => m.store.track_mass(a.n("half-life", 1024.0f64)?),
+        "lru" => {}
+        o => bail!("--cache-policy {o}: use mass or lru"),
+    }
     if let Some(p) = a.get("pjrt") {
         #[cfg(all(feature = "pjrt", target_os = "linux"))]
         eprintln!("accelerator: {}", tidal_core::pjrt::attach(&mut m, p)?);
@@ -585,6 +595,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "cand_refined_pct": 100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
         "all_refined_pct": 100.0 * st.all_refined.load(Relaxed) as f64 / st.all_uses.load(Relaxed).max(1) as f64,
         "issued": st.issued.load(Relaxed), "lookahead_issued": st.lookahead_issued.load(Relaxed),
+        "hot_issued": st.hot_issued.load(Relaxed), "cache_policy": a.s("cache-policy", "lru"),
         "evictions": eng.model.store.stats.evictions.load(Relaxed),
         "pauses": ls.pauses, "kv_spill_mb": ls.spill_bytes as f64 / 1e6, "kv_restore_mb": ls.restore_bytes as f64 / 1e6,
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,

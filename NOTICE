@@ -48,6 +48,9 @@ This project includes or builds on third-party work:
      weighted error rather than min/max (Tidal's --quant search).
    - StrataFlux (arXiv 2611.08363), RapidMoE, APRO-MoE (arXiv 2612.16084): precision-tiered
      expert offloading, which Tidal's base/refinement planes implement.
+   - APRO-MoE (Xiong et al., arXiv 2612.16084): non-waiting prefill, reusing unpacked weights
+     across tokens, and the optional gate-mass cache policy (exponentially decayed gate weights).
+     Implemented from the paper (no code was released); see docs/DESIGN.md.
    - Pre-gated MoE and related work: predicting the next layer's experts from the current
      hidden state (Tidal's lookahead).
 

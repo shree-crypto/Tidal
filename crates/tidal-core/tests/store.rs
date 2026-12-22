@@ -210,3 +210,57 @@ fn a_blocking_fetch_is_counted_once_even_when_the_cache_shrinks_under_it() {
     }
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn mass_policy_evicts_light_experts_and_screens_speculative_reads() {
+    let (root, dir) = tiny_pack("store-mass");
+    let s = open(&dir, 3, false);
+    s.track_mass(1000.0);
+    assert!(s.tracks_mass());
+    // experts 0..3 of layer 0 get gate weight 0.5, 0.1, 0.3
+    s.observe(0, [(0, 0.5f32), (1, 0.1), (2, 0.3)].into_iter());
+    s.tick(1);
+    for e in 0..3 {
+        assert!(s.request(0, e));
+        s.drain();
+    }
+    // expert 0 is the least recently used, but the lightest (expert 1) goes
+    s.observe(0, [(5, 0.2f32)].into_iter());
+    s.tick(1);
+    assert!(s.request(0, 5));
+    s.drain();
+    assert_eq!(s.state(0, 1), 0, "lowest gate mass should be evicted");
+    for e in [0, 2, 5] {
+        assert_eq!(s.state(0, e), 2, "expert {e}");
+    }
+    // a speculative read of an expert lighter than everything cached is refused...
+    s.observe(0, [(6, 0.01f32)].into_iter());
+    s.tick(1);
+    assert!(!s.request_if_heavier(0, 6));
+    assert_eq!(s.state(0, 6), 0);
+    // hot_missing lists absent experts heavier than the lightest cached one, heaviest first
+    s.observe(1, [(3, 0.9f32), (4, 0.25)].into_iter());
+    s.tick(1);
+    assert_eq!(s.hot_missing(8), vec![(1, 3), (1, 4)]);
+    assert_eq!(s.hot_missing(1), vec![(1, 3)]);
+    // mass decays: after many half-lives an old heavy expert ranks like a new light one
+    s.tick(20_000);
+    s.observe(1, [(7, 0.05f32)].into_iter());
+    assert_eq!(s.hot_missing(1), vec![(1, 7)]);
+    // ...but a demand read always gets in, evicting the lightest entry
+    assert!(s.request(0, 6));
+    s.drain();
+    assert_eq!(s.state(0, 6), 2);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn lru_policy_tracks_no_mass() {
+    let (root, dir) = tiny_pack("store-nomass");
+    let s = open(&dir, 2, false);
+    assert!(!s.tracks_mass());
+    s.observe(0, [(0, 1.0f32)].into_iter());
+    s.tick(1);
+    assert!(s.hot_missing(4).is_empty());
+    std::fs::remove_dir_all(&root).ok();
+}
