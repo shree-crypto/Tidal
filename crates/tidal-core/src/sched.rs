@@ -68,6 +68,9 @@ pub struct Engine {
     /// fixed `kv_reserve`, so the refinement cache gets the RAM short sessions do not use, and
     /// shrinks as sessions grow. Call [`Engine::rebalance`] after each step.
     pub kv_used: bool,
+    /// Keep an agent's spill file after it resumes, so its next pause appends only the KV
+    /// positions added since (an incremental checkpoint) instead of writing the whole KV again.
+    pub incremental_spill: bool,
 }
 
 impl Engine {
@@ -108,6 +111,7 @@ impl Engine {
             restore_slots: 0,
             restore_protect: 64,
             kv_used: false,
+            incremental_spill: true,
         };
         let cap = e.cache_capacity();
         if cap == 0 {
@@ -200,7 +204,7 @@ impl Engine {
         if self.lending {
             let p = self.spill_path(i);
             let t = std::time::Instant::now();
-            let n = self.agents[i].sess.kv.spill(&p)?;
+            let n = self.agents[i].sess.kv.spill(&p, self.incremental_spill)?;
             self.stats.spill_s += t.elapsed().as_secs_f64();
             self.stats.spill_bytes += n as u64;
             self.agents[i].spilled = true;
@@ -260,9 +264,20 @@ impl Engine {
             self.stats.restore_s += t.elapsed().as_secs_f64();
             self.stats.restore_bytes += n as u64;
             self.agents[i].spilled = false;
-            std::fs::remove_file(&p).ok();
+            if !self.incremental_spill {
+                std::fs::remove_file(&p).ok();
+            }
         }
         Ok(())
+    }
+}
+
+impl Drop for Engine {
+    /// Remove the spill files incremental spilling keeps between pauses.
+    fn drop(&mut self) {
+        for i in 0..self.agents.len() {
+            std::fs::remove_file(self.spill_path(i)).ok();
+        }
     }
 }
 
