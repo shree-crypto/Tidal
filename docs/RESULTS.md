@@ -468,6 +468,74 @@ part moves its weights at about 13–16 GB/s: for example q, k and v are 3 x 4 M
 with top-2 the experts are only a few ms of it. Fewer bytes per token help: Q4_K dense weights
 (0.28 GB instead of 0.50 GB, [round 3](#round-3-december-21-llamacpp-kernels-prefix-caching-searched-scales)) are the bigger lever.
 
+## Three techniques from the December 22 paper sweep (tried, dropped)
+
+A sweep of 2025-2026 papers for work Tidal had missed (gap list kept with the project's research
+notes) gave three techniques that were cheap to try on a CPU engine and not covered elsewhere.
+Each was built behind a flag on its own branch from `main` at `ff566d5`, measured, and dropped
+because it did not beat the current defaults. Same 4 vCPU VM, OLMoE-1B-7B, `--dense q4k --quant
+search` pack, WikiText-2 test (first 12,000 characters), context 512, 256 context tokens per
+window, 1,280 scored tokens, 4-bit KV. Reference rows: base planes only 10.26, exact 4-bit 7.48
+(both match the PagedMoE section). Tidal-mode perplexity varies about 0.5% between identical runs.
+Raw: [results/missed/](results/missed/) (`ppl.jsonl`, script `ppl.sh`).
+
+**Least-stale eviction** (branch `least-stale`, `--cache-policy stale`), after SpecMD (arXiv
+2602.03921). Experts are visited in layer order once per token, so LRU can evict the plane the next
+layer needs. The policy counts staleness in visits of the entry's own layer since its last use,
+and among equally stale entries evicts the one whose layer comes up last.
+
+| Setting | LRU (main) | Least-stale | Expert uses refined, LRU / stale |
+|---|---:|---:|---|
+| Top-2, 300 MB, 25 MB/token (2 runs each) | 8.08, 8.10 | 8.11, 8.11 | 45.4% / 45.4% |
+| Top-2, 100 MB, 25 MB/token (2 runs each) | 9.03, 9.06 | 9.10, 9.03 | 24.4% / 23.7% |
+| Top-4, 500 MB, 50 MB/token | 7.64 | 7.74 | 68.8% / 68.3% |
+
+No gain. SpecMD's setting waits for every expert, so a collision miss costs a stall. In Tidal a
+plane read for a token usually serves later tokens at the same layer, so reuse is set by
+cross-token locality, which recency already captures; the position in the layer cycle adds little.
+
+**Refinement-aware routing** (branch `route-bias`, `--route-bias B --route-slack R`), adapted from
+CECAR (arXiv 2611.20119). In Tidal-mode decode, experts whose refinement planes are in RAM get
+`B x (top-1 logit - top-k logit)` added for the top-k selection only, among the router's top k+4;
+gate weights stay from the original logits.
+
+| Setting | Perplexity | Expert uses refined | Places moved per token (of 128) |
+|---|---:|---:|---:|
+| Top-2, 300 MB, main (2 runs) | 8.08, 8.10 | 45.4% | |
+| bias 0.25 | 8.09 | 52.5% | 8.5 |
+| bias 0.5 (2 runs) | 8.08, 8.07 | 55.3% | 11.9 |
+| bias 1.0 | 8.30 | 57.0% | 14.1 |
+| Top-4, 500 MB, bias 0.5 | 7.77 (main 7.64) | 81.1% (68.8%) | 14.9 |
+| Top-2, 100 MB, bias 0.5 | 9.12 (main 9.03-9.06) | 28.2% (24.4%) | 4.5 |
+
+It raises the refined share by up to 12 points, but the experts it swaps in cost about as much
+quality as the extra refinements win back: within noise at top-2, worse at top-4 and with a small
+cache. In CECAR a cache miss means a stall or a dropped expert; in Tidal it only means 2-bit
+instead of 4-bit, so there is less to gain from changing the routing.
+
+**Expert skipping** (branch `expert-skip`, `--skip-share S`), after CASE (arXiv 2612.18209) and
+RScale (arXiv 2611.36514). In decode each token keeps its experts in order of `gate x gain` until
+they hold share S of the squared scores (at least 4); the rest are dropped without
+renormalization (OLMoE ships without it). `gain` is each expert's base-plane output gain on
+Gaussian inputs, a cheap stand-in for CASE's per-token estimate; `--skip-scale` scales the kept
+sum after RScale. Top-2, 300 MB, 25 MB/token:
+
+| Setting | Perplexity | Experts skipped per token (of 128) | Decode tok/s |
+|---|---:|---:|---:|
+| main (2 runs) | 8.08, 8.10 | 0 | 9.6, 9.2 |
+| share 0.98, gain | 8.12 | 4.5 | 9.0 |
+| share 0.95, gain | 8.32 | 18.9 | 10.0 |
+| share 0.95, gate only | 8.23 | 17.3 | 10.4 |
+| share 0.95, gain, scale 0.5 | 8.31 | 18.9 | 9.9 |
+| share 0.9, gain | 8.70 | 34.4 | 10.1 |
+| share 0.9, gain, scale 0.5 | 8.62 | 34.3 | 10.0 |
+
+The gain weighting did worse than the gate alone, and the RScale-style scaling recovered only
+about 1% at the deepest skipping. The best row (gate only, 0.95) skips 14% of expert work for 1.6%
+higher perplexity and a speed gain that is within this VM's run-to-run spread (9.2-9.8 tok/s for
+the same setting). Not kept; it may be worth a speed check on a laptop where expert compute, not
+the SSD, sets the token rate.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
