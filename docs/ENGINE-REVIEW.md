@@ -1,0 +1,23 @@
+# Tidal engine review
+
+The Rust engine packs each supported MoE checkpoint into dense weights, resident expert base planes and streamed refinement planes. Both the CPU and optional wgpu paths reuse packed refinement records. KV is stored as FP32 or packed Q4, with optional immutable prefix sharing. The scheduler can lend an idle agent's private KV reserve to the expert cache. These mechanisms address different sources of memory pressure and should have separate counters in a laptop benchmark.
+
+| Area | Finding | Change |
+| --- | --- | --- |
+| Agent scheduling | A failed restore left an agent marked active with its private KV still on disk. Subsequent resume calls returned without restoring. | Leave the agent paused on failure and restore cache capacity so the operation can be retried. Count successful pauses. |
+| Expert cache | Reducing capacity could retain allocations in the spare record pool. A short refinement file could also pass the store's initial checks. | Release spare buffers above the new capacity and reject refinement files that do not match the model geometry. |
+| KV attention | The previous implementation allocated one score per visible token for each active attention head. | Adapt the online softmax used in TierKV. Process 128 keys at a time and merge normalized partial outputs using a stable running denominator. Support both existing KV formats and shared prefixes. |
+| Prefill | Inferring phase from batch shape classified one-token prompt tails as decode, including after a prefix hit. | Add explicit prefill entry points and call them from the CLI. |
+| Benchmarks | Pending reads could cross phase counters. Forward-only decode timing omits scheduling and agent resumes. | Drain reads at phase boundaries, reserve context from actual token counts and report forward and wall-clock metrics separately. |
+
+At 32,768 visible tokens, score storage falls from 128 KiB to 512 bytes per active head. For 32 concurrently active heads that would reduce score storage from 4 MiB to 16 KiB. Rayon limits the number of heads active together, so the process-level saving depends on the thread pool. Values, query sums, allocator overhead and the KV cache itself are separate. This change preserves the attention equation in real arithmetic. A different FP32 accumulation order can change logits slightly. The regression test compares F32 and Q4 to an independent FP64 softmax over the stored data, across several tiles and the shared-to-private boundary.
+
+## What to measure next
+
+1. **Separate capacity from transfer cost.** The main laptop levers are packed KV and shared prefixes for context, plus base-plane residency and selective refinements for weights. Online softmax caps scratch, and it still visits each visible key and value. A 32-layer model with eight KV heads, head width 128 and 32K tokens uses 8 GiB in FP32 KV or about 1.25 GiB with Tidal's five effective bits per Q4 value, excluding allocation slack. Count the measured peak of shared blocks, private KV, base weights, refinement buffers, mappings and GPU allocations. Cache capacity is one component of system memory on an APU.
+2. **Charge every benchmark for the same work.** Compare actual prompt lengths, output counts, expert precision and KV modes. Include a no-lending Tidal run and an independently matched llama.cpp run. Keep the drive's measured read bandwidth and OS cache state with results. Report resident peak, requested and completed bytes by phase, per-agent latency, total wall throughput and task quality.
+3. **Test whether lending pays for itself.** Estimate how many avoided refinement reads are needed to offset the measured spill and restore time. Compare long and short pauses separately. Preserve exact prefix state when disk or DRAM can handle it, and abstain from spill when resume is imminent or there is no usable private payload to release.
+4. **Test GPU placement on the real laptop.** Packed base and refinement buffers can coexist with CPU buffers. On shared memory, moving a buffer to the iGPU does not add capacity. Compare CPU, wgpu and a selective placement baseline using process commit, integrated GPU memory, thermals and output quality.
+5. **Validate quality on tool and code tasks.** Existing perplexity and token parity results characterize specific models and settings. Evaluate Q4 KV and partial expert refinement independently using exact tool arguments, multi-turn resume and long-context evidence recovery.
+
+Implementation scope for this change is the benchmark, memory accounting and attention data path. Scheduler lending remains a policy based on reserved memory. The code does not impose a hard process-wide memory limit.

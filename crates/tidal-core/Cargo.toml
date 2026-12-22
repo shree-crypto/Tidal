@@ -35,7 +35,15 @@ pjrt = []
 hf3fs = []
 # GPU expert kernels through wgpu (Vulkan, DirectX 12, Metal). Weights stay in Tidal's nested
 # format; shaders are WGSL, compiled at run time, so no GPU SDK is needed to build.
-gpu = ["dep:wgpu", "dep:pollster"]
+gpu = ["dep:wgpu", "dep:pollster", "gpu-any"]
+# GPU experts on llama.cpp's own ggml backends (vendor/ggml, MIT), built with CMake: the same
+# kernels and MoE graph (mul_mat_id) llama.cpp runs. vulkan needs the Vulkan headers and loader;
+# cuda needs the CUDA toolkit. Both pull the whole ggml core in place of the cc-built subset.
+vulkan = ["ggml-gpu"]
+cuda = ["ggml-gpu"]
+ggml-gpu = ["ggml", "gpu-any"]
+# set by either GPU backend
+gpu-any = []
 
 [dependencies.wgpu]
 version = "31"
@@ -47,6 +55,7 @@ optional = true
 
 [build-dependencies]
 cc = "1"
+cmake = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

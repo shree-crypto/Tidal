@@ -27,6 +27,29 @@ quantized the same way. 43 positions, f32 KV unless noted. Raw: [results/parity.
 | For scale: reference exact 4-bit vs original bf16 | 40/43 | 0.014 |
 | For scale: reference base planes vs original bf16 | 33/43 | 0.13 |
 
+Mixtral (December 22): `tools/parity/mixtral_ref.py` runs transformers' own `MixtralForCausalLM`
+with experts quantized like the packer and dense weights rounded to bf16 like a `--dense bf16`
+pack; 64 positions of English prose, f32 KV unless noted. The tiny random Mixtral is part of
+`cargo test --release -p tidal-cli --test parity -- --ignored`. Raw:
+[results/mixtral_parity.txt](results/mixtral_parity.txt).
+
+| Comparison | Same top-1 | KL (last position) |
+|---|---:|---:|
+| Tiny random Mixtral (8 experts, top-2), exact 4-bit and base | 40/40 each | 0.00002 |
+| tiny-mixtral-30m (trained, 8 experts), exact 4-bit | 60/64 | 0.00009 |
+| tiny-mixtral-30m, base planes | 63/64 | 0.00006 |
+| TinyMixtral-4x248M-MoE (12 layers, 4 experts), exact 4-bit | 61/64 | 0.00018 |
+| TinyMixtral-4x248M-MoE, base planes | 59/64 | 0.00067 |
+| Token-by-token decode vs prefill, all four | identical | |
+| Exact 4-bit with 4-bit KV, 30m / 4x248M | 56/64, 53/64 | 0.0024, 0.016 |
+| For scale: reference exact 4-bit vs original experts, 30m / 4x248M | 54/64, 57/64 | 0.0066, 0.0066 |
+
+Eleven of the thirteen top-1 misses are near-ties: the reference's top two tokens are within 0.07
+logits. The other two (reference margins 0.22 and 0.31, both on 4x248M) are probably router flips
+from Tidal's int8 activations, as on OLMoE, where f32 activations on the GPU give 43/43; this was
+not checked here. Mixtral's routing (softmax over the top two logits), its expert layout and its
+checkpoint names therefore match transformers. Not run: Mixtral-8x7B itself (90 GB).
+
 ## Quality (WikiText-2 test, 1,792 scored tokens, context 512, 4-bit KV unless noted)
 
 Each token is scored through the decode path, so the budget and cache rules apply as in real use.
@@ -192,6 +215,10 @@ Tidal mode (cache 300 MB, 25 MB/token, 128 tokens of WikiText-2, context 128): p
 the CPU, 11.85 with GPU experts, with the same 22.3 MB/token of SSD reads. The kernel test checks
 every expert output against an f32 reference to 1e-3. With `--gpu-share 0.5` (half the experts on
 the CPU at the same time) OLMoE parity is top-1 0.977, KL 1.6e-4.
+
+On llama.cpp's ggml Vulkan backend (`--gpu-backend ggml`, experts as Q4_1, 8-bit activations like
+the CPU): OLMoE parity top-1 0.977, KL 2.5e-4; Tidal-mode perplexity 11.73 on the same 128 tokens
+(CPU 12.06), same SSD reads.
 
 ## PagedMoE techniques (December 22)
 
@@ -363,6 +390,257 @@ pack with a profile; one run each, December 22):
 Agent priority holds: 22–28% fewer SSD reads, mean perplexity within 0.4%, and the waited-on
 agent 5% better, now in both modes. Forecast and restore again raise the top-2 refined share
 (77.5% to 82.4% and 82.1%) and cut total reads 8% and 12% at the same speed.
+
+## TierKV and Tidal lab (December 22)
+
+OLMoE-1B-7B, `--dense q4k --quant search` pack, this VM (4 threads, Linux, direct I/O),
+WikiText-2 test, context 512, prefix 64, 1,536 scored tokens, 300 MB refinement cache, top-2.
+Raw: [results/tierkv/](results/tierkv/). The perplexity level differs from the table above
+(different pack and token count); compare rows within this table only.
+
+| Policy | SSD budget | Perplexity | Candidates refined | SSD MB/token | Decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| LRU (default) | 25 MB | **10.16** | 72.6% | 21.3 | 17.5 |
+| freq, half-life 16 | 25 MB | 10.53 | 56.2% | 14.3 | 14.8 |
+| freq, half-life 64 | 25 MB | 10.71 | 55.6% | 5.3 | |
+| freq, half-life 512 | 25 MB | **10.63** | 52.5% | **1.95** | |
+| LRU | 5 MB | 11.16 | 45.0% | 4.7 | |
+| LRU | 2 MB | 11.44 | 32.4% | 1.6 | |
+
+Four agents, batched decode, 64 tokens each, `--mem-gb 3.0 --ctx 1024`: LRU 24.3 MB/token,
+61.7% of candidates refined, 29.4 tok/s; freq 10.3 MB/token (-58%), 45.5% refined, 30.9 tok/s
+(8,448 reads refused).
+
+Trace replay first ([tools/cachesim.py](../tools/cachesim.py), 3,000 recorded OLMoE tokens per
+workload, chat, code, prose and tool, no budget and no read latency) predicted that freq matches
+or beats recency on refined share with 1.5x to 20x fewer reads (300 MB, batch 1: 73.0% vs 69.9%;
+batch 4, 150 MB: 43% vs 0.1%, as LRU is swept by four agents' layers). The engine did not
+confirm the refined-share part: in real decode a miss read lands for the next token, and recency
+captures that reuse better than a 16-pass vote. The read reduction did carry over. So `freq`
+stays opt-in as a low-read mode for slow drives, battery or SSD wear.
+
+Attention, one decode query, OLMoE head shape (16 heads of 128), 4-bit KV, median of three
+interleaved runs ([examples/attnbench.rs](../crates/tidal-core/examples/attnbench.rs)):
+
+| Context | Before PR #13 | PR #13 tiled | + values from codes |
+|---|---:|---:|---:|
+| 4,096 | 5.3 ms | 5.4 ms | **4.1 ms** |
+| 32,768 | 44 to 57 ms | 82 ms | **49 ms** |
+
+Peak attention scratch per call fell from 514 KiB to under 2 KiB with PR #13; this keeps it.
+
+## Server (December 22)
+
+`tidal serve` on Isotonic/TinyMixtral-4x248M-MoE (a small trained Mixtral: 12 layers, 4 experts,
+`--dense bf16` pack), this VM (4 vCPU Xeon 2.1 GHz), `--slots 4 --threads 4`, default Tidal mode,
+greedy, fixed lengths (`ignore_eos`). Script: `tools/bench/serve_bench.py`. Two runs; raw:
+[results/serve_tinymixtral_run1.json](results/serve_tinymixtral_run1.json),
+[results/serve_tinymixtral_run2.json](results/serve_tinymixtral_run2.json).
+
+| | Run 1 | Run 2 |
+|---|---:|---:|
+| One streamed request, 128 tokens | 38.8 tok/s, first token 0.13 s | 37.1 tok/s, 0.14 s |
+| Four at once, 128 tokens each (batched decode) | 76.4 tok/s in all | 82.1 tok/s |
+| Agent's 2nd turn (564-token prompt), with its session | 1.52 s, 515 tokens reused | 1.42 s, 515 |
+| The same turn without a session | 6.37 s | 6.30 s |
+
+Four requests together give about twice one request's throughput. Their first tokens come at
+0.5 s because the four prefills run one after another before batched decoding starts. Resuming the
+parked session reads its KV back from SSD and prefills only the 49 new tokens; the reply is the
+same as the cold run's in both runs.
+## CPU kernel options (December 22)
+
+Same VM, OLMoE with Q8 dense weights, every refinement in RAM, 4 threads
+([raw](results/cpu-kernels/)). The four kernel items open in [DESIGN.md](DESIGN.md#why-llamacpp-is-still-faster-when-everything-fits-in-ram):
+
+| Item | Result | Kept |
+|---|---|---|
+| One q/k/v activation quantisation, one parallel region for the three matrices | +3.5% decode at 1 agent exact 4-bit, +1% base only, 0% at 4 agents (in-process A/B, 20 blocks) | yes |
+| Fewer dispatches: no parallel region for a single-token RMSNorm, no tile buffer or transpose for single-token dense matmuls | together with the row above: main 15.7, this branch 16.6 decode tok/s (+5%, medians of six alternating runs; the branch was faster in five of six pairs) | yes |
+| Row-level expert parallelism (llama.cpp's `mul_mat_id` split) | -1% to -3% at top-8, 1 and 4 agents; -2% at top-2 (pack edited to top-2); no gain in a 128-token prefill | no, branch `row-split-experiment` |
+| Reusable scratch buffers | not built: glibc's dynamic mmap threshold already serves the large per-token buffers (logits, the head matmul) from the heap after the first token | no |
+
+Why the gains are small: a decode step here is limited by memory bandwidth, not by thread
+balance or dispatch. A temporary timer (not committed) split one exact 4-bit decode step (about
+62 ms) into experts 32–36 ms, q/k/v 12 ms, o 4.4 ms, attention 4–5 ms and the head 4.8 ms. Each
+part moves its weights at about 13–16 GB/s: for example q, k and v are 3 x 4 MB of Q8 per layer,
+192 MB per token, in 12 ms. Splitting rows over threads cannot help a bandwidth-bound step, and
+with top-2 the experts are only a few ms of it. Fewer bytes per token help: Q4_K dense weights
+(0.28 GB instead of 0.50 GB, [round 3](#round-3-december-21-llamacpp-kernels-prefix-caching-searched-scales)) are the bigger lever.
+## Selective escalation (December 22)
+
+Same VM, OLMoE with Q8 dense weights, 160 mock tool-call tasks (`tools/tasks/tool_calls.jsonl`:
+book a table, send money, set a reminder, convert currency; half with a distractor value, some
+needing one step of arithmetic), 8-shot prompt, greedy, every run deterministic
+([raw](results/escalation/)). "Wrong calls sent" are answers that would reach the tool and are
+wrong; abstentions send nothing. "4-bit on SSD" models each policy's time from its token counts
+and per-token times measured with refinement planes streaming from the SSD (200 MB cache: 2-bit
+decode 75 ms/token, 4-bit 182 ms/token; prefill 37 and 53 ms/token); "in RAM" is the measured
+time with every plane in RAM, where 4-bit costs about what 2-bit does.
+
+| Policy | Correct | Wrong calls sent | Abstain | Time, 4-bit on SSD | Time, in RAM |
+|---|---:|---:|---:|---:|---:|
+| always 2-bit | 95 | 65 | 0 | 452 s | 477 s |
+| always 4-bit | 128 | 32 | 0 | 980 s | 496 s |
+| 2-bit, abstain on a failed check | 95 | 19 | 46 | 452 s | 477 s |
+| rules: failed check, regenerate at 4-bit | 129 | 23 | 8 | 756 s | 628 s |
+| **selective** | **129** | **23** | **8** | **628 s** | 593 s |
+| random escalation at selective's time, with checks (mean of 1,000 draws) | 100.7 | 18.3 | 41.0 | 626 s | 592 s |
+| per-step on uncertainty, T = 0.9 (Precision on Demand), with checks | 109 | 21 | 30 | 515 s | 507 s |
+| per-step on uncertainty, T = 0.5, with checks | 94 | 18 | 48 | 459 s | 475 s |
+
+- The checks caught 46 of the 65 wrong 2-bit calls. The 19 they miss are values that are in the
+  request but wrong: "in 2 hours" sent as 2 minutes, or the distractor amount.
+- Selective escalation matches always-4-bit on correct calls (129 vs 128, paired bootstrap 95%
+  interval of the difference -7 to +9) and sends 9 fewer wrong calls (interval -19 to 0), for 64%
+  of always-4-bit's time when 4-bit planes come from the SSD. Against rules escalation it gives
+  the same answers 17% faster, because the teacher-forced pass is a batched read and the agreeing
+  prefix is not decoded again. The "can it change" gate abstained without regenerating on only 1
+  of 46 escalations here; 4-bit nearly always disagreed somewhere before the failing field ends.
+- Random escalation with the same time and the same checks gets 101 correct: what to escalate
+  matters more than how much.
+- With every plane in RAM, always-4-bit is the best policy (128 correct in 496 s): escalation pays
+  only where 4-bit costs more, which is Tidal's case on a laptop. Escalation added 4 wrong calls
+  that pass the checks (19 at 2-bit with checks, 23 after).
+- Energy is not measured: this VM has no power counters. The PC kit's `-Step tasks` reads the
+  laptop battery before and after 40 tasks.
+
+## Three techniques from the December 22 paper sweep (tried, dropped)
+
+A sweep of 2025-2026 papers for work Tidal had missed (gap list kept with the project's research
+notes) gave three techniques that were cheap to try on a CPU engine and not covered elsewhere.
+Each was built behind a flag on its own branch from `main` at `ff566d5`, measured, and dropped
+because it did not beat the current defaults. Same 4 vCPU VM, OLMoE-1B-7B, `--dense q4k --quant
+search` pack, WikiText-2 test (first 12,000 characters), context 512, 256 context tokens per
+window, 1,280 scored tokens, 4-bit KV. Reference rows: base planes only 10.26, exact 4-bit 7.48
+(both match the PagedMoE section). Tidal-mode perplexity varies about 0.5% between identical runs.
+Raw: [results/missed/](results/missed/) (`ppl.jsonl`, script `ppl.sh`).
+
+**Least-stale eviction** (branch `least-stale`, `--cache-policy stale`), after SpecMD (arXiv
+2602.03921). Experts are visited in layer order once per token, so LRU can evict the plane the next
+layer needs. The policy counts staleness in visits of the entry's own layer since its last use,
+and among equally stale entries evicts the one whose layer comes up last.
+
+| Setting | LRU (main) | Least-stale | Expert uses refined, LRU / stale |
+|---|---:|---:|---|
+| Top-2, 300 MB, 25 MB/token (2 runs each) | 8.08, 8.10 | 8.11, 8.11 | 45.4% / 45.4% |
+| Top-2, 100 MB, 25 MB/token (2 runs each) | 9.03, 9.06 | 9.10, 9.03 | 24.4% / 23.7% |
+| Top-4, 500 MB, 50 MB/token | 7.64 | 7.74 | 68.8% / 68.3% |
+
+No gain. SpecMD's setting waits for every expert, so a collision miss costs a stall. In Tidal a
+plane read for a token usually serves later tokens at the same layer, so reuse is set by
+cross-token locality, which recency already captures; the position in the layer cycle adds little.
+
+**Refinement-aware routing** (branch `route-bias`, `--route-bias B --route-slack R`), adapted from
+CECAR (arXiv 2611.20119). In Tidal-mode decode, experts whose refinement planes are in RAM get
+`B x (top-1 logit - top-k logit)` added for the top-k selection only, among the router's top k+4;
+gate weights stay from the original logits.
+
+| Setting | Perplexity | Expert uses refined | Places moved per token (of 128) |
+|---|---:|---:|---:|
+| Top-2, 300 MB, main (2 runs) | 8.08, 8.10 | 45.4% | |
+| bias 0.25 | 8.09 | 52.5% | 8.5 |
+| bias 0.5 (2 runs) | 8.08, 8.07 | 55.3% | 11.9 |
+| bias 1.0 | 8.30 | 57.0% | 14.1 |
+| Top-4, 500 MB, bias 0.5 | 7.77 (main 7.64) | 81.1% (68.8%) | 14.9 |
+| Top-2, 100 MB, bias 0.5 | 9.12 (main 9.03-9.06) | 28.2% (24.4%) | 4.5 |
+
+It raises the refined share by up to 12 points, but the experts it swaps in cost about as much
+quality as the extra refinements win back: within noise at top-2, worse at top-4 and with a small
+cache. In CECAR a cache miss means a stall or a dropped expert; in Tidal it only means 2-bit
+instead of 4-bit, so there is less to gain from changing the routing.
+
+**Expert skipping** (branch `expert-skip`, `--skip-share S`), after CASE (arXiv 2612.18209) and
+RScale (arXiv 2611.36514). In decode each token keeps its experts in order of `gate x gain` until
+they hold share S of the squared scores (at least 4); the rest are dropped without
+renormalization (OLMoE ships without it). `gain` is each expert's base-plane output gain on
+Gaussian inputs, a cheap stand-in for CASE's per-token estimate; `--skip-scale` scales the kept
+sum after RScale. Top-2, 300 MB, 25 MB/token:
+
+| Setting | Perplexity | Experts skipped per token (of 128) | Decode tok/s |
+|---|---:|---:|---:|
+| main (2 runs) | 8.08, 8.10 | 0 | 9.6, 9.2 |
+| share 0.98, gain | 8.12 | 4.5 | 9.0 |
+| share 0.95, gain | 8.32 | 18.9 | 10.0 |
+| share 0.95, gate only | 8.23 | 17.3 | 10.4 |
+| share 0.95, gain, scale 0.5 | 8.31 | 18.9 | 9.9 |
+| share 0.9, gain | 8.70 | 34.4 | 10.1 |
+| share 0.9, gain, scale 0.5 | 8.62 | 34.3 | 10.0 |
+
+The gain weighting did worse than the gate alone, and the RScale-style scaling recovered only
+about 1% at the deepest skipping. The best row (gate only, 0.95) skips 14% of expert work for 1.6%
+higher perplexity and a speed gain that is within this VM's run-to-run spread (9.2-9.8 tok/s for
+the same setting). Not kept; it may be worth a speed check on a laptop where expert compute, not
+the SSD, sets the token rate.
+
+## Six techniques: audit follow-up (December 22)
+
+Test criteria from the Tidal feature audit, on the PagedMoE defaults, same VM and pack. One run
+per row unless a count is given. Raw: `docs/results/six_au_*.jsonl`.
+
+**Starvation cap for agent priority** (`--priority-floor`, batched, `--force-text`, 192 tokens per
+agent; the first two rows are from the recheck above):
+
+| Setting | SSD MB/token | Top-2 refined, agents 0/1/2/3 | Perplexity, agents 0/1/2/3 | Mean |
+|---|---:|---|---|---:|
+| shared budget | 22.1 | 83 / 79 / 78 / 80 | 16.3 / 27.9 / 19.6 / 23.4 | 21.36 |
+| priority, no floor | 16.0 | 88 / 60 / 65 / 74 | 15.5 / 28.9 / 20.1 / 23.5 | 21.44 |
+| priority, floor 0.5 | 17.5 | 88 / 65 / 67 / 76 | 15.8 / 29.2 / 19.5 / 23.4 | 21.42 |
+| priority, floor 0.8 | 20.0 | 87 / 74 / 73 / 78 | 15.6 / 28.6 / 19.4 / 23.8 | **21.33** |
+
+A floor of 0.8 keeps every background agent at 73% or more, gives the best mean perplexity and
+still reads 10% less than the shared budget. The total budget is the same in every row, so
+device-wide SSD load never exceeds the shared-budget case.
+
+**Early, late and overlapping tool returns** (4 agents, 96 tokens, 64-token tool results, pauses of
+12 steps that end up to 6 steps early or late, means of 2 or 3 runs; "together" is `--pause-sync
+on`). "Resume wait" is the time from the tool's return until the agent can decode, before the
+tool-result prefill (about 3.7 s here):
+
+| Returns | Setting | Resume wait | Top-2 refined | SSD MB/token | Average cache |
+|---|---|---:|---:|---:|---:|
+| staggered | no lending | 0 | 71.9% | 125.3 | 366 MB |
+| staggered | lending, fixed guard (default) | 6.8 ms | 79.4% | 120.6 | 520 MB |
+| staggered | + KV restored 2 steps early | 1.2 ms | 77.3% | 121.2 | 481 MB |
+| staggered | + KV early + working-set restore | 1.3 ms | **80.9%** | **112.0** | 481 MB |
+| together | no lending | 0 | 70.9% | 115.4 | 366 MB |
+| together | lending, fixed guard | 6.2 ms | 79.3% | 110.2 | 533 MB |
+| together | + KV restored 2 steps early | 0.65 ms | 77.9% | 111.4 | 496 MB |
+| together | + KV early + working-set restore | 0.71 ms | **81.7%** | **103.7** | 496 MB |
+
+Restoring the KV ahead of the expected return cuts the resume wait by 80–90% for the returns that
+were not early (24 of 31 staggered, 22 of 28 together; early returns still wait), at the cost of
+about 2 points of refined share because lending ends sooner. Adding the working-set restore wins
+the share back and cuts SSD reads 7%. The waits are milliseconds here because the KV snapshots
+(about 30 MB) are read from a fast cloud disk and the page cache; on a laptop SSD with long
+contexts they are larger. Decode speed did not change (12.7–13.9 tok/s, within run-to-run noise).
+
+**Prefill forecast against LRU, gate mass and lookahead** (tool output, 48 tokens, same RAM):
+
+| Setting | Top-2 refined | SSD MB/token (decode only) |
+|---|---:|---:|
+| LRU, no lookahead | 61.0% | 115.2 (16.9) |
+| forecast 96, no lookahead | 67.0% | 104.8 (16.2) |
+| LRU + lookahead (default) | 77.5% | 116.4 (18.8) |
+| forecast 96 + lookahead | 82.4% | 107.5 (18.5) |
+| gate mass + lookahead | 77.6% | **92.3** (22.1) |
+| LRU + lookahead, 35 MB/token budget | **84.7%** | 119.4 (21.1) |
+
+Forecast adds about 5–6 points of refined share over its baseline, with or without lookahead,
+and reads less in total. Lookahead does more than forecast. Gate mass matches LRU's share here and
+reads 21% less, though on perplexity it was worse than LRU (APRO section above). A higher budget
+buys more share for more reads. Per-session isolation: forecasts are tracked per session
+(`Session::mass`), but protection is per expert record, so a record two agents forecast is kept
+once; there is no per-session RAM quota.
+
+**Crash fix found along the way:** exact prefill sorted experts by whether their planes were in
+RAM while reads were still landing, so a key could change mid-sort and Rust's sort panicked
+(two bench runs died this way). The key is now read once per expert (`sort_by_cached_key`).
+
+**Power budget:** hysteresis (`--ssd-temp-hysteresis`, default 2 °C) is covered by a unit test
+(readings hovering within 2 °C of the peak change the scale 0 times with it, 5 times without).
+Joules per token comes from Linux RAPL counters when they exist; the VM has none, so energy per
+task is still unmeasured.
 
 ## Backlog cache and memory items (December 22)
 

@@ -26,6 +26,10 @@ pub struct PowerCfg {
     pub temp_hard: f32,
     /// Smallest multiplier from heat (0: no refinement reads at or above `temp_hard`).
     pub min_scale: f64,
+    /// Hysteresis in °C: once the drive has been hot, it must cool this far below a reading
+    /// before the budget rises again, so a temperature hovering at a threshold does not make the
+    /// budget oscillate. 0: none.
+    pub hysteresis_c: f32,
 }
 
 impl Default for PowerCfg {
@@ -35,6 +39,7 @@ impl Default for PowerCfg {
             temp_soft: 65.0,
             temp_hard: 75.0,
             min_scale: 0.0,
+            hysteresis_c: 2.0,
         }
     }
 }
@@ -171,33 +176,86 @@ pub struct Governor {
     pub last: (PowerReading, f64),
     /// Readings taken.
     pub reads: u64,
+    /// Temperature the scale follows: rises with readings at once, falls only after the drive
+    /// cools by `hysteresis_c`.
+    t_eff: Option<f32>,
+    /// Times the scale changed between readings.
+    pub changes: u64,
 }
 
 impl Governor {
     /// A governor for `base` bytes per token that reads the machine every `every` tokens.
     pub fn new(cfg: PowerCfg, base: usize, every: u64) -> Self {
-        let r = read();
-        let s = scale(&r, &cfg);
-        Self {
+        let mut g = Self {
             cfg,
             base,
             every: every.max(1),
             seen: 0,
-            last: (r, s),
-            reads: 1,
+            last: (PowerReading::default(), 1.0),
+            reads: 0,
+            t_eff: None,
+            changes: 0,
+        };
+        g.observe(read());
+        g
+    }
+
+    /// Take one reading (from [`read`], or given, for tests) and update the scale.
+    pub fn observe(&mut self, mut r: PowerReading) {
+        if let Some(t) = r.ssd_temp_c {
+            let h = self.cfg.hysteresis_c.max(0.0);
+            let e = match self.t_eff {
+                Some(e) if t < e && t > e - h => e,
+                Some(e) if t <= e - h => t + h,
+                _ => t,
+            };
+            self.t_eff = Some(e);
+            r.ssd_temp_c = Some(e);
         }
+        let s = scale(&r, &self.cfg);
+        if self.reads > 0 && (s - self.last.1).abs() > 1e-9 {
+            self.changes += 1;
+        }
+        self.last = (r, s);
+        self.reads += 1;
     }
     /// Count `tokens` more tokens and return the budget to use now.
     pub fn budget(&mut self, tokens: u64) -> usize {
         self.seen += tokens;
         if self.seen >= self.every {
             self.seen = 0;
-            let r = read();
-            self.last = (r, scale(&r, &self.cfg));
-            self.reads += 1;
+            self.observe(read());
         }
         (self.base as f64 * self.last.1) as usize
     }
+}
+
+/// Energy used by the CPU packages so far, in joules (Linux RAPL powercap counters, Intel and
+/// AMD). None where the counters are missing or unreadable (most VMs, Windows for now).
+/// Counters wrap; compare two readings only over short runs.
+pub fn energy_j() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut total = 0u64;
+        let mut found = false;
+        for e in std::fs::read_dir("/sys/class/powercap").ok()?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            // top-level packages only (intel-rapl:0), not their sub-zones (intel-rapl:0:0)
+            if !name.contains("rapl:") || name.matches(':').count() != 1 {
+                continue;
+            }
+            if let Some(v) = std::fs::read_to_string(e.path().join("energy_uj"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                total += v;
+                found = true;
+            }
+        }
+        found.then_some(total as f64 / 1e6)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 #[cfg(test)]
@@ -222,6 +280,43 @@ mod tests {
             ..c
         };
         assert!((scale(&r(None, Some(80.0)), &floor) - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hysteresis_keeps_the_scale_from_oscillating() {
+        let mut g = Governor::new(PowerCfg::default(), 1000, 1);
+        let at = |t| PowerReading {
+            on_battery: None,
+            ssd_temp_c: Some(t),
+        };
+        g.observe(at(70.0));
+        let hot = g.last.1;
+        assert!((hot - 0.5).abs() < 1e-9);
+        let c0 = g.changes;
+        // hovering within 2 °C below the peak: no change
+        for t in [69.0, 70.0, 68.5, 69.5, 68.2] {
+            g.observe(at(t));
+        }
+        assert_eq!(g.changes, c0);
+        assert_eq!(g.last.1, hot);
+        // cooling past the band raises the budget again
+        g.observe(at(60.0));
+        assert!(g.last.1 > hot);
+        // without hysteresis the same readings change the scale every time
+        let mut n = Governor::new(
+            PowerCfg {
+                hysteresis_c: 0.0,
+                ..PowerCfg::default()
+            },
+            1000,
+            1,
+        );
+        n.observe(at(70.0));
+        let c = n.changes;
+        for t in [69.0, 70.0, 68.5, 69.5, 68.2] {
+            n.observe(at(t));
+        }
+        assert_eq!(n.changes, c + 5);
     }
 
     #[test]

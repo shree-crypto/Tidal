@@ -1,0 +1,182 @@
+{
+ "source": "chat templates from the models' Hugging Face repositories (Apache-2.0); expected prompts rendered with transformers 5.27.1 apply_chat_template(add_generation_prompt=True)",
+ "templates": {
+  "Qwen_Qwen3-30B-A3B": {
+   "template": "{%- if tools %}\n    {{- '<|im_start|>system\\n' }}\n    {%- if messages[0].role == 'system' %}\n        {{- messages[0].content + '\\n\\n' }}\n    {%- endif %}\n    {{- \"# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\" }}\n    {%- for tool in tools %}\n        {{- \"\\n\" }}\n        {{- tool | tojson }}\n    {%- endfor %}\n    {{- \"\\n</tools>\\n\\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\\n<tool_call>\\n{\\\"name\\\": <function-name>, \\\"arguments\\\": <args-json-object>}\\n</tool_call><|im_end|>\\n\" }}\n{%- else %}\n    {%- if messages[0].role == 'system' %}\n        {{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}\n    {%- endif %}\n{%- endif %}\n{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}\n{%- for message in messages[::-1] %}\n    {%- set index = (messages|length - 1) - loop.index0 %}\n    {%- if ns.multi_step_tool and message.role == \"user\" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}\n        {%- set ns.multi_step_tool = false %}\n        {%- set ns.last_query_index = index %}\n    {%- endif %}\n{%- endfor %}\n{%- for message in messages %}\n    {%- if message.content is string %}\n        {%- set content = message.content %}\n    {%- else %}\n        {%- set content = '' %}\n    {%- endif %}\n    {%- if (message.role == \"user\") or (message.role == \"system\" and not loop.first) %}\n        {{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}\n    {%- elif message.role == \"assistant\" %}\n        {%- set reasoning_content = '' %}\n        {%- if message.reasoning_content is string %}\n            {%- set reasoning_content = message.reasoning_content %}\n        {%- else %}\n            {%- if '</think>' in content %}\n                {%- set reasoning_content = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}\n                {%- set content = content.split('</think>')[-1].lstrip('\\n') %}\n            {%- endif %}\n        {%- endif %}\n        {%- if loop.index0 > ns.last_query_index %}\n            {%- if loop.last or (not loop.last and reasoning_content) %}\n                {{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}\n            {%- else %}\n                {{- '<|im_start|>' + message.role + '\\n' + content }}\n            {%- endif %}\n        {%- else %}\n            {{- '<|im_start|>' + message.role + '\\n' + content }}\n        {%- endif %}\n        {%- if message.tool_calls %}\n            {%- for tool_call in message.tool_calls %}\n                {%- if (loop.first and content) or (not loop.first) %}\n                    {{- '\\n' }}\n                {%- endif %}\n                {%- if tool_call.function %}\n                    {%- set tool_call = tool_call.function %}\n                {%- endif %}\n                {{- '<tool_call>\\n{\"name\": \"' }}\n                {{- tool_call.name }}\n                {{- '\", \"arguments\": ' }}\n                {%- if tool_call.arguments is string %}\n                    {{- tool_call.arguments }}\n                {%- else %}\n                    {{- tool_call.arguments | tojson }}\n                {%- endif %}\n                {{- '}\\n</tool_call>' }}\n            {%- endfor %}\n        {%- endif %}\n        {{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"tool\" %}\n        {%- if loop.first or (messages[loop.index0 - 1].role != \"tool\") %}\n            {{- '<|im_start|>user' }}\n        {%- endif %}\n        {{- '\\n<tool_response>\\n' }}\n        {{- content }}\n        {{- '\\n</tool_response>' }}\n        {%- if loop.last or (messages[loop.index0 + 1].role != \"tool\") %}\n            {{- '<|im_end|>\\n' }}\n        {%- endif %}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}",
+   "bos_token": "",
+   "eos_token": "<|im_end|>"
+  },
+  "allenai_OLMoE-1B-7B-0125-Instruct": {
+   "template": "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'system' %}{{ '<|system|>\n' + message['content'] + '\n' }}{% elif message['role'] == 'user' %}{{ '<|user|>\n' + message['content'] + '\n' }}{% elif message['role'] == 'assistant' %}{% if not loop.last %}{{ '<|assistant|>\n'  + message['content'] + eos_token + '\n' }}{% else %}{{ '<|assistant|>\n'  + message['content'] + eos_token }}{% endif %}{% endif %}{% if loop.last and add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}{% endfor %}",
+   "bos_token": "|||IP_ADDRESS|||",
+   "eos_token": "|||IP_ADDRESS|||"
+  },
+  "mistralai_Mixtral-8x7B-Instruct-v0.1": {
+   "template": "{#- Default system message if no system prompt is passed. #}\n{%- set default_system_message = '' %}\n\n{#- Begin of sequence token. #}\n{{- bos_token }}\n\n\n{#- Reject an empty conversation, as the tokenizer does. #}\n{%- if messages | length == 0 %}\n    {{- raise_exception('Conversation must have at least one message') }}\n{%- endif %}\n\n{#- A single message must be a user or system message, as the tokenizer requires. #}\n{%- if messages | length == 1 and messages[0]['role'] not in ['user', 'system', 'developer'] %}\n    {{- raise_exception('Conversation must start with a user message or system message') }}\n{%- endif %}\n\n{#- Handle system prompt if it exists. #}\n{#- Extract all system messages and merge into system prompt. #}\n{%- set ns_sys = namespace(system_parts=[], text_parts=[], previous_role='') %}\n{%- for message in messages %}\n    {%- if message['role'] in ['system', 'developer'] %}\n        {%- if ns_sys.previous_role in ['assistant', 'tool'] %}\n            {{- raise_exception('Unexpected role \\'system\\' after role \\'' ~ ns_sys.previous_role ~ '\\'') }}\n        {%- endif %}\n        {%- if message['content'] is string %}\n            {%- set ns_sys.system_parts = ns_sys.system_parts + ([message['content']] if message['content'] else []) %}\n        {%- elif message['content'] %}\n            {%- set ns_sys.text_parts = [] %}\n            {%- for block in message['content'] %}\n                {%- if block['type'] != 'text' %}\n                    {{- raise_exception('Only text chunks are supported in system message content.') }}\n                {%- endif %}\n                {%- set ns_sys.text_parts = ns_sys.text_parts + ([block['text']] if block['text'] else []) %}\n            {%- endfor %}\n            {#- Like the tokenizer: join the non-empty text chunks. #}\n            {%- set ns_sys.system_parts = ns_sys.system_parts + [ns_sys.text_parts | join('\\n\\n')] %}\n        {%- endif %}\n    {%- endif %}\n    {%- set ns_sys.previous_role = message['role'] %}\n{%- endfor %}\n{%- if ns_sys.system_parts | length > 0 %}\n    {%- set system_message = ns_sys.system_parts | join('\\n\\n') %}\n{%- else %}\n    {%- set system_message = default_system_message %}\n{%- endif %}\n{%- set loop_messages = messages %}\n\n{#- Aggregate consecutive messages with the same role except system and tool. #}\n{#- A sentinel message is appended so the last group gets flushed inside the loop. #}\n{%- set ns_agg = namespace(messages=[], current_group=[], current_role=none) %}\n{%- for message in loop_messages + [{'role': '__sentinel__'}] %}\n    {#- Read the developer role as system, as the tokenizer does. #}\n    {%- set message = {'role': 'system', 'content': message['content']} if message['role'] == 'developer' else message %}\n    {%- if message['role'] != ns_agg.current_role or message['role'] == 'system' or message['role'] == 'tool' %}\n        {%- if ns_agg.current_role == 'tool' %}\n            {%- set ns_agg.messages = ns_agg.messages + ns_agg.current_group %}\n        {%- elif ns_agg.current_role is not none %}\n            {%- set ns_c = namespace(text_parts=[], chunks=[], has_non_text=false, tool_calls=[]) %}\n            {%- for msg in ns_agg.current_group %}\n                {%- if msg['content'] is string %}\n                    {%- set ns_c.text_parts = ns_c.text_parts + ([msg['content']] if msg['content'] else []) %}\n                {%- elif msg['content'] is not none %}\n                    {%- for block in msg['content'] %}\n                        {%- if block['type'] == 'text' %}\n                            {%- set ns_c.text_parts = ns_c.text_parts + ([block['text']] if block['text'] else []) %}\n                        {%- else %}\n                            {%- if ns_c.text_parts | length > 0 %}\n                                {%- set ns_c.chunks = ns_c.chunks + [{'type': 'text', 'text': ns_c.text_parts | join('\\n\\n')}] %}\n                                {%- set ns_c.text_parts = [] %}\n                            {%- endif %}\n                            {%- set ns_c.chunks = ns_c.chunks + [block] %}\n                            {%- set ns_c.has_non_text = true %}\n                        {%- endif %}\n                    {%- endfor %}\n                {%- endif %}\n                {%- if msg['tool_calls'] is defined and msg['tool_calls'] is not none %}\n                    {%- set ns_c.tool_calls = ns_c.tool_calls + msg['tool_calls'] | list %}\n                {%- endif %}\n            {%- endfor %}\n            {%- if ns_c.has_non_text %}\n                {%- if ns_c.text_parts | length > 0 %}\n                    {%- set ns_c.chunks = ns_c.chunks + [{'type': 'text', 'text': ns_c.text_parts | join('\\n\\n')}] %}\n                {%- endif %}\n                {%- set merged_content = ns_c.chunks %}\n            {%- else %}\n                {%- set merged_content = ns_c.text_parts | join('\\n\\n') %}\n            {%- endif %}\n            {%- if ns_c.tool_calls | length > 0 %}\n                {%- set ns_agg.messages = ns_agg.messages + [{'role': ns_agg.current_role, 'content': merged_content, 'tool_calls': ns_c.tool_calls}] %}\n            {%- else %}\n                {%- set ns_agg.messages = ns_agg.messages + [{'role': ns_agg.current_role, 'content': merged_content}] %}\n            {%- endif %}\n        {%- endif %}\n        {%- if message['role'] != '__sentinel__' %}\n            {%- set ns_agg.current_group = [message] %}\n            {%- set ns_agg.current_role = message['role'] %}\n        {%- endif %}\n    {%- else %}\n        {%- set ns_agg.current_group = ns_agg.current_group + [message] %}\n    {%- endif %}\n{%- endfor %}\n{%- set loop_messages = ns_agg.messages %}\n{#- System messages split user messages but are rendered with the system prompt. #}\n{%- set loop_messages = loop_messages | rejectattr('role', 'equalto', 'system') | list %}\n{#- A conversation with only system messages or starting with an assistant message gets an empty user message first. #}\n{%- if loop_messages | length == 0 or loop_messages[0]['role'] == 'assistant' %}\n    {%- set loop_messages = [{'role': 'user', 'content': ''}] + loop_messages %}\n{%- endif %}\n\n{#- Validates message ordering. #}\n{%- if loop_messages | length > 0 and loop_messages[0]['role'] != 'user' %}\n    {{- raise_exception('Conversation must start with a user message, got ' ~ loop_messages[0]['role'] ~ '.') }}\n{%- endif %}\n{%- set ns_order = namespace(previous_role=none) %}\n{%- for message in loop_messages %}\n    {%- set current_role = message['role'] %}\n    {%- if ns_order.previous_role is not none %}\n        {%- if ns_order.previous_role == 'user' %}\n            {%- if current_role not in ['assistant', 'user'] %}\n                {{- raise_exception('Unexpected role \\'' ~ current_role ~ '\\' after role \\'' ~ ns_order.previous_role ~ '\\'') }}\n            {%- endif %}\n        {%- elif ns_order.previous_role == 'assistant' %}\n            {%- if current_role not in ['assistant', 'user'] %}\n                {{- raise_exception('Unexpected role \\'' ~ current_role ~ '\\' after role \\'' ~ ns_order.previous_role ~ '\\'') }}\n            {%- endif %}\n        {%- endif %}\n    {%- endif %}\n    {%- set ns_order.previous_role = current_role %}\n{%- endfor %}\n\n{#- Handle conversation messages. #}\n{%- for message in loop_messages %}\n    {#- User messages supports text content. #}\n    {%- if message['role'] == 'user' %}\n        {{- ' [INST] ' }}\n        {%- if loop.index0 == 0 and system_message != '' %}\n            {{- system_message ~ '\\n\\n' }}\n        {%- endif %}\n        {%- if message['content'] is string %}\n            {{- message['content']}}\n        {%- elif message['content'] | length > 0 %}\n            {%- for block in  message['content'] %}\n                {%- if block['type'] == 'text' %}\n                    {{- block['text'] }}\n                {%- else %}\n                    {{- raise_exception('Only text chunks are supported in user message content.') }}\n                {%- endif %}\n            {%- endfor %}\n        {%- else %}\n            {{- raise_exception('User message must have a string or a list of chunks in content') }}\n        {%- endif %}\n        {{- ' [/INST]' }}\n        {%- if loop.index < loop.length and loop_messages[loop.index]['role'] == 'assistant' %}\n            {{- \" \" }}\n        {%- endif %}\n\n    {#- Assistant messages supports text content or text chunks. #}\n    {%- elif message['role'] == 'assistant' %}\n        {%- generation -%}\n        {%- if message['content'] is string and message['content'] != '' %}\n            {{- message['content'] }}\n        {%- elif message['content'] | length > 0 %}\n            {%- for block in message['content'] %}\n                {%- if block['type'] == 'text' %}\n                    {{- block['text'] }}\n                {%- else %}\n                    {{- raise_exception('Only text chunks are supported in assistant message contents.') }}\n                {%- endif %}\n            {%- endfor %}\n            {#- End of sequence token for each assistant messages. #}\n        {%- else %}\n            {{- raise_exception('Assistant message content must be non-empty.') }}\n        {%- endif %}\n        {{- eos_token}}\n        {%- endgeneration -%}\n\n\n    {#- Raise exception for unsupported roles. #}\n    {%- else %}\n        {{- raise_exception('Only user and assistant roles are supported, got ' ~ message['role'] ~ '.') }}\n    {%- endif %}\n{%- endfor %}\n",
+   "bos_token": "<s>",
+   "eos_token": "</s>"
+  }
+ },
+ "cases": [
+  {
+   "dir": "Qwen_Qwen3-30B-A3B",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi there"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello! How can I help?"
+    },
+    {
+     "role": "user",
+     "content": "Name a river in Sikkim."
+    }
+   ],
+   "tools": null,
+   "kwargs": {},
+   "expected": "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nName a river in Sikkim.<|im_end|>\n<|im_start|>assistant\n"
+  },
+  {
+   "dir": "Qwen_Qwen3-30B-A3B",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Gangtok?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Gangtok\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "12C, rain"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city <today>",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "kwargs": {},
+   "expected": "<|im_start|>system\nYou are helpful.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city <today>\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Gangtok?<|im_end|>\n<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Gangtok\"}}\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n12C, rain\n</tool_response><|im_end|>\n<|im_start|>assistant\n"
+  },
+  {
+   "dir": "Qwen_Qwen3-30B-A3B",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi there"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello! How can I help?"
+    },
+    {
+     "role": "user",
+     "content": "Name a river in Sikkim."
+    }
+   ],
+   "tools": null,
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "expected": "<|im_start|>user\nHi there<|im_end|>\n<|im_start|>assistant\nHello! How can I help?<|im_end|>\n<|im_start|>user\nName a river in Sikkim.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "dir": "mistralai_Mixtral-8x7B-Instruct-v0.1",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi there"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello! How can I help?"
+    },
+    {
+     "role": "user",
+     "content": "Name a river in Sikkim."
+    }
+   ],
+   "tools": null,
+   "kwargs": {},
+   "expected": "<s> [INST] Hi there [/INST] Hello! How can I help?</s> [INST] Name a river in Sikkim. [/INST]"
+  },
+  {
+   "dir": "allenai_OLMoE-1B-7B-0125-Instruct",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi there"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello! How can I help?"
+    },
+    {
+     "role": "user",
+     "content": "Name a river in Sikkim."
+    }
+   ],
+   "tools": null,
+   "kwargs": {},
+   "expected": "|||IP_ADDRESS|||<|user|>\nHi there\n<|assistant|>\nHello! How can I help?|||IP_ADDRESS|||\n<|user|>\nName a river in Sikkim.\n<|assistant|>\n"
+  },
+  {
+   "dir": "allenai_OLMoE-1B-7B-0125-Instruct",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi there"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello! How can I help?"
+    },
+    {
+     "role": "user",
+     "content": "Name a river in Sikkim."
+    }
+   ],
+   "tools": null,
+   "kwargs": {},
+   "expected": "|||IP_ADDRESS|||<|system|>\nBe brief.\n<|user|>\nHi there\n<|assistant|>\nHello! How can I help?|||IP_ADDRESS|||\n<|user|>\nName a river in Sikkim.\n<|assistant|>\n"
+  }
+ ]
+}

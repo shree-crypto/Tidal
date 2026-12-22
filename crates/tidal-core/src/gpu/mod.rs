@@ -18,12 +18,8 @@ const SHADER: &str = include_str!("nested.wgsl");
 /// Uniform slots are this far apart (WebGPU's minimum uniform offset alignment).
 const PARAM_STRIDE: u64 = 256;
 
-/// One expert to run in a layer: its id, how many tokens, and its low planes if refined.
-pub struct Job<'a> {
-    pub expert: usize,
-    pub tokens: usize,
-    pub low: Option<&'a [u8]>,
-}
+use crate::experts_gpu::ExpertGpu;
+pub use crate::experts_gpu::{Job, Shape};
 
 struct LowSlots {
     /// (layer * experts + expert) -> (slot, last use)
@@ -33,19 +29,6 @@ struct LowSlots {
 }
 
 /// Geometry of the expert matrices, in bytes unless noted.
-#[derive(Clone, Copy)]
-pub struct Shape {
-    pub layers: usize,
-    pub experts: usize,
-    pub hidden: usize,
-    pub inter: usize,
-    pub base_rec: usize,
-    pub low_payload: usize,
-    /// byte offsets of gate, up, down inside one expert's base record and low record
-    pub eoff_base: [usize; 3],
-    pub eoff_low: [usize; 3],
-}
-
 pub struct GpuExperts {
     pub info: String,
     device: wgpu::Device,
@@ -264,7 +247,7 @@ impl GpuExperts {
 
     /// Run the experts of layer `l`. `x` holds, per job and in job order, that job's token rows
     /// ([tokens, hidden] each, concatenated). Returns each job's output rows the same way.
-    pub fn run_layer(&self, l: usize, jobs: &[Job], x: &[f32]) -> Result<Vec<f32>> {
+    fn run_layer_impl(&self, l: usize, jobs: &[Job], x: &[f32]) -> Result<Vec<f32>> {
         let sh = self.shape;
         let (h, inter) = (sh.hidden, sh.inter);
         let total: usize = jobs.iter().map(|j| j.tokens).sum();
@@ -455,6 +438,18 @@ impl GpuExperts {
     }
 }
 
+impl ExpertGpu for GpuExperts {
+    fn info(&self) -> &str {
+        &self.info
+    }
+    fn run_layer(&self, l: usize, jobs: &[Job], x: &[f32]) -> Result<Vec<f32>> {
+        self.run_layer_impl(l, jobs, x)
+    }
+    fn uploads(&self) -> u64 {
+        self.slot_misses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Per-call buffers kept between calls: input rows, activations, output, readback, parameters.
 struct Scratch {
     cap: [u64; 4],
@@ -596,16 +591,19 @@ mod tests {
                 Job {
                     expert: 0,
                     tokens: 2,
+                    base: &base[(l * experts + 0) * base_rec..(l * experts + 0 + 1) * base_rec],
                     low: Some(&lows[l][0]),
                 },
                 Job {
                     expert: 2,
                     tokens: 1,
+                    base: &base[(l * experts + 2) * base_rec..(l * experts + 2 + 1) * base_rec],
                     low: None,
                 },
                 Job {
                     expert: 1,
                     tokens: 1,
+                    base: &base[(l * experts + 1) * base_rec..(l * experts + 1 + 1) * base_rec],
                     low: Some(&lows[l][1]),
                 },
             ];

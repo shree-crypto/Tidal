@@ -1,4 +1,9 @@
-<h1 align="center">Tidal</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img alt="Tidal" src="assets/logo.svg" width="300">
+  </picture>
+</h1>
 
 <p align="center">
   <b>Run mixture-of-experts LLMs on a machine with less RAM than the model, without stalling on the SSD.</b>
@@ -65,9 +70,21 @@ higher perplexity, and gives **18% lower perplexity than Q2_K** at about 70% of 
 (23.9 vs 16.1 tok/s for one agent; 37.8 vs 27.3 tok/s total for 4 batched agents). If your model
 fits, use llama.cpp. [docs/DESIGN.md](docs/DESIGN.md) explains where the gap comes from.
 
+## Download
+
+[Latest build](https://github.com/shree-crypto/Tidal/releases/tag/latest-build): Windows and Linux
+programs built by GitHub from every change to `main`, so you don't need Rust or a compiler.
+
+- `tidal-pc-kit-windows.zip`: `tidal.exe` with the [PC kit](tools/laptop-kit), a one-command benchmark.
+- `tidal-windows-x86_64.exe`, `tidal-linux-x86_64`: only the program. On Linux, run `chmod +x` on it
+  and install `libvulkan1`.
+
+`tidal --version` tells builds apart: `0.1.0-dev.80+1a2b3c4` is the 80th commit on `main`, `1a2b3c4`,
+on the way to 0.1.0. The programs are unsigned, so Windows may warn before running them.
+
 ## Quick start
 
-You need:
+To build it yourself, you need:
 
 - Rust 1.89 or newer ([rustup](https://rustup.rs)).
 - A C compiler, because the vendored ggml kernels are compiled at build time: gcc or clang on
@@ -102,7 +119,10 @@ Other commands:
 | `tidal profile` | score every expert's base-plane error into `profile.bin` (after PagedMoE) |
 | `tidal run` | generate text for one prompt |
 | `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
+| `tidal serve` | local HTTP server: llama.cpp-style `/completion` and OpenAI-style `/v1/chat/completions`, streaming; see [docs/SERVER.md](docs/SERVER.md) |
 | `tidal ppl` | perplexity on a text file through the real decode path |
+| `tidal tasks` | tool-call tasks: 2-bit, 4-bit and selective escalation on failed checks (`tools/tasks/score.py` scores them) |
+| `tidal gen` | greedy completions of a prompt file with timings, for task benchmarks |
 | `tidal logits` | dump logits for parity checks |
 | `tidal info`, `tidal devices` | pack details, accelerator plugins |
 | `tidal help` | every option |
@@ -118,13 +138,16 @@ TIDAL_NO_SIMD=1 cargo test --release --workspace   # same tests on the portable 
 cargo doc --no-deps -p tidal-core --open   # API docs for the library
 ```
 
-- **Linux and Windows (MSVC):** CI builds and tests both on every push. The release binaries are
-  built the same way. Nobody has measured Tidal on a Windows machine yet.
+- **Linux and Windows (MSVC):** CI builds and tests both on every push. The downloads
+  are built the same way, and tidal.exe is started on a clean Windows machine before it is
+  published. Nobody has measured Tidal on a Windows machine yet.
 - **Windows from Linux:** `.cargo/config.toml` sets the MinGW linker, so
   `cargo build --release --target x86_64-pc-windows-gnu` works once `x86_64-w64-mingw32-gcc` and
   that Rust target are installed.
-- **GPU (Windows and Linux; macOS untested):** `cargo build --release -p tidal-cli --features gpu`, then
-  `--gpu on`. Release binaries include it. Checked on a software Vulkan driver only.
+- **GPU:** `cargo build --release -p tidal-cli --features vulkan` (llama.cpp's ggml Vulkan code;
+  needs the Vulkan headers), `--features cuda` (CUDA toolkit), or `--features gpu` (Tidal's own
+  wgpu shaders, no SDK), then `--gpu on`. Release binaries include Vulkan and wgpu. Checked on a
+  software Vulkan driver only.
 - **Optional features (Linux only, untested on real hardware):** `--features pjrt` for TPU and
   Trainium/Inferentia through PJRT plugins, `--features hf3fs` for DeepSeek 3FS reads. Build them
   with `cargo build --release -p tidal-cli --features pjrt,hf3fs`.
@@ -184,12 +207,15 @@ Tidal is a research prototype (v0.1, December 2026). Be aware that:
 
 - All results come from one cloud VM. No laptop NVMe or Windows measurements yet; the Windows
   build compiles and passes its tests in CI.
-- Tested models: OLMoE-1B-7B, and a tiny random Qwen3-MoE (40 of 40 positions match
-  transformers). Mixtral is implemented but untested. No model larger than 7B has been run yet.
+- Tested models: OLMoE-1B-7B, a tiny random Qwen3-MoE (40 of 40 positions match
+  transformers), and Mixtral on a tiny random checkpoint (40 of 40) and two small trained ones
+  (92–98% of positions, the misses mostly near-ties; see
+  [docs/RESULTS.md](docs/RESULTS.md#parity-with-hugging-face-transformers)). Mixtral-8x7B itself and
+  any model larger than 7B have not been run yet.
 - Quality is measured as perplexity only, not yet on task benchmarks.
-- GPU (`--features gpu`, then `--gpu on`): experts run on any Vulkan, DirectX 12 or Metal GPU. It
-  matches the CPU on OLMoE but has only run on a software Vulkan driver, so its speed on a real GPU
-  is unknown. There is no NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has both. The TPU
+- GPU (`--features vulkan`, `cuda` or `gpu`, then `--gpu on`): experts run on llama.cpp's Vulkan
+  or CUDA code, or on Tidal's wgpu shaders. Both match the CPU on OLMoE but have only run on a
+  software Vulkan driver, so speed on a real GPU is unknown; CUDA has only been compiled. There is no NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has both. The TPU
   and Trainium/Inferentia path (`--features pjrt`) and the DeepSeek 3FS reader
   (`--features hf3fs`) build in CI on Linux but have never run on that hardware.
 - Model requirements: hidden size and expert size are multiples of 64, head size a multiple of 32,
@@ -222,6 +248,10 @@ listed in [NOTICE](NOTICE):
 - `vendor/3fs`: the [DeepSeek 3FS](https://github.com/deepseek-ai/3FS) USRBIO header, MIT.
 - Shared-prefix KV blocks follow [vLLM](https://github.com/vllm-project/vllm)'s design,
   Apache-2.0.
+- `tidal serve` speaks [llama.cpp](https://github.com/ggml-org/llama.cpp)'s server format for
+  `/completion` and `/health` and OpenAI's chat completions format, and renders chat templates
+  as Hugging Face transformers does, with [minijinja](https://github.com/mitsuhiko/minijinja)
+  (Apache-2.0). APIs only; no code is copied.
 
 ## Contributing
 

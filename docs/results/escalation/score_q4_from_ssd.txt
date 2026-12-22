@@ -1,0 +1,25 @@
+seconds modeled from docs/results/escalation/cost_q4_from_ssd.json {'q2_prefill': 0.037451758028725315, 'q2_decode': 0.07454384975661375, 'q4_prefill': 0.05259062469299821, 'q4_decode': 0.18174790496296295}
+160 tasks
+policy            correct  undetected  abstain  secs   4-bit tokens  correct/min
+always-2bit          95.0        65.0      0.0    452             0        12.60
+always-4bit         128.0        32.0      0.0    980          7623         7.84
+2bit+checks          95.0        19.0     46.0    452             0        12.60
+rules               129.0        23.0      8.0    756          2382        10.23
+selective           129.0        23.0      8.0    628          2507        12.32
+pod:0.5              94.0        66.0      0.0    459            41        12.30
+pod:0.5+checks       94.0        18.0     48.0    459            41        12.30
+pod:0.9             109.0        51.0      0.0    515           349        12.71
+pod:0.9+checks      109.0        21.0     30.0    515           349        12.71
+random@selective    100.7        18.3     41.0    626          1354         9.65
+
+selective minus other, paired bootstrap 95% interval (tasks):
+  selective-rules:correct            +0  [+0, +0]
+  selective-rules:undetected         +0  [+0, +0]
+  selective-always-4bit:correct      +1  [-7, +9]
+  selective-always-4bit:undetected   -9  [-19, +0]
+  selective-2bit+checks:correct      +34  [+24, +44]
+  selective-2bit+checks:undetected   +4  [+1, +8]
+  selective-always-2bit:correct      +34  [+24, +44]
+  selective-always-2bit:undetected   -42  [-53, -31]
+
+2-bit calls failing a check: 46; selective abstained without regenerating on 1

@@ -1,0 +1,26 @@
+Turn each request into one JSON tool call. Tools: book_table(party_size, restaurant, day, time as HH:MM), send_money(amount, to, note), set_reminder(minutes, text), convert(amount, from, to) with currency codes USD, EUR, INR, GBP, JPY.
+
+Request: Book a table for 3 at Green Leaf on Tuesday at 8:15 pm.
+Call: {"tool": "book_table", "party_size": 3, "restaurant": "Green Leaf", "day": "Tuesday", "time": "20:15"}
+
+Request: Dev already got $70. Send $25 to Anita for coffee.
+Call: {"tool": "send_money", "amount": 25, "to": "Anita", "note": "coffee"}
+
+Request: Remind me to feed the cat in 3 hours.
+Call: {"tool": "set_reminder", "minutes": 180, "text": "feed the cat"}
+
+Request: I had 50 pounds yesterday. How much is 12 pounds in yen?
+Call: {"tool": "convert", "amount": 12, "from": "GBP", "to": "JPY"}
+
+Request: Split the $90 taxi bill evenly between 3 of us and send Leo one share.
+Call: {"tool": "send_money", "amount": 30, "to": "Leo", "note": "taxi"}
+
+Request: Last time we were 5, but this time book a table for 2 at Ocean Bay on Sunday at 13:00.
+Call: {"tool": "book_table", "party_size": 2, "restaurant": "Ocean Bay", "day": "Sunday", "time": "13:00"}
+
+Request: Remind me to stretch in 20 minutes.
+Call: {"tool": "set_reminder", "minutes": 20, "text": "stretch"}
+
+Request: How much is 400 rupees in dollars?
+Call: {"tool": "convert", "amount": 400, "from": "INR", "to": "USD"}
+

@@ -15,9 +15,10 @@ use tidal_core::pack::{pack, pack_with, DType, PackOpts};
 use tidal_core::quant::QuantMethod;
 
 fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
-    a.iter()
-        .zip(b)
-        .all(|(x, y)| (x - y).abs() <= tol * (1.0 + x.abs()))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| (x - y).abs() <= tol * (1.0 + x.abs()))
 }
 
 fn toks() -> Vec<u32> {
@@ -519,6 +520,58 @@ fn hot_experts_are_prefetched_with_leftover_budget() {
 }
 
 #[test]
+fn explicit_prefill_keeps_precision_for_a_single_token_per_session() {
+    let root = temp_dir("explicit-prefill");
+    let out = packed(&root, &Tiny::new(Family::Qwen3Moe), DType::Q8);
+    let model = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let mut a = model.new_session(KvMode::F32);
+    let mut b = model.new_session(KvMode::F32);
+    let opts = RunOpts {
+        decode: Precision::Base,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let actual = model.prefill_batch(&mut [&mut a, &mut b], &[(0, 7), (1, 9)], &opts, false);
+    assert_eq!(model.stats.prefill_tokens.load(Relaxed), 2);
+    assert_eq!(model.stats.decode_tokens.load(Relaxed), 0);
+
+    let mut reference = model.new_session(KvMode::F32);
+    let first = model.forward(&mut reference, &[7], &full(), false);
+    let mut reference = model.new_session(KvMode::F32);
+    let second = model.forward(&mut reference, &[9], &full(), false);
+    assert!(close(&actual[0], &first, 1e-5));
+    assert!(close(&actual[1], &second, 1e-5));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn one_token_after_prefix_reuse_obeys_prefill_policy() {
+    let root = temp_dir("one-token-prefix-tail");
+    let out = packed(&root, &Tiny::new(Family::Qwen3Moe), DType::Q8);
+    let mut model = Model::load(&out, 64 << 20, 2, false).unwrap();
+    model.enable_prefix_cache(KvMode::F32, 8);
+    let boundary = tidal_core::kv::BLOCK;
+    let prompt: Vec<u32> = (0..=boundary as u32).collect();
+    for prefill_full in [true, false] {
+        // Reset the pool between precision regimes.
+        model.enable_prefix_cache(KvMode::F32, 8);
+        let opts = RunOpts {
+            prefill_full,
+            decode: Precision::Base,
+            ..Default::default()
+        };
+        let mut cold = model.new_session(KvMode::F32);
+        let expected = model.prefill(&mut cold, &prompt, &opts, false);
+        let mut warm = model.new_session(KvMode::F32);
+        let reused = model.reuse_prefix(&mut warm, &prompt);
+        assert_eq!(reused, boundary);
+        let got = model.prefill(&mut warm, &prompt[reused..], &opts, false);
+        assert!(close(&got, &expected, 1e-4));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn profile_is_deterministic_and_leaves_outputs_unchanged() {
     let t = Tiny::new(Family::Qwen3Moe);
     let root = temp_dir("profile");
@@ -745,4 +798,28 @@ fn prefill_forecast_keeps_its_heaviest_refinements() {
         assert_eq!(m.store.state(l, e), 2, "forecast record {k} not resident");
     }
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn priority_floor_caps_starvation() {
+    use tidal_core::model::split_shares;
+    let all = [true; 4];
+    // no floor: a zero weight starves
+    let s = split_shares(&[1.0, 0.0, 0.0, 0.0], &all, 0.0);
+    assert_eq!(s, vec![1.0, 0.0, 0.0, 0.0]);
+    // floor 0.5: each starved agent gets half an equal share
+    let s = split_shares(&[1.0, 0.0, 0.0, 0.0], &all, 0.5);
+    assert!((s[1] - 0.125).abs() < 1e-12 && (s[0] - 0.625).abs() < 1e-12);
+    // floor 1: equal shares whatever the weights
+    let s = split_shares(&[9.0, 1.0, 1.0, 1.0], &all, 1.0);
+    assert!(s.iter().all(|x| (x - 0.25).abs() < 1e-12));
+    // inactive sessions get nothing and don't count
+    let s = split_shares(&[1.0, 1.0, 5.0], &[true, true, false], 0.0);
+    assert_eq!(s, vec![0.5, 0.5, 0.0]);
+    // shares of active sessions always sum to 1
+    for f in [0.0, 0.3, 0.7, 1.0] {
+        let s = split_shares(&[0.75, 0.083, 0.083, 0.083], &all, f);
+        assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-9, "floor {f}");
+        assert!(s.iter().all(|&x| x >= f / 4.0 - 1e-12));
+    }
 }
