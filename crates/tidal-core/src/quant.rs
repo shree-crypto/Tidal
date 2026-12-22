@@ -16,6 +16,7 @@
 //! nested 4-bit with both planes in RAM, or ggml blocks (see [`Dense`]). Activations for the
 //! integer kernels are quantised per group of 64 to i8.
 
+use crate::pool::for_chunks;
 use half::f16;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -324,6 +325,7 @@ pub fn quantize_row_q8(w: &[f32], out: &mut [u8]) {
 // ---------------------------------------------------------------- activations
 
 /// A batch of activation vectors quantised to i8 per group of 64.
+#[derive(Default)]
 pub struct Xq {
     /// number of vectors
     pub n: usize,
@@ -336,41 +338,70 @@ pub struct Xq {
     /// sum of the codes of each group; lets the kernels apply a weight group's min as
     /// min * d * sum instead of once per element
     pub sum: Vec<i32>,
+    /// sums of 16 codes, four per group, for ggml's smaller blocks (see [`crate::panel`])
+    pub sum16: Vec<i32>,
 }
 
 impl Xq {
     /// Quantise `n` row-major vectors of length `cols`.
     pub fn new(x: &[f32], n: usize, cols: usize) -> Self {
-        assert_eq!(x.len(), n * cols);
-        assert!(cols.is_multiple_of(G));
-        let groups = n * cols / G;
-        let mut qs = vec![0i8; n * cols];
-        let mut d = vec![0f32; groups];
-        let mut sum = vec![0i32; groups];
-        for g in 0..groups {
-            let v = &x[g * G..(g + 1) * G];
-            let amax = v.iter().fold(0f32, |a, &t| a.max(t.abs()));
-            let dd = amax / 127.0;
-            d[g] = dd;
-            let inv = if dd > 0.0 { 1.0 / dd } else { 0.0 };
-            let mut s = 0i32;
-            for i in 0..G {
-                let q = (v[i] * inv).round().clamp(-127.0, 127.0) as i8;
-                qs[g * G + i] = q;
-                s += q as i32;
-            }
-            sum[g] = s;
-        }
-        Self {
-            n,
-            cols,
-            qs,
-            d,
-            sum,
-        }
+        let mut q = Self::default();
+        q.set(x, n, cols);
+        q
     }
+
+    /// Quantise `n` row-major vectors of length `cols`, reusing this value's buffers.
+    pub fn set(&mut self, x: &[f32], n: usize, cols: usize) {
+        assert_eq!(x.len(), n * cols);
+        self.set_with(n, cols, |i| &x[i * cols..(i + 1) * cols]);
+    }
+
+    /// As [`Xq::set`], for vectors that `row(i)` returns; it is called once for each `i`, in
+    /// parallel when there are several.
+    pub(crate) fn set_with<'a>(
+        &mut self,
+        n: usize,
+        cols: usize,
+        row: impl Fn(usize) -> &'a [f32] + Sync,
+    ) {
+        use crate::pool::{pool, SendPtr};
+        assert!(cols.is_multiple_of(G));
+        let len = n.checked_mul(cols).expect("activation size overflows");
+        (self.n, self.cols) = (n, cols);
+        self.qs.resize(len, 0);
+        self.d.resize(len / G, 0.0);
+        self.sum.resize(len / G, 0);
+        self.sum16.resize(len / 16, 0);
+        let gpr = cols / G;
+        let qs = SendPtr(self.qs.as_mut_ptr());
+        let d = SendPtr(self.d.as_mut_ptr());
+        let sum = SendPtr(self.sum.as_mut_ptr());
+        let sum16 = SendPtr(self.sum16.as_mut_ptr());
+        pool().run(n, |i| {
+            let v = row(i);
+            assert_eq!(v.len(), cols);
+            // SAFETY: vector `i`'s parts of the four buffers, sized above; no other chunk
+            // touches them.
+            let (qs, d, sum, sum16) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(qs.at(i * cols), cols),
+                    std::slice::from_raw_parts_mut(d.at(i * gpr), gpr),
+                    std::slice::from_raw_parts_mut(sum.at(i * gpr), gpr),
+                    std::slice::from_raw_parts_mut(sum16.at(i * gpr * 4), gpr * 4),
+                )
+            };
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() {
+                // SAFETY: CPU features checked; the slices have the lengths the function needs.
+                unsafe { avx2::quantize_act(v, qs, d, sum, sum16) };
+                return;
+            }
+            quantize_act_scalar(v, qs, d, sum, sum16);
+        });
+    }
+
     #[inline]
-    fn row(&self, b: usize) -> (&[i8], &[f32], &[i32]) {
+    pub(crate) fn row(&self, b: usize) -> (&[i8], &[f32], &[i32]) {
         let gpr = self.cols / G;
         (
             &self.qs[b * self.cols..(b + 1) * self.cols],
@@ -380,9 +411,36 @@ impl Xq {
     }
 }
 
+/// Quantise one vector: scale max|x| / 127 per group of 64, codes rounded to nearest (ties to
+/// even, as the SIMD version rounds).
+fn quantize_act_scalar(
+    x: &[f32],
+    qs: &mut [i8],
+    d: &mut [f32],
+    sum: &mut [i32],
+    sum16: &mut [i32],
+) {
+    for (g, v) in x.chunks_exact(G).enumerate() {
+        let amax = v.iter().fold(0f32, |a, &t| a.max(t.abs()));
+        let dd = amax / 127.0;
+        d[g] = dd;
+        let inv = if dd > 0.0 { 1.0 / dd } else { 0.0 };
+        for (k, v) in v.chunks_exact(16).enumerate() {
+            let mut s = 0i32;
+            for (i, t) in v.iter().enumerate() {
+                let q = (t * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+                qs[g * G + k * 16 + i] = q;
+                s += q as i32;
+            }
+            sum16[g * 4 + k] = s;
+        }
+        sum[g] = sum16[g * 4..g * 4 + 4].iter().sum();
+    }
+}
+
 /// True if the AVX2 kernels may run: the CPU has AVX2, FMA and F16C (the `*_rows` kernels
 /// convert f16 with F16C) and `TIDAL_NO_SIMD` is not set.
-fn has_avx2() -> bool {
+pub(crate) fn has_avx2() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
@@ -456,6 +514,13 @@ pub fn has_vnni() -> bool {
 
 /// Name of the kernel set in use, for logs.
 pub fn simd_name() -> &'static str {
+    use crate::panel::Isa;
+    match crate::panel::isa() {
+        Some(Isa::Avx512Vnni) => return "avx512-vnni panels",
+        Some(Isa::AvxVnni) => return "avx-vnni panels",
+        Some(Isa::Avx2) => return "avx2 panels",
+        None => {}
+    }
     if has_vnni() {
         "avx2+fma+avx-vnni"
     } else if has_avx2() {
@@ -536,6 +601,34 @@ fn dot_bf16_scalar(w: &[u16], x: &[f32]) -> f32 {
     s
 }
 
+/// Dot product of two equally long f32 vectors.
+pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: CPU features checked; the slices are equally long.
+        return unsafe { avx2::dot_f32(a, b) };
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use avx2::exp as exp_avx2;
+
+/// `g = silu(g) * u`, with `silu(x) = x / (1 + exp(-x))`.
+pub(crate) fn silu_mul(g: &mut [f32], u: &[f32]) {
+    assert_eq!(g.len(), u.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: CPU features checked; the slices are equally long.
+        unsafe { avx2::silu_mul(g, u) };
+        return;
+    }
+    for (g, u) in g.iter_mut().zip(u) {
+        *g = *g / (1.0 + (-*g).exp()) * u;
+    }
+}
+
 // ---------------------------------------------------------------- AVX2 kernels
 
 /// AVX2 / AVX-VNNI versions of the kernels above.
@@ -559,6 +652,138 @@ mod avx2 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
         _mm_cvtss_f32(s)
+    }
+
+    /// Quantise one activation vector, as [`quantize_act_scalar`]. `x` and `qs` are equally long,
+    /// a multiple of 64; `d` and `sum` hold one entry per 64 values, `sum16` four.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn quantize_act(
+        x: &[f32],
+        qs: &mut [i8],
+        d: &mut [f32],
+        sum: &mut [i32],
+        sum16: &mut [i32],
+    ) {
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        // packs works per 128-bit lane; this puts the eight dwords back in order
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for g in 0..x.len() / G {
+            let v = x.as_ptr().add(g * G);
+            let mut mx = _mm256_setzero_ps();
+            for i in 0..8 {
+                mx = _mm256_max_ps(mx, _mm256_and_ps(_mm256_loadu_ps(v.add(i * 8)), abs));
+            }
+            let m = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+            let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            let dd = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps(m, m, 1))) / 127.0;
+            d[g] = dd;
+            let inv = _mm256_set1_ps(if dd > 0.0 { 1.0 / dd } else { 0.0 });
+            let q =
+                |i: usize| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v.add(i * 8)), inv));
+            for h in 0..2 {
+                let a = _mm256_packs_epi32(q(4 * h), q(4 * h + 1));
+                let b = _mm256_packs_epi32(q(4 * h + 2), q(4 * h + 3));
+                let p = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), order);
+                _mm256_storeu_si256(qs.as_mut_ptr().add(g * G + h * 32) as *mut __m256i, p);
+                // sums of 16 codes: widen by pairs, then by quads, then add up each lane
+                let ones = _mm256_set1_epi16(1);
+                let s = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), p), ones);
+                let s = _mm256_hadd_epi32(s, s);
+                let s = _mm256_hadd_epi32(s, s);
+                sum16[g * 4 + 2 * h] = _mm256_extract_epi32(s, 0);
+                sum16[g * 4 + 2 * h + 1] = _mm256_extract_epi32(s, 4);
+            }
+            sum[g] = sum16[g * 4..g * 4 + 4].iter().sum();
+        }
+    }
+
+    /// exp(x), from ggml's `ggml_v_expf` (vec.h, MIT; after Arm's optimized routines): at most
+    /// 1.45 ulp + 0.5 ulp off, infinity above 88.38, 0 below -103.97.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn exp(x: __m256) -> __m256 {
+        let r = _mm256_set1_ps(f32::from_bits(0x4b40_0000)); // 1.5 * 2^23
+        let z = _mm256_fmadd_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E), r);
+        let n = _mm256_sub_ps(z, r);
+        let b = _mm256_fnmadd_ps(
+            n,
+            _mm256_set1_ps(f32::from_bits(0x35bf_be8e)), // ln 2, low part
+            _mm256_fnmadd_ps(n, _mm256_set1_ps(f32::from_bits(0x3f31_7200)), x),
+        );
+        let e = _mm256_slli_epi32::<23>(_mm256_castps_si256(z));
+        let k = _mm256_castsi256_ps(_mm256_add_epi32(
+            e,
+            _mm256_castps_si256(_mm256_set1_ps(1.0)),
+        ));
+        let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), n);
+        let c = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GT_OQ>(abs, _mm256_set1_ps(126.0)));
+        let u = _mm256_mul_ps(b, b);
+        let p = |v: u32| _mm256_set1_ps(f32::from_bits(v));
+        let j = _mm256_fmadd_ps(
+            _mm256_fmadd_ps(
+                _mm256_fmadd_ps(p(0x3c07_2010), b, p(0x3d2b_9f17)),
+                u,
+                _mm256_fmadd_ps(p(0x3e2a_af33), b, p(0x3eff_fedb)),
+            ),
+            u,
+            _mm256_mul_ps(p(0x3f7f_fff6), b),
+        );
+        if _mm256_movemask_epi8(c) == 0 {
+            return _mm256_fmadd_ps(j, k, k);
+        }
+        let g = _mm256_and_si256(
+            _mm256_castps_si256(_mm256_cmp_ps::<_CMP_LE_OQ>(n, _mm256_setzero_ps())),
+            _mm256_set1_epi32(0x8200_0000u32 as i32),
+        );
+        let s1 = _mm256_castsi256_ps(_mm256_add_epi32(g, _mm256_set1_epi32(0x7f00_0000)));
+        let s2 = _mm256_castsi256_ps(_mm256_sub_epi32(e, g));
+        let d = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GT_OQ>(abs, _mm256_set1_ps(192.0)));
+        _mm256_or_ps(
+            _mm256_and_ps(_mm256_castsi256_ps(d), _mm256_mul_ps(s1, s1)),
+            _mm256_andnot_ps(
+                _mm256_castsi256_ps(d),
+                _mm256_or_ps(
+                    _mm256_and_ps(
+                        _mm256_castsi256_ps(c),
+                        _mm256_mul_ps(_mm256_fmadd_ps(s2, j, s2), s1),
+                    ),
+                    _mm256_andnot_ps(_mm256_castsi256_ps(c), _mm256_fmadd_ps(k, j, k)),
+                ),
+            ),
+        )
+    }
+
+    /// `g = silu(g) * u` for equally long slices.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn silu_mul(g: &mut [f32], u: &[f32]) {
+        let one = _mm256_set1_ps(1.0);
+        let n = g.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            let x = _mm256_loadu_ps(g.as_ptr().add(i));
+            let e = exp(_mm256_sub_ps(_mm256_setzero_ps(), x));
+            let s = _mm256_div_ps(x, _mm256_add_ps(one, e));
+            let y = _mm256_mul_ps(s, _mm256_loadu_ps(u.as_ptr().add(i)));
+            _mm256_storeu_ps(g.as_mut_ptr().add(i), y);
+        }
+        for i in n..g.len() {
+            g[i] = g[i] / (1.0 + (-g[i]).exp()) * u[i];
+        }
+    }
+
+    /// Dot product of two f32 vectors.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+        debug_assert!(a.len() == b.len());
+        let mut s = [_mm256_setzero_ps(); 4];
+        let n = a.len() / 32 * 32;
+        for i in (0..n).step_by(32) {
+            for (k, s) in s.iter_mut().enumerate() {
+                let x = _mm256_loadu_ps(a.as_ptr().add(i + k * 8));
+                *s = _mm256_fmadd_ps(x, _mm256_loadu_ps(b.as_ptr().add(i + k * 8)), *s);
+            }
+        }
+        let t = _mm256_add_ps(_mm256_add_ps(s[0], s[1]), _mm256_add_ps(s[2], s[3]));
+        hsum(t) + a[n..].iter().zip(&b[n..]).map(|(x, y)| x * y).sum::<f32>()
     }
 
     /// Combine a 16-byte high plane and a 16-byte low plane into 4-bit codes q = 4*hi + lo,
@@ -1110,16 +1335,21 @@ pub enum Dense<'a> {
     F32(&'a [f32]),
     /// llama.cpp/ggml blocks, multiplied with ggml's kernels
     Gg(crate::ggml::GgType, &'a [u8]),
+    /// ggml blocks with 16 rows interleaved (see [`crate::panel`])
+    Panel(crate::ggml::GgType, &'a [u8]),
 }
 
 /// True if `w` multiplies int8-quantised activations (an [`Xq`]), so several matrices with the
 /// same input can share one quantisation.
 pub fn dense_uses_xq(w: &Dense) -> bool {
-    matches!(w, Dense::Q4(..) | Dense::Q8(_))
+    matches!(w, Dense::Q4(..) | Dense::Q8(_) | Dense::Panel(..))
 }
 
 /// Rows per parallel work item in the dense matmuls.
 const CH: usize = 16;
+
+/// Multiply-adds below which a dense matmul runs on the calling thread.
+const SERIAL: usize = 1 << 18;
 
 /// Rows `r0..r0 + o.len() / n` of `W . x`, written as a `[rows][n]` tile into `o`.
 fn dense_tile(
@@ -1201,11 +1431,13 @@ fn dense_tile(
                 let wr = &wf[(r0 + i) * cols..(r0 + i + 1) * cols];
                 for b in 0..n {
                     let xb = &x[b * cols..(b + 1) * cols];
-                    o[i * n + b] = wr.iter().zip(xb).map(|(a, c)| a * c).sum();
+                    o[i * n + b] = dot_f32(wr, xb);
                 }
             }
         }
-        Dense::Gg(..) => unreachable!("ggml matrices go through ggml::matmul"),
+        Dense::Gg(..) | Dense::Panel(..) => {
+            unreachable!("ggml matrices go through ggml::matmul or panel::run")
+        }
     }
 }
 
@@ -1247,18 +1479,44 @@ pub fn matmul_dense_xq(
         }
         None => None,
     };
+    if let (Dense::Panel(t, data), Some(xq)) = (w, xq) {
+        let pick: Vec<u32> = (0..n as u32).collect();
+        crate::panel::run(&mut [crate::panel::Job {
+            w: crate::panel::Fmt::Dense(*t, data),
+            rows,
+            x: xq,
+            pick: &pick,
+            out: &mut out[..n * rows],
+        }]);
+        return;
+    }
+    if n * rows * cols <= SERIAL {
+        // a router is smaller than the cost of sharing it out
+        let mut tmp = vec![0f32; if n == 1 { 0 } else { rows * n }];
+        if n == 1 {
+            dense_tile(w, cols, x, xq, 1, 0, &mut out[..rows]);
+            return;
+        }
+        dense_tile(w, cols, x, xq, n, 0, &mut tmp);
+        transpose(&tmp, rows, n, out);
+        return;
+    }
     if n == 1 {
         // [rows][1] is already the output layout: no tile buffer and no transpose
-        out.par_chunks_mut(CH)
-            .enumerate()
-            .for_each(|(c, o)| dense_tile(w, cols, x, xq, 1, c * CH, o));
+        for_chunks(&mut out[..rows], CH, |c, o| {
+            dense_tile(w, cols, x, xq, 1, c * CH, o)
+        });
         return;
     }
     let mut tmp = vec![0f32; rows * n];
-    tmp.par_chunks_mut(CH * n)
-        .enumerate()
-        .for_each(|(c, o)| dense_tile(w, cols, x, xq, n, c * CH, o));
-    // tmp is [rows][n]; transpose to [n][rows]
+    for_chunks(&mut tmp, CH * n, |c, o| {
+        dense_tile(w, cols, x, xq, n, c * CH, o)
+    });
+    transpose(&tmp, rows, n, out);
+}
+
+/// `[rows][n]` to `[n][rows]`.
+fn transpose(tmp: &[f32], rows: usize, n: usize, out: &mut [f32]) {
     for r in 0..rows {
         for b in 0..n {
             out[b * rows + r] = tmp[r * n + b];
@@ -1278,9 +1536,31 @@ pub fn matmul_dense_multi(
     outs: &mut [&mut [f32]],
 ) {
     assert_eq!(ws.len(), outs.len());
+    if ws.iter().all(|(w, _)| matches!(w, Dense::Panel(..))) {
+        let xq = Xq::new(x, n, cols);
+        let pick: Vec<u32> = (0..n as u32).collect();
+        let mut jobs: Vec<_> = ws
+            .iter()
+            .zip(outs.iter_mut())
+            .map(|((w, rows), out)| {
+                let Dense::Panel(t, data) = w else {
+                    unreachable!()
+                };
+                crate::panel::Job {
+                    w: crate::panel::Fmt::Dense(*t, data),
+                    rows: *rows,
+                    x: &xq,
+                    pick: &pick,
+                    out,
+                }
+            })
+            .collect();
+        crate::panel::run(&mut jobs);
+        return;
+    }
     let fused = ws
         .iter()
-        .all(|(w, r)| !matches!(w, Dense::Gg(..)) && r.is_multiple_of(CH));
+        .all(|(w, r)| !matches!(w, Dense::Gg(..) | Dense::Panel(..)) && r.is_multiple_of(CH));
     let share = ws.iter().any(|(w, _)| dense_uses_xq(w));
     let xq = share.then(|| Xq::new(x, n, cols));
     if !fused {
@@ -1305,8 +1585,9 @@ pub fn matmul_dense_multi(
             items.push((i, c * CH, o));
         }
     }
-    items.into_par_iter().for_each(|(i, r0, o)| {
-        let w = &ws[i].0;
+    for_chunks(&mut items, 1, |_, item| {
+        let (i, r0, o) = &mut item[0];
+        let (w, r0) = (&ws[*i].0, *r0);
         dense_tile(
             w,
             cols,
@@ -1356,6 +1637,30 @@ mod tests {
         let srch = (at(s, m, &c) - w[5]).abs();
         // unweighted search clipped it to about 0.02 off; weighted, it stays within 0.004
         assert!(srch < 0.01, "largest weight off by {srch} (min/max: {rtn})");
+    }
+
+    #[test]
+    fn silu_and_activation_codes_match_the_scalar_versions() {
+        // the whole range of exp's three branches, and odd lengths for the tail
+        let x: Vec<f32> = (0..20011).map(|i| (i as f32 - 10000.0) * 0.0125).collect();
+        let u: Vec<f32> = (0..x.len()).map(|i| 1.0 + (i % 7) as f32).collect();
+        let mut g = x.clone();
+        silu_mul(&mut g, &u);
+        for ((g, x), u) in g.iter().zip(&x).zip(&u) {
+            let want = *x as f64 / (1.0 + (-*x as f64).exp()) * *u as f64;
+            assert!(
+                (*g as f64 - want).abs() <= 4e-7 * want.abs() + 1e-35,
+                "x={x}: {g} vs {want}"
+            );
+        }
+        let mut s = 5u64;
+        let mut x: Vec<f32> = (0..5 * G).map(|_| rng(&mut s) * 3.0).collect();
+        x[G..2 * G].fill(0.0);
+        let q = Xq::new(&x, 1, x.len());
+        let (mut qs, mut d) = (vec![0i8; x.len()], vec![0f32; 5]);
+        let (mut sum, mut sum16) = (vec![0; 5], vec![0; 20]);
+        quantize_act_scalar(&x, &mut qs, &mut d, &mut sum, &mut sum16);
+        assert_eq!((q.qs, q.d, q.sum, q.sum16), (qs, d, sum, sum16));
     }
 
     #[test]

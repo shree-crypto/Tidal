@@ -160,7 +160,6 @@ pub fn dequant_row(t: GgType, row: &[u8], out: &mut [f32]) {
 pub fn matmul(t: GgType, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, out: &mut [f32]) {
     #[cfg(feature = "ggml")]
     {
-        use rayon::prelude::*;
         let simd = init();
         let rb = row_bytes(t, cols);
         // checked: a wrapped product would let undersized buffers through to the C kernels
@@ -190,7 +189,7 @@ pub fn matmul(t: GgType, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize
         }
         const CH: usize = 16;
         let mut tmp = vec![0f32; rows * n];
-        tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
+        crate::pool::for_chunks(&mut tmp, CH * n, |c, o| {
             let r0 = c * CH;
             for (i, oi) in o.chunks_mut(n).enumerate() {
                 let wr = w[(r0 + i) * rb..].as_ptr();

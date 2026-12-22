@@ -21,6 +21,8 @@ This project includes or builds on third-party work:
    downloads Shaderc, glslang and SPIRV-Tools (Apache-2.0) and SPIRV-Headers (MIT), pinned in
    vendor/ggml/src/ggml-vulkan/cmake/shaderc/sources.json. MIT text in
    vendor/ggml/LICENSE.
+   The function `exp` in crates/tidal-core/src/quant.rs is a Rust translation of ggml_v_expf
+   (ggml/src/ggml-cpu/vec.h, MIT), itself adapted from Arm Limited's optimized routines (MIT).
 
 3. vLLM (https://github.com/vllm-project/vllm), Apache License 2.0. The shared-prefix KV block
    pool in crates/tidal-core/src/kv.rs (PrefixPool) is a port of the design of
@@ -46,7 +48,10 @@ This project includes or builds on third-party work:
 7. Ideas and techniques taken from published work (no code copied):
    - llama.cpp / ggml (MIT): per-block int8 activation quantization and the sign trick for
      signed-by-signed byte dot products in Tidal's own nested kernels; multi-row SIMD kernels;
-     batched decoding of several sequences in one pass; k-quant style scale search.
+     batched decoding of several sequences in one pass; k-quant style scale search; interleaving
+     the rows of a matrix for the CPU's vector width (ggml's "repack" layouts), splitting the
+     rows of all chosen experts over all threads (mul_mat_id), and worker threads that stay awake
+     between parallel regions, in crates/tidal-core/src/panel.rs and pool.rs.
    - vLLM (Apache-2.0): continuous batching of concurrent requests.
    - Unsloth dynamic quants and llama.cpp importance matrices: choosing quantization scales by
      weighted error rather than min/max (Tidal's --quant search).

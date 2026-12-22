@@ -7,6 +7,8 @@ use crate::config::{ModelConfig, QkNorm, Routing};
 use crate::dio::AlignedBuf;
 use crate::kv::{KvCache, KvMode};
 use crate::pack::{DType, PackMeta};
+use crate::panel;
+use crate::pool::{for_chunks, pool, SendPtr};
 use crate::profile::Profile;
 use crate::quant::{self, Dense, Xq};
 use crate::store::ExpertStore;
@@ -221,8 +223,17 @@ struct PassCtx {
 /// token's chosen experts, 0 = highest weight).
 type ExpertUse = (usize, f32, usize);
 
-/// Where a dense tensor sits in `dense.bin`: (offset, bytes, rows, cols, dtype).
-type DenseRec = (usize, usize, usize, usize, DType);
+/// Where a dense tensor sits in [`Model::dense`].
+#[derive(Clone, Copy)]
+struct DenseRec {
+    off: usize,
+    bytes: usize,
+    rows: usize,
+    cols: usize,
+    dt: DType,
+    /// interleaved for the panel kernels (see [`crate::panel`])
+    panel: bool,
+}
 
 /// A loaded pack: dense weights in RAM, experts through the [`ExpertStore`].
 pub struct Model {
@@ -231,12 +242,14 @@ pub struct Model {
     /// Pack metadata from `tidal.json`.
     pub meta: PackMeta,
     dense: AlignedBuf,
+    dense_bytes: usize,
     /// Expert planes: base in RAM, low planes read from SSD into a bounded cache.
     pub store: ExpertStore,
     inv_freq: Vec<f32>,
     /// Refinement counters.
     pub stats: ModelStats,
     names: BTreeMap<String, DenseRec>,
+    scratch: parking_lot::Mutex<Scratch>,
     /// shared prefix KV blocks across sessions (vLLM-style prefix caching), if enabled
     pub prefix: Option<parking_lot::Mutex<crate::kv::PrefixPool>>,
     /// an accelerator that runs dense matmuls (see pjrt.rs); experts stay on the host
@@ -275,9 +288,7 @@ pub fn expert_ffn(
     quant::matmul_nested(b0, l0, inter, h, &xq, &mut g);
     let (b1, l1) = part(1, bg, lg);
     quant::matmul_nested(b1, l1, inter, h, &xq, &mut u);
-    for i in 0..m * inter {
-        g[i] = silu(g[i]) * u[i];
-    }
+    quant::silu_mul(&mut g, &u);
     let aq = Xq::new(&g, m, inter);
     let mut y = vec![0f32; m * h];
     let (b2, l2) = part(2, bd, ld);
@@ -292,8 +303,97 @@ pub trait DenseOffload: Send + Sync {
     fn matmul(&self, name: &str, x: &[f32], n: usize, out: &mut [f32]) -> bool;
 }
 
+/// Buffers of the expert layers, kept between layers and tokens: allocating them anew costs page
+/// faults on every use.
+#[derive(Default)]
+struct Scratch {
+    /// the layer's input, quantised once for all experts
+    xq: Xq,
+    /// gate and up outputs, one row per (token, expert) use
+    g: Vec<f32>,
+    u: Vec<f32>,
+    /// SiLU(gate) * up, quantised
+    aq: Xq,
+    /// expert outputs, one row per use
+    y: Vec<f32>,
+}
+
+/// The parts of `buf` (rows of `width`, one per expert use) that belong to the experts `now`
+/// (ascending plan indices; expert `i` has rows `first[i]..first[i] + picks[i].len()`).
+fn split_uses<'a>(
+    mut buf: &'a mut [f32],
+    width: usize,
+    now: &[usize],
+    first: &[usize],
+    picks: &[Vec<u32>],
+) -> Vec<(usize, &'a mut [f32])> {
+    let mut at = 0;
+    now.iter()
+        .map(|&i| {
+            let rest = std::mem::take(&mut buf);
+            let (_, rest) = rest.split_at_mut((first[i] - at) * width);
+            let (mine, rest) = rest.split_at_mut(picks[i].len() * width);
+            at = first[i] + picks[i].len();
+            buf = rest;
+            (i, mine)
+        })
+        .collect()
+}
+
+/// Read `dense.bin` tensor by tensor, interleaving the matrices the panel kernels can run.
+/// Returns the buffer, the bytes of it in use, and where each tensor is; every offset is a
+/// multiple of 64.
+fn load_dense(
+    dir: &Path,
+    meta: &PackMeta,
+) -> Result<(AlignedBuf, usize, BTreeMap<String, DenseRec>)> {
+    use std::io::Seek;
+    let mut names = BTreeMap::new();
+    let mut end = 0usize;
+    let tied = !meta.dense.contains_key("lm_head");
+    for (k, r) in &meta.dense {
+        // the embedding table is read row by row, unless it is also the output head
+        let matmul = k != "embed" || tied;
+        let bytes = r
+            .dtype
+            .ggml()
+            .filter(|_| matmul && panel::isa().is_some())
+            .and_then(|t| panel::dense_bytes(t, r.rows, r.cols));
+        let rec = DenseRec {
+            off: end,
+            bytes: bytes.unwrap_or(r.bytes),
+            rows: r.rows,
+            cols: r.cols,
+            dt: r.dtype,
+            panel: bytes.is_some(),
+        };
+        end = rec
+            .bytes
+            .checked_next_multiple_of(64)
+            .and_then(|b| end.checked_add(b))
+            .context("dense tensors overflow")?;
+        names.insert(k.clone(), rec);
+    }
+    let mut dense = AlignedBuf::new(end);
+    let mut f = std::fs::File::open(dir.join("dense.bin")).context("open dense.bin")?;
+    let mut tmp = Vec::new();
+    for (k, r) in &meta.dense {
+        let d = &names[k];
+        let out = &mut dense.as_mut_slice()[d.off..d.off + d.bytes];
+        f.seek(std::io::SeekFrom::Start(r.offset as u64))?;
+        if d.panel {
+            tmp.resize(r.bytes, 0);
+            f.read_exact(&mut tmp).context("read dense.bin")?;
+            panel::dense_to_panels(r.dtype.ggml().unwrap(), &tmp, r.rows, r.cols, out);
+        } else {
+            f.read_exact(out).context("read dense.bin")?;
+        }
+    }
+    Ok((dense, end, names))
+}
+
 fn rmsnorm(x: &mut [f32], w: &[f32], eps: f32) {
-    let ms: f32 = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let ms: f32 = quant::dot_f32(x, x) / x.len() as f32;
     let r = 1.0 / (ms + eps).sqrt();
     for (v, g) in x.iter_mut().zip(w) {
         *v = *v * r * g;
@@ -304,14 +404,10 @@ fn rmsnorm(x: &mut [f32], w: &[f32], eps: f32) {
 /// costs more than normalising one row.
 fn norm_rows(x: &mut [f32], dim: usize, w: &[f32], eps: f32) {
     if x.len() > dim {
-        x.par_chunks_mut(dim).for_each(|r| rmsnorm(r, w, eps));
+        for_chunks(x, dim, |_, r| rmsnorm(r, w, eps));
     } else {
         rmsnorm(x, w, eps);
     }
-}
-
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
 }
 
 impl Model {
@@ -320,30 +416,24 @@ impl Model {
     pub fn load(dir: &Path, cache_bytes: usize, readers: usize, direct: bool) -> Result<Self> {
         let meta = PackMeta::load(dir)?;
         let cfg = meta.config.clone();
-        let mut dense = AlignedBuf::new(meta.dense_bytes);
-        std::fs::File::open(dir.join("dense.bin"))
-            .context("open dense.bin")?
-            .read_exact(&mut dense.as_mut_slice()[..meta.dense_bytes])
-            .context("read dense.bin")?;
-        let store = ExpertStore::open(dir, &meta, cache_bytes, readers, direct)?;
+        let (dense, dense_bytes, names) = load_dense(dir, &meta)?;
+        let mut store = ExpertStore::open(dir, &meta, cache_bytes, readers, direct)?;
+        store.use_panels(panel::isa().is_some());
         let profile = Profile::load(dir, &cfg)?;
         let hd = cfg.head_dim;
         let inv_freq = (0..hd / 2)
             .map(|i| 1.0 / cfg.rope_theta.powf(2.0 * i as f32 / hd as f32))
             .collect();
-        let names = meta
-            .dense
-            .iter()
-            .map(|(k, r)| (k.clone(), (r.offset, r.bytes, r.rows, r.cols, r.dtype)))
-            .collect();
         Ok(Self {
             cfg,
             meta,
             dense,
+            dense_bytes,
             store,
             inv_freq,
             stats: ModelStats::default(),
             names,
+            scratch: Default::default(),
             prefix: None,
             offload: None,
             profile,
@@ -360,6 +450,8 @@ impl Model {
     /// Returns a description of the device.
     #[cfg(feature = "gpu-any")]
     pub fn enable_gpu(&mut self, backend: &str, slots: usize) -> Result<String> {
+        // the GPU code reads the pack's row layout
+        self.store.use_panels(false);
         let c = &self.cfg;
         let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
         let shape = crate::experts_gpu::Shape {
@@ -440,7 +532,7 @@ impl Model {
 
     /// Bytes of dense weights held in RAM.
     pub fn dense_bytes(&self) -> usize {
-        self.meta.dense_bytes
+        self.dense_bytes
     }
 
     fn rec(&self, name: &str) -> DenseRec {
@@ -451,11 +543,19 @@ impl Model {
     }
 
     fn mat(&self, name: &str) -> (Dense<'_>, usize, usize) {
-        let (off, bytes, rows, cols, dt) = self.rec(name);
+        let DenseRec {
+            off,
+            bytes,
+            rows,
+            cols,
+            dt,
+            panel,
+        } = self.rec(name);
         let s = &self.dense.as_slice()[off..off + bytes];
         let d = match dt {
+            _ if panel => Dense::Panel(dt.ggml().unwrap(), s),
             // SAFETY: `s` is in bounds (sliced above); `dense` is 4096-aligned and every tensor
-            // offset is a multiple of 64 (checked in `PackMeta::validate`), so the pointer is
+            // offset is a multiple of 64 (see `load_dense`), so the pointer is
             // aligned for u16 and
             // f32; any bit pattern is a valid u16/f32. Values are little-endian, as written by
             // the packer (Tidal supports little-endian targets only).
@@ -477,7 +577,7 @@ impl Model {
     }
 
     fn vecf(&self, name: &str) -> &[f32] {
-        let (off, bytes, _, _, dt) = self.rec(name);
+        let DenseRec { off, bytes, dt, .. } = self.rec(name);
         assert_eq!(dt, DType::F32);
         let s = &self.dense.as_slice()[off..off + bytes];
         // SAFETY: as in `mat`: in bounds, 64-byte aligned, any bit pattern is a valid f32.
@@ -519,7 +619,7 @@ impl Model {
     pub fn dense_matrices(&self) -> Vec<String> {
         self.names
             .iter()
-            .filter(|(k, v)| v.4 != DType::F32 && k.as_str() != "embed")
+            .filter(|(k, v)| v.dt != DType::F32 && k.as_str() != "embed")
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -556,6 +656,7 @@ impl Model {
                     out,
                 );
             }
+            Dense::Panel(gt, w) => panel::dequant_dense_row(gt, w, cols, t, out),
             Dense::Gg(gt, w) => {
                 let rb = crate::ggml::row_bytes(gt, cols);
                 crate::ggml::dequant_row(gt, &w[t * rb..(t + 1) * rb], out);
@@ -886,6 +987,10 @@ impl Model {
             }
             return out;
         }
+        if self.store.panels() {
+            self.experts_panel(l, plan, x, n, blocking, &count_blocking, &mut out);
+            return out;
+        }
         let mut results: Vec<(usize, Vec<ExpertUse>, Vec<f32>)> = plan
             .into_par_iter()
             .map(|(e, uses, low)| {
@@ -908,6 +1013,132 @@ impl Model {
             add(&mut out, uses, y);
         }
         out
+    }
+
+    /// Run the planned experts on the panel kernels and add their outputs to `out`. All threads
+    /// share the rows of all experts, so two chosen experts keep four threads busy. In blocking
+    /// modes the experts whose planes are in RAM run first, while the rest load.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_panel(
+        &self,
+        l: usize,
+        mut plan: Vec<(usize, Vec<ExpertUse>, Option<Arc<AlignedBuf>>)>,
+        x: &[f32],
+        n: usize,
+        blocking: bool,
+        count_blocking: &dyn Fn(&[ExpertUse], bool),
+        out: &mut [f32],
+    ) {
+        let (h, inter) = (self.cfg.hidden, self.cfg.inter);
+        // expert order, so sums do not depend on which reads finished first
+        plan.sort_unstable_by_key(|p| p.0);
+        let total: usize = plan.iter().map(|p| p.1.len()).sum();
+        let mut first = Vec::with_capacity(plan.len());
+        let mut acc = 0;
+        for p in &plan {
+            first.push(acc);
+            acc += p.1.len();
+        }
+        let sc = &mut *self.scratch.lock();
+        sc.xq.set(x, n, h);
+        sc.g.resize(total * inter, 0.0);
+        sc.u.resize(total * inter, 0.0);
+        sc.y.resize(total * h, 0.0);
+        let (bo, lo) = PackMeta::expert_offsets(&self.cfg);
+        let picks: Vec<Vec<u32>> = plan
+            .iter()
+            .map(|p| p.1.iter().map(|u| u.0 as u32).collect())
+            .collect();
+        let mut todo: Vec<usize> = (0..plan.len()).collect();
+        while !todo.is_empty() {
+            let mut now = std::mem::take(&mut todo);
+            if blocking {
+                (now, todo) = now
+                    .into_iter()
+                    .partition(|&i| plan[i].2.is_some() || self.store.state(l, plan[i].0) == 2);
+                if now.is_empty() {
+                    now.push(todo.remove(0));
+                }
+                for &i in &now {
+                    let p = &mut plan[i];
+                    p.2 = self.store.fetch_blocking(l, p.0);
+                    count_blocking(&p.1, p.2.is_some());
+                }
+            }
+            // the three products of expert `i`; `k` is 0 for gate, 1 for up, 2 for down
+            let weights = |i: usize, k: usize| {
+                let (r, c) = if k == 2 { (h, inter) } else { (inter, h) };
+                let (nb, nl) = (quant::base_bytes(r, c), quant::low_bytes(r, c));
+                let low = plan[i].2.as_ref().map(|b| b.as_slice());
+                panel::Fmt::Nested(
+                    &self.store.base(l, plan[i].0)[bo[k]..bo[k] + nb],
+                    low.map(|b| &b[lo[k]..lo[k] + nl]),
+                )
+            };
+            let mut jobs = Vec::with_capacity(2 * now.len());
+            for (k, buf) in [&mut sc.g, &mut sc.u].into_iter().enumerate() {
+                for (i, out) in split_uses(buf, inter, &now, &first, &picks) {
+                    jobs.push(panel::Job {
+                        w: weights(i, k),
+                        rows: inter,
+                        x: &sc.xq,
+                        pick: &picks[i],
+                        out,
+                    });
+                }
+            }
+            panel::run(&mut jobs);
+            drop(jobs);
+            // SiLU(gate) * up, then quantise it as the input of down
+            let uses: Vec<usize> = now
+                .iter()
+                .flat_map(|&i| first[i]..first[i] + picks[i].len())
+                .collect();
+            let g = SendPtr(sc.g.as_mut_ptr());
+            let u = &sc.u;
+            sc.aq.set_with(uses.len(), inter, |j| {
+                let o = uses[j] * inter;
+                // SAFETY: row `uses[j]` of `g`, which has `total` rows; `set_with` asks for each
+                // `j` once and `uses` has no repeats.
+                let g = unsafe { std::slice::from_raw_parts_mut(g.at(o), inter) };
+                quant::silu_mul(g, &u[o..o + inter]);
+                g
+            });
+            let mut at = 0;
+            let rows: Vec<Vec<u32>> = now
+                .iter()
+                .map(|&i| {
+                    at += picks[i].len();
+                    ((at - picks[i].len()) as u32..at as u32).collect()
+                })
+                .collect();
+            let mut jobs: Vec<_> = split_uses(&mut sc.y, h, &now, &first, &picks)
+                .into_iter()
+                .zip(&rows)
+                .map(|((i, out), pick)| panel::Job {
+                    w: weights(i, 2),
+                    rows: h,
+                    x: &sc.aq,
+                    pick,
+                    out,
+                })
+                .collect();
+            panel::run(&mut jobs);
+        }
+        // each token's experts, in expert order
+        let mut by_tok: Vec<Vec<(f32, usize)>> = vec![Vec::new(); n];
+        for (p, f) in plan.iter().zip(&first) {
+            for (j, u) in p.1.iter().enumerate() {
+                by_tok[u.0].push((u.1, f + j));
+            }
+        }
+        for (o, uses) in out.chunks_exact_mut(h).zip(&by_tok) {
+            for &(w, row) in uses {
+                for (o, y) in o.iter_mut().zip(&sc.y[row * h..(row + 1) * h]) {
+                    *o += w * y;
+                }
+            }
+        }
     }
 
     /// One expert (gate, up, SiLU, down) on the CPU for the tokens in `uses`; returns their rows.
@@ -1113,15 +1344,25 @@ impl Model {
                     .push(l, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
             }
             let mut att = vec![0f32; n * qd];
-            for i in 0..n {
-                let s = toks[i].0;
-                sessions[s].kv.attend(
-                    l,
-                    &q[i * qd..(i + 1) * qd],
-                    cfg.heads,
-                    pos[i] + 1,
-                    &mut att[i * qd..(i + 1) * qd],
-                );
+            {
+                // every head of every token is one unit of work; several to a chunk when there
+                // are many
+                let units = n * cfg.heads;
+                let per = units.div_ceil(8 * pool().threads());
+                let hd = cfg.head_dim;
+                let sessions = &*sessions;
+                let o = SendPtr(att.as_mut_ptr());
+                pool().run(units.div_ceil(per), |c| {
+                    for u in c * per..((c + 1) * per).min(units) {
+                        let (i, h) = (u / cfg.heads, u % cfg.heads);
+                        // SAFETY: unit `u`'s part of `att`, which holds `units * hd` floats; no
+                        // other unit touches it.
+                        let o = unsafe { std::slice::from_raw_parts_mut(o.at(u * hd), hd) };
+                        let qh = &q[u * hd..(u + 1) * hd];
+                        let kv = &sessions[toks[i].0].kv;
+                        kv.attend_head(l, qh, h, cfg.heads, pos[i] + 1, o);
+                    }
+                });
             }
             let o = self.linear(&format!("l{l}.o_proj"), &att, n);
             for i in 0..n * hdim {

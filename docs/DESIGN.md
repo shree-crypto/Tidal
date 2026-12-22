@@ -242,9 +242,26 @@ evicted), then the KV is read back.
 ## Kernels
 
 * Activations are quantized to int8 per 64 values (as llama.cpp does).
-* Nested and Q8 matrix-vector kernels process 4 rows per pass, use F16C for scales and AVX-VNNI
-  `vpdpbusd` where the CPU has it (Zen 4/5, Intel Alder Lake and later), AVX2 `maddubs` otherwise,
-  and a portable fallback. `TIDAL_NO_VNNI=1` and `TIDAL_NO_SIMD=1` force the slower paths.
+* **Panels.** In RAM, 16 rows of a matrix are interleaved: one vector load holds the next four
+  columns of all 16 rows, and one `vpdpbusd` per four columns advances 16 dot products
+  (`panel.rs`). This is the idea of ggml's repacked layouts applied to Tidal's split format. The
+  2-bit planes were already laid out so that dword `i` of a 16-byte plane holds columns
+  4i, 4i+16, 4i+32 and 4i+48, so interleaving a plane is a 16 x 4 transpose of dwords. The base
+  plane and the low plane are interleaved separately and keep their size, so refinements still
+  come from the SSD on their own (the reader threads interleave each one as it arrives, at about
+  10 GB/s) and nothing takes more RAM. The pack on disk does not change. Dense Q4_K and Q6_K
+  matrices are interleaved once at load, with the same weights (+3% and +1% bytes).
+* The panel kernels use AVX-512 VNNI (Zen 4 and later, Ice Lake and later servers), AVX-VNNI or
+  AVX2, whichever is best on the CPU. With several tokens per expert, four tokens share one
+  unpacking of the codes. `TIDAL_NO_AVX512=1` and `TIDAL_NO_VNNI=1` pick a lesser set;
+  `TIDAL_NO_PANELS=1` goes back to the row kernels below.
+* CPUs without AVX2, the GPU backends and `--dense bf16|q8|q4` matrices use the row layout: 4 rows
+  per pass, F16C for scales, `vpdpbusd` or `maddubs`, and a portable fallback (`TIDAL_NO_SIMD=1`).
+* **Threads** (`pool.rs`). A token is about 100 parallel regions of tens of microseconds each. A
+  small persistent pool keeps its workers spinning for up to 200 microseconds after a region, as
+  ggml's does, instead of waking sleeping threads every time. The rows of all chosen experts are
+  shared out over all threads (llama.cpp's `mul_mat_id` does this too), so a model that picks two
+  experts per token still uses every core.
 * Several agents' decode tokens can run in one forward pass (`forward_batch`, `bench --batch on`),
   so dense weights are read once per step instead of once per agent.
 
@@ -259,29 +276,22 @@ vLLM), are kept read-only in a pool (`--prefix-blocks`, default 4096 blocks, lea
 blocks that no session holds are evicted) and are attached to any session whose prompt starts with
 the same tokens. Positions after the shared blocks are private to each session.
 
-## Why llama.cpp is still faster when everything fits in RAM
+## Speed against llama.cpp when everything fits in RAM
 
-Measured with perf on the same VM (the profiles were not saved). In order of likely size:
+Until December 22 Tidal was 1.5x to 3x slower than llama.cpp here. Three things cost the time, in
+order of size (measured in [RESULTS.md](RESULTS.md#in-ram-speed-december-22-ahead-of-llamacpp)):
 
-1. Expert parallelism. Tidal runs each expert's three matrix products on one thread and spreads
-   experts over threads; llama.cpp's `mul_mat_id` splits the rows of all experts over all threads,
-   which balances better at 8 experts on 4 to 8 threads.
-2. Thread dispatch. Tidal starts about 100 rayon parallel regions per token; ggml keeps a persistent
-   pool with spin barriers.
-3. Allocation. Tidal allocates new vectors per layer (page faults and zeroing are about 5% of
-   time); ggml plans its buffers once.
-4. Shared activation quantization. q, k and v quantize the same input three times in Tidal.
+1. **Threads slept between regions.** Every parallel region woke rayon's workers again.
+2. **Row-by-row kernels.** Tidal ran each expert on one thread, four rows at a time, with 256-bit
+   vectors. A model with two experts per token kept two of four threads idle.
+3. **Scalar code around the kernels**: 4-bit attention, SiLU, activation quantisation and the
+   router were compiled for baseline x86-64.
 
-What was already brought in: int8 activations and the sign trick, 4-row kernels, VNNI, 4-bit dense
-weights, batched decoding. Gap at one agent went from about 2.4x to about 1.5x.
+An earlier note here called the step bound by memory bandwidth and a row split useless. That was
+wrong: with sleeping threads and row kernels, a row split only added more wake-ups.
 
-December 22, each measured ([RESULTS.md](RESULTS.md#cpu-kernel-options-december-22)): item 4 is
-built (`matmul_dense_multi` quantises the input once and runs q, k and v in one parallel region;
-`TIDAL_NO_FUSED_QKV=1` turns it off), and single-token steps skip the parallel RMSNorm and the
-dense tile transpose (part of item 2). Item 1 was built and measured slower on this VM, at top-8
-and top-2, so it is not on main (branch `row-split-experiment`). Item 3 was not needed. The VM's
-decode step is bound by memory bandwidth, so the rest of the gap is mostly bytes per token, not
-scheduling. A persistent spin-barrier pool (the rest of item 2) is not built.
+What is left to gain: a decode step now mostly streams weights from RAM, so on machines with slow
+memory both engines approach the same limit, bytes per token divided by bandwidth.
 
 ## What applies from vLLM on a CPU laptop
 

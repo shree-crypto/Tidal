@@ -2,9 +2,9 @@
 //! KV cache: f32 (exact) or 4-bit (asymmetric, groups of 32 inside each head vector, f16 scale and
 //! min: 5 bits per value). Attention runs directly on the packed form.
 
+use crate::pool::{pool, SendPtr};
 use anyhow::{Context, Result};
 use half::f16;
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -75,6 +75,17 @@ pub struct KvCache {
 
 /// Quantise one K or V vector to 4-bit groups (codes q with x ~= min + q * scale).
 pub fn quantize_kv(x: &[f32], out: &mut [u8]) {
+    assert!(x.len() >= out.len() / KQ_GROUP * KG);
+    #[cfg(target_arch = "x86_64")]
+    if crate::quant::has_avx2() {
+        // SAFETY: CPU features and lengths checked.
+        unsafe { avx2::quantize_kv(x, out) };
+        return;
+    }
+    quantize_kv_scalar(x, out)
+}
+
+fn quantize_kv_scalar(x: &[f32], out: &mut [u8]) {
     for (g, o) in out.chunks_exact_mut(KQ_GROUP).enumerate() {
         let v = &x[g * KG..(g + 1) * KG];
         let mn = v.iter().cloned().fold(f32::INFINITY, f32::min);
@@ -93,6 +104,186 @@ pub fn quantize_kv(x: &[f32], out: &mut [u8]) {
                 }
             };
             o[4 + j] = q(v[2 * j]) | (q(v[2 * j + 1]) << 4);
+        }
+    }
+}
+
+/// AVX2 versions of the 4-bit KV code. Safety contract: the CPU has AVX2, FMA and F16C, and the
+/// slices have the lengths each function names.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{ATTENTION_TILE, KG, KQ_GROUP};
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)))
+    }
+
+    /// Scale and min of a group.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn scale_min(p: *const u8) -> (f32, f32) {
+        let v = _mm_cvtph_ps(_mm_cvtsi32_si128((p as *const i32).read_unaligned()));
+        (_mm_cvtss_f32(v), _mm_cvtss_f32(_mm_movehdup_ps(v)))
+    }
+
+    /// The codes of a group as floats: values 0, 2, .., 30 in the first two vectors, 1, 3, .., 31
+    /// in the last two (a byte holds an even value's code low and the next odd one's high).
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn codes(p: *const u8) -> [__m256; 4] {
+        let c = _mm_loadu_si128(p.add(4) as *const __m128i);
+        let m = _mm_set1_epi8(15);
+        let (e, o) = (
+            _mm_and_si128(c, m),
+            _mm_and_si128(_mm_srli_epi16::<4>(c), m),
+        );
+        [
+            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(e)),
+            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(e))),
+            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(o)),
+            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(o))),
+        ]
+    }
+
+    /// The attention of one head, as the portable loop in `attend_head` computes it. `k(t)` and
+    /// `v(t)` give the head's packed key and value at position `t`: `q.len()` values each.
+    /// The query and the running output are kept with even and odd elements apart, the order
+    /// `codes` unpacks to.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn attend_q4<'a>(
+        q: &[f32],
+        n: usize,
+        scale: f32,
+        k: impl Fn(usize) -> &'a [u8],
+        v: impl Fn(usize) -> &'a [u8],
+        out: &mut [f32],
+    ) {
+        let groups = q.len() / KG;
+        let mut qs = vec![0f32; q.len()];
+        let mut acc = vec![0f32; q.len()];
+        let mut mins = vec![0f32; groups];
+        let mut qsum = vec![0f32; groups];
+        for g in 0..groups {
+            for j in 0..KG / 2 {
+                qs[g * KG + j] = q[g * KG + 2 * j];
+                qs[g * KG + KG / 2 + j] = q[g * KG + 2 * j + 1];
+            }
+            qsum[g] = q[g * KG..(g + 1) * KG].iter().sum();
+        }
+        let mut scores = [0f32; ATTENTION_TILE];
+        let mut peak = f32::NEG_INFINITY;
+        let mut sum = 0f32;
+        for start in (0..n).step_by(ATTENTION_TILE) {
+            let m = (n - start).min(ATTENTION_TILE);
+            let mut next = peak;
+            for (i, score) in scores[..m].iter_mut().enumerate() {
+                let p = k(start + i);
+                let mut dot = _mm256_setzero_ps();
+                let mut base = 0f32;
+                for g in 0..groups {
+                    let p = p.as_ptr().add(g * KQ_GROUP);
+                    let (s, min) = scale_min(p);
+                    let c = codes(p);
+                    let q = qs.as_ptr().add(g * KG);
+                    let a = _mm256_mul_ps(c[0], _mm256_loadu_ps(q));
+                    let a = _mm256_fmadd_ps(c[1], _mm256_loadu_ps(q.add(8)), a);
+                    let b = _mm256_mul_ps(c[2], _mm256_loadu_ps(q.add(16)));
+                    let b = _mm256_fmadd_ps(c[3], _mm256_loadu_ps(q.add(24)), b);
+                    dot = _mm256_fmadd_ps(_mm256_add_ps(a, b), _mm256_set1_ps(s), dot);
+                    base += min * qsum[g];
+                }
+                *score = (hsum(dot) + base) * scale;
+                next = next.max(*score);
+            }
+            if next == f32::NEG_INFINITY {
+                continue;
+            }
+            // merge normalised outputs, as the portable loop does
+            let old_sum = sum * (peak - next).exp();
+            let mut tile_sum = 0f32;
+            for c in scores[..m].chunks_mut(8) {
+                let mut b = [f32::NEG_INFINITY; 8];
+                b[..c.len()].copy_from_slice(c);
+                let e = _mm256_sub_ps(_mm256_loadu_ps(b.as_ptr()), _mm256_set1_ps(next));
+                _mm256_storeu_ps(b.as_mut_ptr(), crate::quant::exp_avx2(e));
+                c.copy_from_slice(&b[..c.len()]);
+                tile_sum += c.iter().sum::<f32>();
+            }
+            sum = old_sum + tile_sum;
+            peak = next;
+            let inverse = sum.recip();
+            let old = old_sum * inverse;
+            acc.iter_mut().chain(&mut mins).for_each(|x| *x *= old);
+            for (i, &score) in scores[..m].iter().enumerate() {
+                let w = score * inverse;
+                let p = v(start + i);
+                for g in 0..groups {
+                    let p = p.as_ptr().add(g * KQ_GROUP);
+                    let (s, min) = scale_min(p);
+                    mins[g] += w * min;
+                    let ws = _mm256_set1_ps(w * s);
+                    let a = acc.as_mut_ptr().add(g * KG);
+                    for (j, c) in codes(p).into_iter().enumerate() {
+                        let a = a.add(j * 8);
+                        _mm256_storeu_ps(a, _mm256_fmadd_ps(ws, c, _mm256_loadu_ps(a)));
+                    }
+                }
+            }
+        }
+        for g in 0..groups {
+            for j in 0..KG / 2 {
+                out[g * KG + 2 * j] = acc[g * KG + j] + mins[g];
+                out[g * KG + 2 * j + 1] = acc[g * KG + KG / 2 + j] + mins[g];
+            }
+        }
+    }
+
+    /// Bit for bit what `quantize_kv_scalar` writes. `x` holds 32 values per 20 bytes of `out`.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn quantize_kv(x: &[f32], out: &mut [u8]) {
+        for (g, o) in out.chunks_exact_mut(KQ_GROUP).enumerate() {
+            let v = x.as_ptr().add(g * KG);
+            let v: [__m256; 4] = std::array::from_fn(|i| _mm256_loadu_ps(v.add(i * 8)));
+            let mn = _mm256_min_ps(_mm256_min_ps(v[0], v[1]), _mm256_min_ps(v[2], v[3]));
+            let mx = _mm256_max_ps(_mm256_max_ps(v[0], v[1]), _mm256_max_ps(v[2], v[3]));
+            let (mut a, mut b) = ([0f32; 8], [0f32; 8]);
+            _mm256_storeu_ps(a.as_mut_ptr(), mn);
+            _mm256_storeu_ps(b.as_mut_ptr(), mx);
+            let mn = a.into_iter().fold(f32::INFINITY, f32::min);
+            let mx = b.into_iter().fold(f32::NEG_INFINITY, f32::max);
+            let s16 = half::f16::from_f32((mx - mn) / 15.0);
+            let m16 = half::f16::from_f32(mn);
+            let s = s16.to_f32();
+            o[0..2].copy_from_slice(&s16.to_le_bytes());
+            o[2..4].copy_from_slice(&m16.to_le_bytes());
+            if s <= 0.0 {
+                o[4..].fill(0);
+                continue;
+            }
+            let (s, m) = (_mm256_set1_ps(s), _mm256_set1_ps(m16.to_f32()));
+            let q = v.map(|v| {
+                let q = _mm256_div_ps(_mm256_sub_ps(v, m), s);
+                let q = _mm256_floor_ps(_mm256_add_ps(q, _mm256_set1_ps(0.5)));
+                let q = _mm256_min_ps(_mm256_max_ps(q, _mm256_setzero_ps()), _mm256_set1_ps(15.0));
+                _mm256_cvttps_epi32(q)
+            });
+            // 32 codes to bytes, in order; then low nibble even, high nibble odd
+            let p = _mm256_packus_epi16(
+                _mm256_packs_epi32(q[0], q[1]),
+                _mm256_packs_epi32(q[2], q[3]),
+            );
+            let p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            let n = _mm256_maddubs_epi16(p, _mm256_set1_epi16(0x1001));
+            let n = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi16(n, n));
+            _mm_storeu_si128(
+                o.as_mut_ptr().add(4) as *mut __m128i,
+                _mm256_castsi256_si128(n),
+            );
         }
     }
 }
@@ -225,14 +416,43 @@ impl KvCache {
     /// q: [heads * head_dim], out: [heads * head_dim]
     pub fn attend(&self, layer: usize, q: &[f32], heads: usize, n: usize, out: &mut [f32]) {
         let hd = self.head_dim;
+        assert!(q.len() >= heads * hd && out.len() >= heads * hd);
+        let out = SendPtr(out.as_mut_ptr());
+        pool().run(heads, |h| {
+            // SAFETY: head `h`'s part of `out`, checked above; no other chunk touches it.
+            let o = unsafe { std::slice::from_raw_parts_mut(out.at(h * hd), hd) };
+            self.attend_head(layer, &q[h * hd..(h + 1) * hd], h, heads, n, o);
+        });
+    }
+
+    /// One head of [`KvCache::attend`]: query `qh` and output `o` are `head_dim` long.
+    pub(crate) fn attend_head(
+        &self,
+        layer: usize,
+        qh: &[f32],
+        h: usize,
+        heads: usize,
+        n: usize,
+        o: &mut [f32],
+    ) {
+        let hd = self.head_dim;
         let kvh = self.kv_dim / hd;
         let rep = heads / kvh;
         let tb = self.tok_bytes();
         let scale = 1.0 / (hd as f32).sqrt();
         let mode = self.mode;
-        out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
+        #[cfg(target_arch = "x86_64")]
+        if mode == KvMode::Q4 && crate::quant::has_avx2() {
+            let at = h / rep * (hd / KG) * KQ_GROUP;
+            let part = at..at + hd / KG * KQ_GROUP;
+            let k = |t: usize| &self.k_at(layer, t, tb)[part.clone()];
+            let v = |t: usize| &self.v_at(layer, t, tb)[part.clone()];
+            // SAFETY: CPU features checked; `k` and `v` return one packed head of `hd` values.
+            unsafe { avx2::attend_q4(qh, n, scale, k, v, o) };
+            return;
+        }
+        {
             let kh = h / rep;
-            let qh = &q[h * hd..(h + 1) * hd];
             let mut scores = [0.0f32; ATTENTION_TILE];
             let gpb = hd / KG;
             // Keep the fast packed Q4 dot product and share its query sums across tiles.
@@ -324,7 +544,7 @@ impl KvCache {
                     }
                 }
             }
-        });
+        }
     }
 
     /// Write the private part of the cache to a file (write-once snapshot) and free its memory.
@@ -808,6 +1028,20 @@ mod tests {
         // 4 groups of 32 values, each 16 bytes of codes + f16 scale + f16 min
         assert_eq!(q.tok_bytes(), 4 * 20);
         assert_eq!(q.bytes_per_token(), 2 * 3 * 80);
+    }
+
+    #[test]
+    fn simd_kv_code_matches_the_portable_code() {
+        // codes bit for bit, including a constant and an all-zero group
+        let mut x: Vec<f32> = (0..KG * 40)
+            .map(|i| ((i * 7919 % 1009) as f32 / 300.0 - 1.7) * (1.0 + (i / KG) as f32))
+            .collect();
+        x[KG..2 * KG].fill(0.3);
+        x[2 * KG..3 * KG].fill(0.0);
+        let (mut a, mut b) = (vec![0u8; 40 * KQ_GROUP], vec![0u8; 40 * KQ_GROUP]);
+        quantize_kv(&x, &mut a);
+        quantize_kv_scalar(&x, &mut b);
+        assert_eq!(a, b);
     }
 
     #[test]
