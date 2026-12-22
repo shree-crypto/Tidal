@@ -7,3 +7,4 @@ peak resident set size of the run to its JSON line). Each `.jsonl` line is
 | File | What it backs |
 |---|---|
 | `kv_account.jsonl` | KV charged by pages held vs a fixed `--ctx` reservation (rows `A-*`, two rounds) |
+| `spill.jsonl` | Incremental vs whole-KV spills (rows `B-*`) |
