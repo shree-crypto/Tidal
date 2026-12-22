@@ -61,12 +61,13 @@ tg_ctx * tg_open(int64_t hidden, int64_t inter, int32_t slots, char * err, size_
 const char * tg_name(const tg_ctx * c) { return c->name; }
 size_t tg_slot_bytes(const tg_ctx * c) { return c->gate->nb[2] + c->up->nb[2] + c->down->nb[2]; }
 
-// write one expert's three matrices (Q4_1 blocks, row-major) into a slot
+// Queue one expert's three matrices (Q4_1 blocks, row-major) for a slot. The copy is queued, not
+// waited for: the caller keeps the three buffers alive until the next tg_moe returns.
 int tg_upload(tg_ctx * c, int32_t slot, const void * gate, const void * up, const void * down) {
     if (slot < 0 || slot >= c->slots) return -1;
-    ggml_backend_tensor_set(c->gate, gate, slot * c->gate->nb[2], c->gate->nb[2]);
-    ggml_backend_tensor_set(c->up, up, slot * c->up->nb[2], c->up->nb[2]);
-    ggml_backend_tensor_set(c->down, down, slot * c->down->nb[2], c->down->nb[2]);
+    ggml_backend_tensor_set_async(c->backend, c->gate, gate, slot * c->gate->nb[2], c->gate->nb[2]);
+    ggml_backend_tensor_set_async(c->backend, c->up, up, slot * c->up->nb[2], c->up->nb[2]);
+    ggml_backend_tensor_set_async(c->backend, c->down, down, slot * c->down->nb[2], c->down->nb[2]);
     return 0;
 }
 
@@ -94,15 +95,21 @@ int tg_moe(tg_ctx * c, const float * x, int32_t n_tokens, const int32_t * ids, c
     ggml_build_forward_expand(gf, sum);
     int rc = 0;
     if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { rc = -2; goto done; }
-    ggml_backend_tensor_set(tx, x, 0, ggml_nbytes(tx));
-    ggml_backend_tensor_set(tid, ids, 0, ggml_nbytes(tid));
-    ggml_backend_tensor_set(tw, w, 0, ggml_nbytes(tw));
-    if (ggml_backend_graph_compute(c->backend, gf) != GGML_STATUS_SUCCESS) { rc = -3; goto done; }
-    ggml_backend_tensor_get(sum, out, 0, ggml_nbytes(sum));
+    // queue the inputs, the graph and the read-back, then wait once (llama.cpp's scheduler does
+    // the same); a blocking copy each would be five GPU round trips per layer
+    ggml_backend_tensor_set_async(c->backend, tx, x, 0, ggml_nbytes(tx));
+    ggml_backend_tensor_set_async(c->backend, tid, ids, 0, ggml_nbytes(tid));
+    ggml_backend_tensor_set_async(c->backend, tw, w, 0, ggml_nbytes(tw));
+    if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) { rc = -3; goto done; }
+    ggml_backend_tensor_get_async(c->backend, sum, out, 0, ggml_nbytes(sum));
+    ggml_backend_synchronize(c->backend);
 done:
+    if (rc) ggml_backend_synchronize(c->backend); // queued uploads still read the caller's buffers
     ggml_free(g);
     return rc;
 }
+
+void tg_sync(tg_ctx * c) { ggml_backend_synchronize(c->backend); }
 
 void tg_close(tg_ctx * c) {
     if (!c) return;
