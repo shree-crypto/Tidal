@@ -405,6 +405,40 @@ An earlier run before a VM reset gave the same bytes (2,330 vs 290 MB; 3.08 vs 0
 fall 88%; what is read back on resume does not change. The perplexity and speed differences are
 run-to-run noise (an identical pair of earlier runs differed by 1.0 perplexity).
 
+### KV restore during the tool wait (`--kv-prefetch on`) and adaptive lending
+
+**Simultaneous tool returns.** Bench with `--tool-tokens 64 --pause-sync on`: all four agents pause
+at the same step and their tools return together, the case where restores queue on one SSD. Two
+rounds, alternating. "Wait" is the time resumes spent waiting for KV, summed over 60 resumes.
+
+| Setting | Resume wait (total) | Longest wait | Mean perplexity | SSD MB/token | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| restore at resume (before) | 2.20 s, 1.93 s | 0.10 s, 0.12 s | 67.0, 67.5 | 122.5 | 3.47 GB |
+| `--kv-prefetch on --restore-lead 2` | 1.28 s, 1.17 s | 0.17 s, 0.16 s | 66.3, 67.1 | 124.9 | 3.17 GB |
+| same, `--guard 0` | 1.24 s, 1.21 s | 0.17 s, 0.16 s | 68.2, 68.7 | 124.8 | 3.16 GB |
+
+Waiting for KV falls by 40-42%: most of each restore now happens while the tools run, with expert
+read-ahead held back. The longest single wait grows, because four restores started in the same
+step share the device and two steps were not enough for the last of them; a longer lead would
+cover it. Peak RSS was 0.3 GB lower with the prefetch in both rounds (not traced; one candidate is
+that read-ahead buffers are not in flight while a KV restore fills RAM). SSD reads per token rose
+2% and perplexity moved within run-to-run noise. `--guard 0` changed nothing measurable here,
+because with every agent paused at once the lent RAM is reclaimed before anyone decodes.
+
+**Short pauses** (`--pause-len 2`, no tool output). Two rounds, alternating.
+
+| Lending | Pauses lent | KV read back | Resume wait (total) | Average cache | Expert uses refined | Mean perplexity |
+|---|---:|---:|---:|---:|---:|---:|
+| fixed: always (before) | 63 of 63 | 313 MB | 0.30 s, 0.43 s | 330 MB | 43.5% | 14.9, 15.0 |
+| adaptive, `--lend-min-pause 4` | 4 of 63 | 5 MB | 0.01 s, 0.02 s | 301 MB | 42.6% | 15.0, 14.9 |
+| off | 0 | 0 | 0 | 299 MB | 42.7% | 14.7, 14.7 |
+
+For two-step pauses lending buys almost nothing (one point more refined expert uses) and costs a
+KV write, a read back and a wait at every resume. Adaptive lending lends only the first pause of
+each agent, then keeps short pauses in RAM: 98% less KV read back and no measurable wait, at the
+quality of lending off. This matches the audit's own simulation, where lending raised the
+refined share only from 12.2% to 15.1%. Long pauses (12 steps, tables above) are still lent.
+
 ### Tried and dropped
 
 The raw output of these runs was lost when the VM was replaced; the numbers come from the run
