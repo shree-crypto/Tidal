@@ -11,10 +11,20 @@ Files, each copied unchanged from the same path under `ggml/` upstream:
 | `src/` | `ggml-common.h`, `ggml-impl.h`, `ggml-quants.c`, `ggml-quants.h` | Q8_0, Q4_K and Q6_K block formats, quantize and dequantize. |
 | `src/ggml-cpu/` | `quants.c`, `quants.h`, `ggml-cpu-impl.h`, `simd-mappings.h`, `vec.h`, `arch-fallback.h` | Portable dot-product kernels. |
 | `src/ggml-cpu/arch/x86/` | `quants.c` | AVX2 dot-product kernels. |
+| `CMakeLists.txt`, `cmake/` | all | ggml's CMake build. |
+| `include/`, `src/` | the rest of ggml's top-level headers and sources | ggml core (graphs, backends, allocator), built only with the `vulkan` or `cuda` feature. |
+| `src/ggml-vulkan/` | whole directory | llama.cpp's Vulkan backend (`vulkan` feature). |
+| `src/ggml-cuda/` | whole directory | llama.cpp's CUDA backend (`cuda` feature). |
 
-Tidal compiles these with the `cc` crate (`crates/tidal-core/build.rs`) and calls them through
-`crates/tidal-core/csrc/ggml_shim.c` and `crates/tidal-core/src/ggml.rs`. The shim, not this
-directory, supplies the few symbols the files expect from `ggml.c` and `ggml-cpu.c`.
+Tidal compiles the CPU files with the `cc` crate (`crates/tidal-core/build.rs`) and calls them
+through `crates/tidal-core/csrc/ggml_shim.c` and `crates/tidal-core/src/ggml.rs`. Without a GPU
+feature the shim, not this directory, supplies the few symbols the files expect from `ggml.c` and
+`ggml-cpu.c`.
+
+With the `vulkan` or `cuda` feature, `build.rs` builds the ggml core and the backend with CMake
+(`crates/tidal-core/csrc/ggml-gpu/CMakeLists.txt`, CPU backend off) and Tidal calls it through
+`crates/tidal-core/csrc/ggml_gpu.c` and `crates/tidal-core/src/ggml_gpu.rs`. The other ggml
+backends (Metal, SYCL, CANN, OpenCL and so on) are not vendored.
 
 Changes made here: none. If a file must change to fix a build or a bug, list the change in this
 file.

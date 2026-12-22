@@ -8,7 +8,7 @@ Run in PowerShell from the folder holding this file and tidal.exe:
   powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all
 Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | power | summary | all
   all = check, setup, pack, bench, gpu, llama, summary
-  gpu = the same benches with experts on the GPU (Vulkan/DirectX 12; needs a tidal.exe built with --features gpu)   (quality is slower; run it after)
+  gpu = the same benches with experts on the GPU (llama.cpp's Vulkan code, and Tidal's wgpu shaders once; release tidal.exe has both)   (quality is slower; run it after)
   glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
 Disk: about 25 GB free (14 GB checkpoint, 3.7 GB pack, 6.6 GB GGUF files, 0.2 GB llama.cpp),
 plus 11 GB for the optional glimmer step.
@@ -158,6 +158,8 @@ function Step-Gpu {
   $c = @('--pack',$Pack,'--threads',"$Threads",'--tokens',"$Tokens",'--spill-dir',$Spill,'--gpu','on','--gpu-slots','128')
   Log 'GPU bench: 1 agent, exact 4-bit, every refinement plane in RAM'
   Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0')) 'g1-full-allram' | Out-Null
+  Log "GPU bench: 1 agent, exact 4-bit in RAM, Tidal's own wgpu shaders instead of llama.cpp's"
+  Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0','--gpu-backend','wgpu')) 'g2-full-allram-wgpu' | Out-Null
   Log 'GPU bench: 1 agent, Tidal, cache 200 MB, SSD budget 25 MB/token'
   Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0')) 'g4-tidal-25' | Out-Null
   Log 'GPU bench: 1 agent, Tidal, half the experts on the CPU at the same time (--gpu-share 0.5)'
