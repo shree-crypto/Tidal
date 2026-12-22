@@ -51,6 +51,10 @@ This project includes or builds on third-party work:
    - APRO-MoE (Xiong et al., arXiv 2612.16084): non-waiting prefill, reusing unpacked weights
      across tokens, and the optional gate-mass cache policy (exponentially decayed gate weights).
      Implemented from the paper (no code was released); see docs/DESIGN.md.
+   - PagedMoE (Lin et al., arXiv 2611.03173): per-expert error scores from Gaussian inputs and
+     ranking refinements by gate^2 x score, serving any expert from refinement planes already in
+     RAM, and starting each expert as soon as its own planes arrive. Implemented from the paper
+     (no code was released); see docs/DESIGN.md.
    - Pre-gated MoE and related work: predicting the next layer's experts from the current
      hidden state (Tidal's lookahead).
 

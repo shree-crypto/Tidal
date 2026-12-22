@@ -42,13 +42,15 @@ page cache dropped before each run):
 |---|---:|---:|
 | llama.cpp Q4_K_M (mmap, pages from the SSD) | 9.1 | 7.23 |
 | llama.cpp Q2_K (fits in RAM) | 23.2 | 9.33 |
-| **Tidal, top 4 experts refined, 500 MB cache** | **16.2** | **7.85**\* |
+| **Tidal, top 4 experts refined, 500 MB cache** | **16.2**\* | **7.67** |
 
-Speed and perplexity come from separate runs with the same settings. \*The raw output of the 7.85
-perplexity run was not saved; it will be re-run (see [docs/RESULTS.md](docs/RESULTS.md)).
+Speed and perplexity come from separate runs with the same settings. The perplexity is from
+December 22, with the techniques taken from PagedMoE; it was 7.83 before them. \*The speed is
+from the December 21 build; on this VM those techniques made Tidal-mode decode about 4% slower
+(details in [docs/RESULTS.md](docs/RESULTS.md#pagedmoe-techniques-december-22)).
 
-So when the model does not fit, Tidal runs about **1.8x faster than llama.cpp's Q4_K_M** at 9%
-higher perplexity, and gives **16% lower perplexity than Q2_K** at about 70% of its speed.
+So when the model does not fit, Tidal runs about **1.7-1.8x faster than llama.cpp's Q4_K_M** at 6%
+higher perplexity, and gives **18% lower perplexity than Q2_K** at about 70% of its speed.
 
 **Other measured effects**
 
@@ -84,6 +86,9 @@ hf download allenai/OLMoE-1B-7B-0924 --local-dir OLMoE-1B-7B-0924
 # pack it into Tidal's layout: 2-bit base planes, 2-bit refinement planes, 4-bit dense weights
 ./target/release/tidal pack --src OLMoE-1B-7B-0924 --out olmoe.tidal --dense q4k --quant search
 
+# score each expert's base-plane error (seconds; decode uses it to pick which experts to refine)
+./target/release/tidal profile --pack olmoe.tidal
+
 # generate
 ./target/release/tidal run --pack olmoe.tidal --prompt "The capital of France is" --n 32 \
     --mode tidal --refine-top 4 --budget-mb 50 --cache-mb 500
@@ -94,6 +99,7 @@ Other commands:
 | Command | What it does |
 |---|---|
 | `tidal pack` | convert a Hugging Face checkpoint into a pack (`--dense`, `--quant`) |
+| `tidal profile` | score every expert's base-plane error into `profile.bin` (after PagedMoE) |
 | `tidal run` | generate text for one prompt |
 | `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
 | `tidal ppl` | perplexity on a text file through the real decode path |
@@ -158,7 +164,7 @@ Details: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## What is new and what is not
 
-Precision-tiered expert offloading is published work (StrataFlux, RapidMoE, APRO-MoE), and
+Precision-tiered expert offloading is published work (StrataFlux, RapidMoE, APRO-MoE, PagedMoE), and
 predicting the next layer's experts is known as pre-gating. Shared-prefix KV caching follows vLLM.
 Tidal implements these together in one engine. As far as we found, **lending paused agents' KV
 memory to the expert cache** is new. Tidal has not yet been benchmarked against StrataFlux or

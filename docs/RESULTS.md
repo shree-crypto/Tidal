@@ -193,6 +193,64 @@ the CPU, 11.85 with GPU experts, with the same 22.3 MB/token of SSD reads. The k
 every expert output against an f32 reference to 1e-3. With `--gpu-share 0.5` (half the experts on
 the CPU at the same time) OLMoE parity is top-1 0.977, KL 1.6e-4.
 
+## PagedMoE techniques (December 22)
+
+From PagedMoE (arXiv 2611.03173), implemented from the paper. Same VM, OLMoE-1B-7B, `--dense q4k
+--quant search` pack, 4 threads, round-3 text (1,280 scored tokens). Raw files and the scripts:
+[results/pagedmoe/](results/pagedmoe/). Tidal-mode perplexity varies by about 0.5% between
+identical runs (reads finish at different times), so the main rows were run 2 or 3 times; medians.
+
+| Setting | Before | After | Change |
+|---|---:|---:|---:|
+| Top-2, 300 MB cache, 25 MB/token | 8.54 (3 runs) | **8.09** (3 runs) | -5.3% |
+| Top-4, 500 MB cache, 50 MB/token | 7.83 (2 runs) | **7.67** (2 runs) | -2.1% |
+| Base planes only | 10.26 | 10.26 (code unchanged) | |
+| Exact 4-bit (for scale) | 7.47 | | |
+
+After = error-score ranking + resident planes, both now default. Decode SSD reads per token did
+not change (top-2: 22.0 -> 21.6 MB; top-4: 38.7 -> 37.7 MB). The gap to exact 4-bit closed by 42%
+at top-2 and 44% at top-4.
+
+Each part alone (one run each unless noted):
+
+| Top-2, 300 MB | Perplexity | Expert uses refined |
+|---|---:|---:|
+| before (gate ranking) | 8.54 | 18% |
+| error-score ranking only | 8.54 | 18% |
+| resident planes only (gate ranking) | 8.16 | 45% |
+| both | 8.09 (3 runs) | 45% |
+
+| Top-4, 500 MB | Perplexity | Expert uses refined |
+|---|---:|---:|
+| before | 7.83 (2 runs) | 42% |
+| error-score ranking only | 7.77 | 43% |
+| resident planes only (gate ranking) | 7.74 | 69% |
+| both | 7.67 (2 runs) | 69% |
+
+Resident planes do most of the work: refinements already in RAM for other experts now get used.
+The ranking alone is within noise at top-2 and -0.8% at top-4. (A first set of scores, computed
+with the base tables below switched on, gave 8.42 for ranking only at top-2; with the scores of the
+final build it was 8.54.)
+
+Speed, `tidal run`, 64 decode tokens, 3 alternating rounds, medians ([speed.txt](results/pagedmoe/speed.txt)):
+
+| Setting | Decode tok/s before -> after | Prefill (23 tokens) before -> after |
+|---|---:|---:|
+| Base planes only | 14.5 -> 14.7 | 1.66 s -> 1.53 s |
+| Exact 4-bit, 200 MB cache, waits on SSD | 5.06 -> **5.59** | 1.43 s -> 1.26 s |
+| Top-2, 300 MB, 25 MB/token | 13.0 -> 12.5 | 1.59 s -> 1.36 s |
+| Top-4, 500 MB, 50 MB/token | 12.3 -> 11.8 | 1.52 s -> 1.31 s |
+
+The pipelined blocking fetch makes exact decode 10% faster and exact prefill (the default prefill)
+about 13% faster; in exact decode SSD reads also fell from 201 to 183 MB/token. In Tidal mode,
+decode is about 4% slower because more experts run refined (the refined kernel reads both
+planes). `--use-resident off` gives the old speed and quality back.
+
+Base tables (tried, removed): base-plane weight error vs the 4-bit weights fell only 1.6%
+([base_mse.txt](results/pagedmoe/base_mse.txt)), and perplexity got worse: base only 10.26 ->
+10.98, top-2 8.50 -> 8.92 (gate ranking), 8.42 -> 8.76 (score ranking). See
+[DESIGN.md](DESIGN.md#what-came-from-pagedmoe).
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that

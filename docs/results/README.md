@@ -16,6 +16,7 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `ppl_llstyle.jsonl`, `qsearch.jsonl` | Round 3 perplexity, scored like `llama-perplexity` (1,280 tokens) |
 | `ab2.txt` | Round 3 in-RAM speed vs llama.cpp (first twelve lines); the `cg-` lines are a discarded bigger-than-RAM run |
 | `cg2.txt` | Bigger than RAM (3.2 GB cgroup), Tidal vs llama.cpp |
+| `pagedmoe/` | PagedMoE techniques (December 22); see [pagedmoe/README.md](pagedmoe/README.md) |
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3
