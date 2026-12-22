@@ -310,3 +310,44 @@ fn pinned_refinements_live_outside_the_cache() {
     assert!(s.base_error_energy(1, 2) > 0.0);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn stale_policy_keeps_the_plane_the_next_layer_needs() {
+    // three layers: an LRU cache evicts layer 2's plane (used last token) to make room in
+    // layer 1, though layer 2 is visited next; the stale policy evicts layer 0's plane instead
+    let root = temp_dir("store-stale");
+    let (src, dir) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    let mut t = Tiny::new(Family::Qwen3Moe);
+    t.layers = 3;
+    write_checkpoint(&src, &t, 5);
+    pack(&src, &dir, DType::Bf16).unwrap();
+    for stale in [false, true] {
+        let s = open(&dir, 2, false);
+        if stale {
+            s.evict_stale();
+        }
+        // token 0 reaches layer 2 and uses expert 0 there
+        s.set_layer(2);
+        assert!(s.request(2, 0));
+        s.drain();
+        assert!(s.try_low(2, 0).is_some());
+        s.tick(1);
+        // token 1: layer 0 uses expert 0, then layer 1 needs a new plane
+        s.set_layer(0);
+        assert!(s.request(0, 0));
+        s.drain();
+        assert!(s.try_low(0, 0).is_some());
+        s.set_layer(1);
+        assert!(s.request(1, 0));
+        s.drain();
+        let (kept, gone) = if stale {
+            ((2, 0), (0, 0))
+        } else {
+            ((0, 0), (2, 0))
+        };
+        assert_eq!(s.state(kept.0, kept.1), 2, "stale={stale}");
+        assert_eq!(s.state(gone.0, gone.1), 0, "stale={stale}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}

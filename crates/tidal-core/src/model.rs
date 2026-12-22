@@ -597,6 +597,7 @@ impl Model {
     ) -> Vec<f32> {
         let cfg = &self.cfg;
         let h = cfg.hidden;
+        self.store.set_layer(l);
         let routes = self.route(l, x, n);
         self.store
             .observe(l, routes.iter().flat_map(|r| r.iter().copied()));

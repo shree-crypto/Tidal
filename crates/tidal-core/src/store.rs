@@ -112,6 +112,38 @@ impl Mass {
     }
 }
 
+/// Layer-cyclic eviction state (`--cache-policy stale`), after SpecMD's Least-Stale policy
+/// (arXiv 2602.03921): experts are visited in layer order once per pass, so plain LRU evicts
+/// exactly the planes the next layers are about to use. Here recency is counted in *visits of the
+/// entry's own layer* since its last use (layer visits it missed), and among equally stale entries
+/// the one whose layer comes up last in the cycle goes first (Belady order for a cyclic scan).
+struct Stale {
+    layers: usize,
+    experts: usize,
+    /// layer the forward pass is in now
+    cur: usize,
+    /// token clock (`Cache::tok`) at each key's latest use or arrival
+    pass: HashMap<u32, u64>,
+}
+
+impl Stale {
+    /// (layer visits missed since last use, cyclic distance to the next visit of the key's layer)
+    fn score(&self, k: u32, tok: u64) -> (u64, usize) {
+        let l = k as usize / self.experts;
+        let n = self.layers;
+        let p = self.pass.get(&k).copied().unwrap_or(0);
+        // layers up to `cur` were already visited in this pass; later ones not yet
+        let visited = if l <= self.cur {
+            tok
+        } else {
+            tok.saturating_sub(1)
+        };
+        let missed = visited.saturating_sub(p);
+        let dist = (l + n - self.cur - 1) % n + 1;
+        (missed, dist)
+    }
+}
+
 /// Keyed by `layer * experts + expert`; capacity is counted in records, not bytes.
 struct Cache {
     map: HashMap<u32, Entry>,
@@ -125,6 +157,8 @@ struct Cache {
     tok: u64,
     /// keys protected from eviction until the token clock passes the value (forecast, restore)
     protect: HashMap<u32, u64>,
+    /// when set, eviction follows layer-cyclic staleness instead of recency
+    stale: Option<Stale>,
 }
 
 impl Cache {
@@ -133,9 +167,25 @@ impl Cache {
     }
     /// Eviction rank of a key: lower goes first.
     fn rank(&self, k: u32, last: u64) -> (f32, u64) {
+        if let Some(st) = &self.stale {
+            // most missed visits first, then the layer that comes up last, then least recent
+            let (missed, dist) = st.score(k, self.tok);
+            let far = (st.layers + 1 - dist) as u64;
+            return (
+                -(missed.min(1 << 24) as f32),
+                (far << 44) | (last & ((1 << 44) - 1)),
+            );
+        }
         match &self.mass {
             Some(m) => (m.at(k as usize), last),
             None => (0.0, last),
+        }
+    }
+    /// Note a use (or arrival) of `k` for the stale policy.
+    fn touch(&mut self, k: u32) {
+        let tok = self.tok;
+        if let Some(st) = &mut self.stale {
+            st.pass.insert(k, tok);
         }
     }
     /// Evict ready entries until `want_free` more entries fit under the capacity: least recently
@@ -290,6 +340,7 @@ impl ExpertStore {
                 mass: None,
                 tok: 0,
                 protect: HashMap::new(),
+                stale: None,
             }),
             Condvar::new(),
         ));
@@ -333,6 +384,7 @@ impl ExpertStore {
                     if ok && still_wanted && fits {
                         c.clock += 1;
                         let last = c.clock;
+                        c.touch(key);
                         c.map.insert(
                             key,
                             Entry::Ready {
@@ -404,7 +456,9 @@ impl ExpertStore {
         match c.map.get_mut(&k) {
             Some(Entry::Ready { buf, last }) => {
                 *last = now;
-                Some(buf.clone())
+                let b = buf.clone();
+                c.touch(k);
+                Some(b)
             }
             _ => None,
         }
@@ -471,7 +525,9 @@ impl ExpertStore {
                 match c.map.get_mut(&k) {
                     Some(Entry::Ready { buf, last }) => {
                         *last = now;
-                        return Some(buf.clone());
+                        let b = buf.clone();
+                        c.touch(k);
+                        return Some(b);
                     }
                     Some(Entry::Loading) => {
                         self.cache.1.wait(&mut c);
@@ -539,6 +595,26 @@ impl ExpertStore {
             t: 0,
             ln_gamma: -std::f64::consts::LN_2 / half_life.max(1.0),
         });
+    }
+
+    /// Evict by layer-cyclic staleness instead of recency (`--cache-policy stale`, after SpecMD's
+    /// Least-Stale policy, arXiv 2602.03921). The forward pass reports its layer with
+    /// [`ExpertStore::set_layer`].
+    pub fn evict_stale(&self) {
+        self.cache.0.lock().stale = Some(Stale {
+            layers: self.layers,
+            experts: self.experts,
+            cur: 0,
+            pass: HashMap::new(),
+        });
+    }
+
+    /// Tell the stale policy which layer the forward pass is in (no-op for other policies).
+    pub fn set_layer(&self, l: usize) {
+        let mut c = self.cache.0.lock();
+        if let Some(st) = &mut c.stale {
+            st.cur = l;
+        }
     }
 
     /// Whether gate-mass tracking is on.

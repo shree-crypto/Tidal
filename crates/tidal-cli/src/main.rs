@@ -34,7 +34,8 @@
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
-//!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
+//!   --cache-policy lru|mass|stale  keep refinements by recency (default), decayed gate mass, or
+//!                              layer-cyclic staleness (after SpecMD's Least-Stale)
 //!   --half-life 1024           gate-mass half-life in tokens (mass policy)
 //!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
 //!   --kv q4|f32                KV cache format (default q4)
@@ -166,7 +167,8 @@ fn load_model(a: &Args) -> Result<Model> {
     match a.s("cache-policy", "lru").as_str() {
         "mass" => m.store.track_mass(a.n("half-life", 1024.0f64)?),
         "lru" => {}
-        o => bail!("--cache-policy {o}: use mass or lru"),
+        "stale" => m.store.evict_stale(),
+        o => bail!("--cache-policy {o}: use lru, mass or stale"),
     }
     let floor_mb: f64 = a.n("floor-mb", 0.0)?;
     if floor_mb > 0.0 {
