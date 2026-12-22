@@ -1,0 +1,10 @@
+{
+ "machine": "4 vCPU Intel Xeon cloud VM, 2.1 GHz, AVX-512 + AVX-VNNI, 15 GB RAM, Linux, cloud block storage, direct I/O",
+ "date": "2026-12-22",
+ "tidal_code": "main d7dc157 + PR #18 + PR #20 + PR #25 (local merge commit 433edff; crates/ tree 6d81d4b24a613bbcc574497eebbed556a29eaf43); main also has #26-#28 since, which do not touch the CPU path",
+ "tidal_pack": "olmoe-q4k-s: tidal pack --dense q4k --quant search, then tidal profile (file hashes in each tidal manifest)",
+ "llama_cpp": "ggml-org/llama.cpp 2335c5adfb85b206ee86e72d1f9a94ebae9241e7, built from source with -DGGML_NATIVE=ON, CPU only; llama-server defaults otherwise (mmap, CPU repack)",
+ "gguf": "allenai/OLMoE-1B-7B-0924-GGUF q4_k_m and q2_k (hashes in each llama manifest)",
+ "prompts": "tools/bench/make_tasks.py (seed 11), copies in tasks/; identical token ids for both engines",
+ "notes": "tidal-2bit tool and code timings were rerun because a build overlapped the first run; first-timing/ keeps those outputs (texts identical)"
+}

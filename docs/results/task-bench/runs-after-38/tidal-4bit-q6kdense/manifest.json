@@ -1,0 +1,77 @@
+{
+ "engine": "tidal",
+ "commands": [
+  [
+   "/home/claude/bin/tidal-main38",
+   "gen",
+   "--pack",
+   "/home/claude/models/olmoe-q6k-s38.tidal",
+   "--prompts",
+   "/home/claude/bench/tasks/tool.jsonl",
+   "--out",
+   "/home/claude/bench/runs-pr38/tidal-4bit-q6kdense/tool.jsonl",
+   "--threads",
+   "4",
+   "--mode",
+   "full",
+   "--cache-mb",
+   "4000"
+  ],
+  [
+   "/home/claude/bin/tidal-main38",
+   "gen",
+   "--pack",
+   "/home/claude/models/olmoe-q6k-s38.tidal",
+   "--prompts",
+   "/home/claude/bench/tasks/code.jsonl",
+   "--out",
+   "/home/claude/bench/runs-pr38/tidal-4bit-q6kdense/code.jsonl",
+   "--threads",
+   "4",
+   "--mode",
+   "full",
+   "--cache-mb",
+   "4000"
+  ],
+  [
+   "/home/claude/bin/tidal-main38",
+   "gen",
+   "--pack",
+   "/home/claude/models/olmoe-q6k-s38.tidal",
+   "--prompts",
+   "/home/claude/bench/tasks/retrieval.jsonl",
+   "--out",
+   "/home/claude/bench/runs-pr38/tidal-4bit-q6kdense/retrieval.jsonl",
+   "--threads",
+   "4",
+   "--mode",
+   "full",
+   "--cache-mb",
+   "4000"
+  ]
+ ],
+ "bin_rev": null,
+ "pack": "/home/claude/models/olmoe-q6k-s38.tidal",
+ "pack_files": {
+  "tidal.json": "c344e6959b2d88eb8b0c6bf975d30ffd1075d324ffef383eebd98be9326cca60",
+  "dense.bin": "eec711ba25cbd1d87e39a833cc8f2cc4fd95b791048079b33abc8e0b2b0b599d",
+  "base.bin": "ab638df50fa3dab301cef3088b9d83336569ce2946b48c4420ff57a8778889e4",
+  "low.bin": "8907b276408580ebd17bf28c7d9d2d814c9614d897552adfdd9f931de134a5d3"
+ },
+ "name": "tidal-4bit-q6kdense",
+ "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+ "peak_rss_gb": 4.665904,
+ "families": [
+  "tool",
+  "code",
+  "retrieval"
+ ],
+ "threads": 4,
+ "seconds": 677.3645825386047,
+ "date": "2026-12-22T15:31:02Z",
+ "tasks": {
+  "tool": "732f335be4655b4027cdba04e33ee2b7ca02793a34acfab423ee384e9945510e",
+  "code": "80c009f28db6609da1d5517b60491744c40afb80be9f3a8417fc4823fd149630",
+  "retrieval": "ef20886b7a6bf31cc0f59b1893aa32a900703d4285a80274ef1770921b48c01a"
+ }
+}

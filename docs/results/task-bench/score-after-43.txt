@@ -1,0 +1,21 @@
+
+tool
+  llama-q4_k_m            65/80   81.2%  [71.3, 88.3]  valid 80/80  prefill   51.2 tok/s  decode  17.9 tok/s
+  tidal-200mb             64/80   80.0%  [70.0, 87.3]  valid 80/80  prefill   23.6 tok/s  decode  19.1 tok/s
+  tidal-4bit              59/80   73.8%  [63.2, 82.1]  valid 79/80  prefill   45.0 tok/s  decode  27.8 tok/s
+    llama-q4_k_m minus tidal-4bit: +7.5 points [+1.2, +15.0]
+    tidal-200mb minus tidal-4bit: +6.2 points [+1.2, +12.5]
+
+retrieval
+  llama-q4_k_m            22/24   91.7%  [74.2, 97.7]  prefill   81.2 tok/s  decode  16.5 tok/s
+  tidal-200mb             15/24   62.5%  [42.7, 78.8]  prefill  147.6 tok/s  decode  18.9 tok/s
+  tidal-4bit              15/24   62.5%  [42.7, 78.8]  prefill  150.7 tok/s  decode  24.6 tok/s
+    llama-q4_k_m minus tidal-4bit: +29.2 points [+12.5, +45.8]
+    tidal-200mb minus tidal-4bit: +0.0 points [+0.0, +0.0]
+
+code
+  llama-q4_k_m            29/30   96.7%  [83.3, 99.4]  prefill   61.3 tok/s  decode  21.0 tok/s
+  tidal-200mb             25/30   83.3%  [66.4, 92.7]  prefill   31.3 tok/s  decode  22.7 tok/s
+  tidal-4bit              26/30   86.7%  [70.3, 94.7]  prefill  118.2 tok/s  decode  31.5 tok/s
+    llama-q4_k_m minus tidal-4bit: +10.0 points [+0.0, +23.3]
+    tidal-200mb minus tidal-4bit: -3.3 points [-10.0, +0.0]

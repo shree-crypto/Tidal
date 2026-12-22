@@ -1,0 +1,9 @@
+
+retrieval
+  llama-q4_k_m            68/96   70.8%  [61.1, 79.0]  prefill   85.7 tok/s  decode  16.8 tok/s
+  tidal-4bit-build38      64/96   66.7%  [56.8, 75.3]  prefill   38.0 tok/s  decode  13.7 tok/s
+  tidal-4bit-build43      54/96   56.2%  [46.3, 65.7]  prefill  152.0 tok/s  decode  25.1 tok/s
+  tidal-4bit-build43-kvf32  59/96   61.5%  [51.5, 70.6]  prefill   92.2 tok/s  decode  16.9 tok/s
+    llama-q4_k_m minus tidal-4bit-build38: +4.2 points [-5.2, +13.5]
+    tidal-4bit-build43 minus tidal-4bit-build38: -10.4 points [-19.8, -1.0]
+    tidal-4bit-build43-kvf32 minus tidal-4bit-build38: -5.2 points [-12.5, +2.1]
