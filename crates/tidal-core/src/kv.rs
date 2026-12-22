@@ -605,7 +605,9 @@ mod tests {
 
     fn attend_all(c: &KvCache, n: usize) -> Vec<f32> {
         let (heads, hd) = (4, 32);
-        let q: Vec<f32> = (0..heads * hd).map(|i| ((i * 7 % 13) as f32 - 6.0) / 3.0).collect();
+        let q: Vec<f32> = (0..heads * hd)
+            .map(|i| ((i * 7 % 13) as f32 - 6.0) / 3.0)
+            .collect();
         let mut out = Vec::new();
         for l in 0..c.layers {
             let mut o = vec![0f32; heads * hd];
@@ -643,10 +645,8 @@ mod tests {
         for mode in [KvMode::F32, KvMode::Q4] {
             let mut c = cache_with(mode, 2, 21, 5);
             let want = attend_all(&c, 21);
-            let path = std::env::temp_dir().join(format!(
-                "tidal-kv-spill-{}-{mode:?}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("tidal-kv-spill-{}-{mode:?}", std::process::id()));
             let n = c.spill(&path).unwrap();
             assert_eq!(n, 21 * c.bytes_per_token());
             assert_eq!(c.bytes(), 0, "{mode:?}: spill frees the private KV");
@@ -700,7 +700,11 @@ mod tests {
         pool.publish(&mut c, &toks_b[..2 * BLOCK]);
         assert_eq!(pool.blocks(), 4);
         let mut probe = KvCache::new(KvMode::Q4, 1, 64, 32);
-        assert_eq!(pool.attach(&mut probe, &toks_a, n), 0, "a's blocks were evicted");
+        assert_eq!(
+            pool.attach(&mut probe, &toks_a, n),
+            0,
+            "a's blocks were evicted"
+        );
         let mut probe = KvCache::new(KvMode::Q4, 1, 64, 32);
         assert_eq!(pool.attach(&mut probe, &toks_b, n), 4 * BLOCK);
         assert_eq!(pool.lookups, 2);

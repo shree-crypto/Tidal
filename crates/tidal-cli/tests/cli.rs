@@ -50,7 +50,10 @@ fn packed(root: &Path, dense: &str) -> PathBuf {
         "--dense",
         dense,
     ]);
-    assert!(out.join("tokenizer.json").exists(), "pack copies the tokenizer");
+    assert!(
+        out.join("tokenizer.json").exists(),
+        "pack copies the tokenizer"
+    );
     out
 }
 
@@ -58,7 +61,12 @@ fn packed(root: &Path, dense: &str) -> PathBuf {
 fn help_lists_the_commands() {
     for args in [&[][..], &["help"][..], &["--help"][..]] {
         let out = ok(args);
-        for cmd in ["tidal pack", "tidal run", "tidal bench", "--mode tidal|base|full"] {
+        for cmd in [
+            "tidal pack",
+            "tidal run",
+            "tidal bench",
+            "--mode tidal|base|full",
+        ] {
             assert!(out.contains(cmd), "help lacks {cmd:?}");
         }
     }
@@ -77,8 +85,21 @@ fn pack_info_and_logits() {
     for step in ["off", "on"] {
         let out = root.join(format!("logits-{step}.json"));
         ok(&[
-            "logits", "--pack", p, "--ids", "1,2,3,4,5", "--out", out.to_str().unwrap(),
-            "--mode", "full", "--kv", "f32", "--stepwise", step, "--cache-mb", "8",
+            "logits",
+            "--pack",
+            p,
+            "--ids",
+            "1,2,3,4,5",
+            "--out",
+            out.to_str().unwrap(),
+            "--mode",
+            "full",
+            "--kv",
+            "f32",
+            "--stepwise",
+            step,
+            "--cache-mb",
+            "8",
         ]);
         let j: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
@@ -88,15 +109,24 @@ fn pack_info_and_logits() {
         assert_eq!(j["last_logits"].as_array().unwrap().len(), 256);
         runs.push(j);
     }
+    let (prefill, step) = (&runs[0]["positions"], &runs[1]["positions"]);
     for i in 0..5 {
         assert_eq!(
-            runs[0]["positions"][i]["top"][0][0], runs[1]["positions"][i]["top"][0][0],
+            prefill[i]["top"][0][0], step[i]["top"][0][0],
             "position {i}"
         );
     }
     // text input goes through the pack's tokenizer
     let out = root.join("logits-text.json");
-    ok(&["logits", "--pack", p, "--text-in", "w1 w2 w3", "--out", out.to_str().unwrap()]);
+    ok(&[
+        "logits",
+        "--pack",
+        p,
+        "--text-in",
+        "w1 w2 w3",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
     let j: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(j["ids"], serde_json::json!([1, 2, 3]));
@@ -108,13 +138,28 @@ fn run_ppl_and_bench() {
     let root = temp_dir("cli-run");
     let pack = packed(&root, "bf16");
     let p = pack.to_str().unwrap();
-    ok(&["run", "--pack", p, "--prompt", "w5 w6 w7", "--n", "4", "--direct", "off"]);
+    ok(&[
+        "run", "--pack", p, "--prompt", "w5 w6 w7", "--n", "4", "--direct", "off",
+    ]);
     let text = root.join("text.txt");
     let words: Vec<String> = (0..200).map(|i| format!("w{}", i * 31 % 250)).collect();
     std::fs::write(&text, words.join(" ")).unwrap();
     let out = ok(&[
-        "ppl", "--pack", p, "--text", text.to_str().unwrap(), "--ctx", "64", "--prefix", "8",
-        "--mode", "tidal", "--budget-mb", "1", "--threads", "2",
+        "ppl",
+        "--pack",
+        p,
+        "--text",
+        text.to_str().unwrap(),
+        "--ctx",
+        "64",
+        "--prefix",
+        "8",
+        "--mode",
+        "tidal",
+        "--budget-mb",
+        "1",
+        "--threads",
+        "2",
     ]);
     let j: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     // 200 tokens in chunks of 64: 3 full chunks and a tail of 8, each scored after an 8-token prefix
@@ -122,18 +167,51 @@ fn run_ppl_and_bench() {
     let ppl = j["ppl"].as_f64().unwrap();
     assert!(ppl.is_finite() && ppl > 1.0, "ppl {ppl}");
     let spill = root.join("spill");
-    for extra in [&["--lending", "on", "--batch", "on"][..], &["--lending", "off"][..]] {
+    for extra in [
+        &["--lending", "on", "--batch", "on"][..],
+        &["--lending", "off"][..],
+    ] {
         let mut args = vec![
-            "bench", "--pack", p, "--agents", "2", "--tokens", "6", "--pause-every", "3",
-            "--pause-len", "2", "--ctx", "256", "--cache-mb", "4", "--reserve-mb", "1",
-            "--spill-dir", spill.to_str().unwrap(),
+            "bench",
+            "--pack",
+            p,
+            "--agents",
+            "2",
+            "--tokens",
+            "6",
+            "--pause-every",
+            "3",
+            "--pause-len",
+            "2",
+            "--ctx",
+            "256",
+            "--cache-mb",
+            "4",
+            "--reserve-mb",
+            "1",
+            "--spill-dir",
+            spill.to_str().unwrap(),
         ];
         args.extend_from_slice(extra);
         ok(&args);
     }
     ok(&[
-        "bench", "--pack", p, "--agents", "2", "--tokens", "4", "--shared-prefix", "on",
-        "--prefix-cache", "on", "--ctx", "1024", "--cache-mb", "4", "--spill-dir",
+        "bench",
+        "--pack",
+        p,
+        "--agents",
+        "2",
+        "--tokens",
+        "4",
+        "--shared-prefix",
+        "on",
+        "--prefix-cache",
+        "on",
+        "--ctx",
+        "1024",
+        "--cache-mb",
+        "4",
+        "--spill-dir",
         spill.to_str().unwrap(),
     ]);
     std::fs::remove_dir_all(&root).ok();
@@ -147,15 +225,50 @@ fn bad_options_give_clear_errors() {
     let out = root.join("x.json");
     let o = out.to_str().unwrap();
     fails(&["info"], "missing --pack");
-    fails(&["logits", "--pack", p, "--ids", "1", "--out", o, "--mode", "fast"], "--mode must be");
-    fails(&["logits", "--pack", p, "--ids", "1", "--out", o, "--kv", "q8"], "--kv must be");
-    fails(&["logits", "--pack", p, "--ids", "1", "--out", o, "--readers", "x"], "--readers: cannot parse");
-    fails(&["logits", "--pack", p, "--ids", "1,a", "--out", o], "invalid digit");
-    fails(&["pack", "--src", p, "--out", o, "--dense", "fp8"], "--dense fp8");
-    fails(&["pack", "--src", p, "--out", o, "--quant", "gptq"], "--quant gptq");
+    fails(
+        &[
+            "logits", "--pack", p, "--ids", "1", "--out", o, "--mode", "fast",
+        ],
+        "--mode must be",
+    );
+    fails(
+        &[
+            "logits", "--pack", p, "--ids", "1", "--out", o, "--kv", "q8",
+        ],
+        "--kv must be",
+    );
+    fails(
+        &[
+            "logits",
+            "--pack",
+            p,
+            "--ids",
+            "1",
+            "--out",
+            o,
+            "--readers",
+            "x",
+        ],
+        "--readers: cannot parse",
+    );
+    fails(
+        &["logits", "--pack", p, "--ids", "1,a", "--out", o],
+        "invalid digit",
+    );
+    fails(
+        &["pack", "--src", p, "--out", o, "--dense", "fp8"],
+        "--dense fp8",
+    );
+    fails(
+        &["pack", "--src", p, "--out", o, "--quant", "gptq"],
+        "--quant gptq",
+    );
     if !cfg!(feature = "pjrt") {
         fails(&["devices", "--pjrt", "x.so"], "no accelerator plugins");
-        fails(&["run", "--pack", p, "--prompt", "w1", "--pjrt", "x.so"], "no accelerator plugins");
+        fails(
+            &["run", "--pack", p, "--prompt", "w1", "--pjrt", "x.so"],
+            "no accelerator plugins",
+        );
     }
     std::fs::remove_dir_all(&root).ok();
 }

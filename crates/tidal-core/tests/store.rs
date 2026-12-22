@@ -42,12 +42,19 @@ fn reads_land_in_cache_with_the_right_bytes() {
         assert_eq!(s.state(1, 3), 0);
         assert!(s.try_low(1, 3).is_none());
         assert!(s.request(1, 3));
-        assert!(!s.request(1, 3), "a second request for the same record is a no-op");
+        assert!(
+            !s.request(1, 3),
+            "a second request for the same record is a no-op"
+        );
         s.drain();
         assert_eq!(s.state(1, 3), 2);
         assert_eq!((s.resident(), s.loading()), (1, 0));
         let got = s.try_low(1, 3).unwrap();
-        assert_eq!(got.as_slice(), &low_record(&dir, &s, 1, 3)[..], "magnitude={magnitude}");
+        assert_eq!(
+            got.as_slice(),
+            &low_record(&dir, &s, 1, 3)[..],
+            "magnitude={magnitude}"
+        );
         // a blocking fetch of a resident record returns the same buffer without a new read
         let reads = s.stats.reads.load(Relaxed);
         let again = s.fetch_blocking(1, 3).unwrap();
@@ -57,7 +64,10 @@ fn reads_land_in_cache_with_the_right_bytes() {
         let meta = PackMeta::load(&dir).unwrap();
         let base = std::fs::read(dir.join("base.bin")).unwrap();
         let k = s.experts + 3;
-        assert_eq!(s.base(1, 3), &base[k * meta.base_rec..(k + 1) * meta.base_rec]);
+        assert_eq!(
+            s.base(1, 3),
+            &base[k * meta.base_rec..(k + 1) * meta.base_rec]
+        );
         assert_eq!(s.base_bytes_total(), base.len());
     }
     std::fs::remove_dir_all(&root).ok();

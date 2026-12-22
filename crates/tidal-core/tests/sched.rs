@@ -23,7 +23,8 @@ fn engine(name: &str, lending: bool, guard: f64) -> (std::path::PathBuf, Engine)
     let kv_reserve = CTX * m.new_session(KvMode::Q4).kv.bytes_per_token();
     // room for the fixed parts, two agents' KV and 1 MB of cache
     let reserve = 1 << 20;
-    let budget = m.dense_bytes() + m.store.base_bytes_total() + reserve + 2 * kv_reserve + (1 << 20);
+    let budget =
+        m.dense_bytes() + m.store.base_bytes_total() + reserve + 2 * kv_reserve + (1 << 20);
     let e = Engine::new(
         m,
         2,
@@ -50,7 +51,10 @@ fn opts() -> RunOpts {
 #[test]
 fn lending_grows_the_cache_and_restores_kv_exactly() {
     let (root, mut e) = engine("sched-lend", true, 0.25);
-    assert_eq!(e.model.store.capacity() / e.model.store.low_rec, e.cache_capacity() / e.model.store.low_rec);
+    assert_eq!(
+        e.model.store.capacity() / e.model.store.low_rec,
+        e.cache_capacity() / e.model.store.low_rec
+    );
     let prompt: Vec<u32> = (0..10).map(|i| i * 7).collect();
     for i in 0..2 {
         let Engine { model, agents, .. } = &mut e;
@@ -108,7 +112,18 @@ fn a_budget_too_small_leaves_no_cache() {
     write_checkpoint(&src, &Tiny::new(Family::Qwen3Moe), 9);
     pack(&src, &out, DType::Bf16).unwrap();
     let m = Model::load(&out, 1 << 20, 1, false).unwrap();
-    let e = Engine::new(m, 1, KvMode::Q4, CTX, 1000, 0, true, 0.25, root.join("spill")).unwrap();
+    let e = Engine::new(
+        m,
+        1,
+        KvMode::Q4,
+        CTX,
+        1000,
+        0,
+        true,
+        0.25,
+        root.join("spill"),
+    )
+    .unwrap();
     assert_eq!(e.cache_capacity(), 0);
     assert_eq!(e.model.store.capacity(), 0);
     std::fs::remove_dir_all(&root).ok();

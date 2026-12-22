@@ -308,7 +308,10 @@ mod tests {
             c.expert_names(0, 1)[2],
             "model.layers.0.block_sparse_moe.experts.1.w2.weight"
         );
-        assert_eq!(c.router_name(1), "model.layers.1.block_sparse_moe.gate.weight");
+        assert_eq!(
+            c.router_name(1),
+            "model.layers.1.block_sparse_moe.gate.weight"
+        );
     }
 
     #[test]

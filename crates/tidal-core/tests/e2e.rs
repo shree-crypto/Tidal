@@ -123,13 +123,19 @@ fn every_family_packs_and_runs() {
         let mut s1 = m.new_session(KvMode::F32);
         let all = m.forward(&mut s1, &toks, &full(), true);
         assert_eq!(all.len(), toks.len() * t.vocab);
-        assert!(all.iter().all(|x| x.is_finite()), "{fam:?}: non-finite logits");
+        assert!(
+            all.iter().all(|x| x.is_finite()),
+            "{fam:?}: non-finite logits"
+        );
         let mut s2 = m.new_session(KvMode::F32);
         let mut step = Vec::new();
         for &x in &toks {
             step.extend(m.forward(&mut s2, &[x], &full(), false));
         }
-        assert!(close(&all, &step, 1e-3), "{fam:?}: prefill and decode differ");
+        assert!(
+            close(&all, &step, 1e-3),
+            "{fam:?}: prefill and decode differ"
+        );
         // base planes alone give different but finite logits
         let mut s3 = m.new_session(KvMode::F32);
         let base = RunOpts {
@@ -139,7 +145,10 @@ fn every_family_packs_and_runs() {
         };
         let lb = m.forward(&mut s3, &toks, &base, true);
         assert!(lb.iter().all(|x| x.is_finite()));
-        assert_ne!(lb, all, "{fam:?}: base planes should differ from exact 4-bit");
+        assert_ne!(
+            lb, all,
+            "{fam:?}: base planes should differ from exact 4-bit"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }
@@ -234,7 +243,10 @@ fn tidal_matches_full_once_planes_are_resident() {
     for &x in &toks {
         got.extend(m.forward(&mut b, &[x], &opts, false));
     }
-    assert!(close(&want, &got, 1e-5), "Tidal with resident planes != exact");
+    assert!(
+        close(&want, &got, 1e-5),
+        "Tidal with resident planes != exact"
+    );
     assert_eq!(m.store.stats.reads.load(Relaxed), reads);
     assert_eq!(
         m.stats.cand_refined.load(Relaxed),
@@ -286,7 +298,10 @@ fn exact_mode_without_cache_reads_privately() {
     let out = packed(&root, &t, DType::Bf16);
     let cached = Model::load(&out, 64 << 20, 1, false).unwrap();
     let uncached = Model::load(&out, 0, 1, false).unwrap();
-    let (mut a, mut b) = (cached.new_session(KvMode::F32), uncached.new_session(KvMode::F32));
+    let (mut a, mut b) = (
+        cached.new_session(KvMode::F32),
+        uncached.new_session(KvMode::F32),
+    );
     let want = cached.forward(&mut a, &toks(), &full(), true);
     let got = uncached.forward(&mut b, &toks(), &full(), true);
     assert_eq!(want, got);

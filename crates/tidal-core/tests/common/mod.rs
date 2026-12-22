@@ -93,10 +93,30 @@ pub fn write_checkpoint(dir: &Path, t: &Tiny, seed: u64) {
     for l in 0..t.layers {
         let p = format!("model.layers.{l}");
         let (qd, kd) = (t.heads * hd, t.kv_heads * hd);
-        add(format!("{p}.self_attn.q_proj.weight"), vec![qd, h], 0.1, false);
-        add(format!("{p}.self_attn.k_proj.weight"), vec![kd, h], 0.1, false);
-        add(format!("{p}.self_attn.v_proj.weight"), vec![kd, h], 0.1, false);
-        add(format!("{p}.self_attn.o_proj.weight"), vec![h, qd], 0.1, false);
+        add(
+            format!("{p}.self_attn.q_proj.weight"),
+            vec![qd, h],
+            0.1,
+            false,
+        );
+        add(
+            format!("{p}.self_attn.k_proj.weight"),
+            vec![kd, h],
+            0.1,
+            false,
+        );
+        add(
+            format!("{p}.self_attn.v_proj.weight"),
+            vec![kd, h],
+            0.1,
+            false,
+        );
+        add(
+            format!("{p}.self_attn.o_proj.weight"),
+            vec![h, qd],
+            0.1,
+            false,
+        );
         match t.family {
             // RMSNorm over each head
             Family::Qwen3Moe => {
@@ -111,22 +131,52 @@ pub fn write_checkpoint(dir: &Path, t: &Tiny, seed: u64) {
             Family::Mixtral => {}
         }
         add(format!("{p}.input_layernorm.weight"), vec![h], 0.0, true);
-        add(format!("{p}.post_attention_layernorm.weight"), vec![h], 0.0, true);
+        add(
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![h],
+            0.0,
+            true,
+        );
         let (moe, names) = match t.family {
             Family::Mixtral => ("block_sparse_moe", ["w1", "w3", "w2"]),
             _ => ("mlp", ["gate_proj", "up_proj", "down_proj"]),
         };
-        add(format!("{p}.{moe}.gate.weight"), vec![t.experts, h], 0.3, false);
+        add(
+            format!("{p}.{moe}.gate.weight"),
+            vec![t.experts, h],
+            0.3,
+            false,
+        );
         for x in 0..t.experts {
             let e = format!("{p}.{moe}.experts.{x}");
-            add(format!("{e}.{}.weight", names[0]), vec![t.inter, h], 0.1, false);
-            add(format!("{e}.{}.weight", names[1]), vec![t.inter, h], 0.1, false);
-            add(format!("{e}.{}.weight", names[2]), vec![h, t.inter], 0.1, false);
+            add(
+                format!("{e}.{}.weight", names[0]),
+                vec![t.inter, h],
+                0.1,
+                false,
+            );
+            add(
+                format!("{e}.{}.weight", names[1]),
+                vec![t.inter, h],
+                0.1,
+                false,
+            );
+            add(
+                format!("{e}.{}.weight", names[2]),
+                vec![h, t.inter],
+                0.1,
+                false,
+            );
         }
     }
     let views: HashMap<String, TensorView> = tensors
         .iter()
-        .map(|(n, s, d)| (n.clone(), TensorView::new(Dtype::BF16, s.clone(), d).unwrap()))
+        .map(|(n, s, d)| {
+            (
+                n.clone(),
+                TensorView::new(Dtype::BF16, s.clone(), d).unwrap(),
+            )
+        })
         .collect();
     safetensors::serialize_to_file(&views, &None, &dir.join("model.safetensors")).unwrap();
     std::fs::write(dir.join("config.json"), config_json(t).to_string()).unwrap();

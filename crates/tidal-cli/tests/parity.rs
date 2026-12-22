@@ -33,7 +33,10 @@ fn load(p: &Path) -> Value {
 /// Share of positions with the same top-1 token, and the KL divergence at the last position.
 fn compare(a: &Value, b: &Value) -> (f64, f64) {
     assert_eq!(a["ids"], b["ids"], "different inputs");
-    let (pa, pb) = (a["positions"].as_array().unwrap(), b["positions"].as_array().unwrap());
+    let (pa, pb) = (
+        a["positions"].as_array().unwrap(),
+        b["positions"].as_array().unwrap(),
+    );
     let top1 = pa
         .iter()
         .zip(pb)
@@ -41,7 +44,12 @@ fn compare(a: &Value, b: &Value) -> (f64, f64) {
         .count() as f64
         / pa.len() as f64;
     let lsm = |v: &Value| {
-        let v: Vec<f64> = v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        let v: Vec<f64> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect();
         let m = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let z = v.iter().map(|x| (x - m).exp()).sum::<f64>().ln();
         v.into_iter().map(|x| x - m - z).collect::<Vec<_>>()
@@ -59,14 +67,22 @@ fn qwen3_tiny_matches_transformers() {
     let root = std::env::temp_dir().join(format!("tidal-parity-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    run(Command::new(&py).arg(tools.join("qwen3_tiny_make.py")).current_dir(&root));
+    run(Command::new(&py)
+        .arg(tools.join("qwen3_tiny_make.py"))
+        .current_dir(&root));
     let ck = root.join("qwen3-tiny");
     let ids: Vec<String> = (0..40).map(|i| ((i * 97 + 13) % 512).to_string()).collect();
     let ids = ids.join(",");
     std::fs::write(ck.join("ids.txt"), &ids).unwrap();
     let pack = root.join("pack");
     run(Command::new(env!("CARGO_BIN_EXE_tidal"))
-        .args(["pack", "--src", ck.to_str().unwrap(), "--out", pack.to_str().unwrap()])
+        .args([
+            "pack",
+            "--src",
+            ck.to_str().unwrap(),
+            "--out",
+            pack.to_str().unwrap(),
+        ])
         .args(["--dense", "bf16"]));
     for (mode, prefill) in [("full", "full"), ("base", "base")] {
         run(Command::new(&py)
@@ -75,8 +91,19 @@ fn qwen3_tiny_matches_transformers() {
             .current_dir(&ck));
         let out = root.join(format!("eng_{mode}.json"));
         run(Command::new(env!("CARGO_BIN_EXE_tidal")).args([
-            "logits", "--pack", pack.to_str().unwrap(), "--ids", &ids, "--out",
-            out.to_str().unwrap(), "--mode", mode, "--prefill", prefill, "--kv", "f32",
+            "logits",
+            "--pack",
+            pack.to_str().unwrap(),
+            "--ids",
+            &ids,
+            "--out",
+            out.to_str().unwrap(),
+            "--mode",
+            mode,
+            "--prefill",
+            prefill,
+            "--kv",
+            "f32",
         ]));
         let (top1, kl) = compare(&load(&ck.join(format!("ref_{mode}.json"))), &load(&out));
         eprintln!("{mode}: top-1 agreement {top1:.3}, last-position KL {kl:.2e}");
