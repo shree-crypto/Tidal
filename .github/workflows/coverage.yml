@@ -1,0 +1,48 @@
+name: coverage
+# Line coverage of crates/ (vendor/ is left out). The table is on the run's summary page; runs on
+# main also send the report to Codecov, which signs in with GitHub's own token, so no secret.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "assets/**"]
+  workflow_dispatch:
+  pull_request:
+    # only to test a change to the measurement itself
+    paths: [.github/workflows/coverage.yml, codecov.yml]
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # Codecov sign-in
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools-preview && rustup default stable
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-llvm-cov
+      # both kernel sets, as in ci.yml: AVX2 where the runner has it, then the portable ones
+      - run: cargo llvm-cov --no-report --locked -p tidal-core -p tidal-cli -- --test-threads=2
+      - run: cargo llvm-cov --no-report --locked -p tidal-core -p tidal-cli -- --test-threads=2
+        env:
+          TIDAL_NO_SIMD: "1"
+      - name: Report
+        run: |
+          cargo llvm-cov report --ignore-filename-regex '/vendor/' --lcov --output-path lcov.info
+          { echo '```'; cargo llvm-cov report --ignore-filename-regex '/vendor/' --summary-only; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Send to Codecov
+        if: github.event_name != 'pull_request'
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          files: lcov.info
+          disable_search: true
+          fail_ci_if_error: false # Codecov being down or not connected must not turn main red
