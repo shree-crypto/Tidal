@@ -13,9 +13,11 @@ use std::sync::Arc;
 /// Values per 4-bit KV group (head_dim must be a multiple).
 pub const KG: usize = 32;
 /// Bytes per 4-bit KV group: f16 scale, f16 min, 16 bytes of codes.
-const KQ_GROUP: usize = 4 + KG / 2;
+pub(crate) const KQ_GROUP: usize = 4 + KG / 2;
+/// Most consecutive tokens of a prompt whose attention is computed together.
+pub(crate) const RUN: usize = 72;
 /// Number of scores held per active attention head.
-const ATTENTION_TILE: usize = 128;
+pub(crate) const ATTENTION_TILE: usize = 128;
 
 /// Storage format of a KV cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +445,51 @@ impl KvCache {
             let o = unsafe { std::slice::from_raw_parts_mut(out.at(h * hd), hd) };
             self.attend_head(layer, &q[h * hd..(h + 1) * hd], h, heads, n, o);
         });
+    }
+
+    /// Head `h` of consecutive tokens: query `i` (`head_dim` long) sees the first `n0 + i`
+    /// positions of `layer`. At most [`RUN`] queries.
+    pub(crate) fn attend_run(
+        &self,
+        layer: usize,
+        q: &[f32],
+        h: usize,
+        heads: usize,
+        n0: usize,
+        out: &mut [f32],
+    ) {
+        let hd = self.head_dim;
+        // for fewer 4-bit queries, `attend_head` on the packed form is faster
+        let min_q = if self.mode == KvMode::Q4 { 4 } else { 1 };
+        #[cfg(target_arch = "x86_64")]
+        if q.len() >= min_q * hd && crate::quant::has_avx2() {
+            use crate::attn::Packed;
+            let tb = self.tok_bytes();
+            let hb = tb / (self.kv_dim / hd);
+            let at = h / (heads / (self.kv_dim / hd)) * hb;
+            let pack = |b| match self.mode {
+                KvMode::F32 => Packed::F32(b),
+                KvMode::Q4 => Packed::Q4(b),
+            };
+            let last: Vec<usize> = (0..q.len() / hd).map(|i| n0 + i).collect();
+            let wide = crate::panel::isa() == Some(crate::panel::Isa::Avx512Vnni);
+            // SAFETY: `has_avx2` and `isa` checked the CPU features.
+            unsafe {
+                crate::attn::attend(
+                    wide,
+                    q,
+                    &last,
+                    hd,
+                    |t| pack(&self.k_at(layer, t, tb)[at..at + hb]),
+                    |t| pack(&self.v_at(layer, t, tb)[at..at + hb]),
+                    out,
+                )
+            };
+            return;
+        }
+        for (i, (q, o)) in q.chunks(hd).zip(out.chunks_mut(hd)).enumerate() {
+            self.attend_head(layer, q, h, heads, n0 + i, o);
+        }
     }
 
     /// One head of [`KvCache::attend`]: query `qh` and output `o` are `head_dim` long.

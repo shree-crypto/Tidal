@@ -5,7 +5,7 @@
 
 use crate::config::{ModelConfig, QkNorm, Routing};
 use crate::dio::AlignedBuf;
-use crate::kv::{KvCache, KvMode};
+use crate::kv::{KvCache, KvMode, RUN};
 use crate::pack::{DType, PackMeta};
 use crate::panel;
 use crate::pool::{for_chunks, pool, SendPtr};
@@ -845,17 +845,11 @@ impl Model {
 
     /// Rotary position embedding, "rotate half" layout (pairs i and i + head_dim/2), as in
     /// Hugging Face's Llama-style models.
-    fn rope(&self, x: &mut [f32], nheads: usize, pos: usize) {
-        let hd = self.cfg.head_dim;
-        let half = hd / 2;
-        for h in 0..nheads {
-            let v = &mut x[h * hd..(h + 1) * hd];
-            for i in 0..half {
-                let a = pos as f32 * self.inv_freq[i];
-                let (s, c) = a.sin_cos();
-                let (x1, x2) = (v[i], v[i + half]);
-                v[i] = x1 * c - x2 * s;
-                v[i + half] = x2 * c + x1 * s;
+    fn rope(&self, x: &mut [f32], turns: &[(f32, f32)]) {
+        for v in x.chunks_exact_mut(self.cfg.head_dim) {
+            let (a, b) = v.split_at_mut(turns.len());
+            for ((x1, x2), (s, c)) in a.iter_mut().zip(b).zip(turns) {
+                (*x1, *x2) = (*x1 * c - *x2 * s, *x2 * c + *x1 * s);
             }
         }
     }
@@ -1641,6 +1635,12 @@ impl Model {
                 hs
             }
         };
+        // the rotations of each position, once for all heads and layers
+        let half = self.inv_freq.len();
+        let turns: Vec<(f32, f32)> = pos
+            .iter()
+            .flat_map(|&p| self.inv_freq.iter().map(move |f| (p as f32 * f).sin_cos()))
+            .collect();
         let l0 = self.layers.start;
         for l in self.layers.clone() {
             let kl = l - l0;
@@ -1683,30 +1683,41 @@ impl Model {
             }
             for i in 0..n {
                 let s = toks[i].0;
-                self.rope(&mut q[i * qd..(i + 1) * qd], cfg.heads, pos[i]);
-                self.rope(&mut k[i * kvd..(i + 1) * kvd], cfg.kv_heads, pos[i]);
+                let turns = &turns[i * half..(i + 1) * half];
+                self.rope(&mut q[i * qd..(i + 1) * qd], turns);
+                self.rope(&mut k[i * kvd..(i + 1) * kvd], turns);
                 sessions[s]
                     .kv
                     .push(kl, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
             }
             let mut att = vec![0f32; n * qd];
             {
-                // every head of every token is one unit of work; several to a chunk when there
-                // are many
-                let units = n * cfg.heads;
-                let per = units.div_ceil(8 * pool().threads());
+                // one head of a run of a session's consecutive tokens is one unit of work
+                let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+                for i in 0..n {
+                    match runs.last_mut() {
+                        Some(r) if r.len() < RUN && toks[r.start].0 == toks[i].0 => r.end += 1,
+                        _ => runs.push(i..i + 1),
+                    }
+                }
                 let hd = cfg.head_dim;
                 let sessions = &*sessions;
                 let o = SendPtr(att.as_mut_ptr());
-                pool().run(units.div_ceil(per), |c| {
-                    for u in c * per..((c + 1) * per).min(units) {
-                        let (i, h) = (u / cfg.heads, u % cfg.heads);
-                        // SAFETY: unit `u`'s part of `att`, which holds `units * hd` floats; no
-                        // other unit touches it.
-                        let o = unsafe { std::slice::from_raw_parts_mut(o.at(u * hd), hd) };
-                        let qh = &q[u * hd..(u + 1) * hd];
-                        let kv = &sessions[toks[i].0].kv;
-                        kv.attend_head(kl, qh, h, cfg.heads, pos[i] + 1, o);
+                pool().run(runs.len() * cfg.heads, |u| {
+                    let (r, h) = (runs[u / cfg.heads].clone(), u % cfg.heads);
+                    let at = |i: usize| (i * cfg.heads + h) * hd;
+                    let mut qh = vec![0f32; 2 * r.len() * hd];
+                    let (qh, out) = qh.split_at_mut(r.len() * hd);
+                    for (i, x) in r.clone().zip(qh.chunks_mut(hd)) {
+                        x.copy_from_slice(&q[at(i)..at(i) + hd]);
+                    }
+                    let kv = &sessions[toks[r.start].0].kv;
+                    kv.attend_run(kl, qh, h, cfg.heads, pos[r.start] + 1, out);
+                    for (i, x) in r.zip(out.chunks(hd)) {
+                        // SAFETY: head `h` of token `i` in `att`, which holds `n * heads * hd`
+                        // floats; no other unit touches it.
+                        unsafe { std::slice::from_raw_parts_mut(o.at(at(i)), hd) }
+                            .copy_from_slice(x);
                     }
                 });
             }

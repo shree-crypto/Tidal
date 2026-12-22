@@ -31,6 +31,8 @@
 //! Typical use, as in the `tidal` command: [`pack::pack_with`] once, then [`model::Model::load`],
 //! [`model::Model::new_session`] and [`model::Model::forward`] for each step.
 
+#[cfg(target_arch = "x86_64")]
+mod attn;
 pub mod bundles;
 pub mod config;
 pub mod dio;
