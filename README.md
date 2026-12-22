@@ -76,6 +76,7 @@ laptop's NVMe, so laptop numbers may differ; they are not measured yet.
 | SSD traffic vs exact 4-bit streaming (200 MB cache, top 2 refined) | 18 MB per token instead of 201 MB; 17.7 tok/s instead of 7.1 |
 | 4 agents with the same 340-token system prompt (shared-prefix KV) | prefill 2.9x faster (39.7 s to 13.8 s), KV memory 84 MB to 53 MB, identical outputs |
 | Memory lending, 4 agents with tool-call pauses, top 2 refined | share of top experts that ran refined: 72% to 81% |
+| Rate control (`--rate-reservoir 3`), top 2, 300 MB cache, equal SSD bytes | perplexity 8.46 to 8.00 at about 12 MB/token; 7.97 at 23.6 MB/token to 7.84 at 21.8 MB/token |
 | Parity with Hugging Face transformers (OLMoE, exact 4-bit) | same next token on 43 of 43 positions |
 
 **When the whole model fits in RAM** (December 22, same kind of VM, exact 4-bit against Q4_K_M, medians of
@@ -258,6 +259,7 @@ with the `tools/laptop-kit` output.
 | `crates/tidal-cli` | The `tidal` command |
 | `tools/parity` | Parity checks against Hugging Face transformers |
 | `tools/laptop-kit` | One-command Windows benchmark against llama.cpp |
+| `tools/stages` | Two-stage parity, latency and recovery drills over loopback ([docs/STAGES.md](docs/STAGES.md)) |
 | `docs/` | Design notes and full results; raw result files in `docs/results/` |
 | `vendor/` | Third-party code, see below |
 

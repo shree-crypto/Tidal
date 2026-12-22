@@ -28,6 +28,13 @@
 //!   tidal gen    --pack DIR --prompts FILE.jsonl --out FILE.jsonl [--prefix-cache on] [run options]
 //!                (greedy completions of {id, prompt, max_tokens, stop} lines, with timings)
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
+//!   tidal stage-serve --pack DIR --layers FIRST:END [--listen 127.0.0.1:7070] [--key-file FILE]
+//!                [--ckpt-dir DIR] [--fail-after N] [run options]   (one pipeline stage; a
+//!                non-loopback --listen needs --key-file; see docs/STAGES.md)
+//!   tidal stage-run --pack DIR --layers 0:K --stages HOST:PORT[|SPARE:PORT][,NEXT...] --prompt TEXT
+//!                | --ids 1,2,3 [--n 64] [--wire f32|f16] [--replay steps|batch] [--ckpt-every N]
+//!                [--journal FILE] [--tool-every N --tool-log FILE] [--recover-secs 30]
+//!                [--logits on] [--out FILE.json] [--key-file FILE] [run options]
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
@@ -50,6 +57,10 @@
 //!   --lookahead on|off         queue next-layer refinements early (default on)
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
+//!   --rate-reservoir R         rate control: unspent decode budget carries over (up to R tokens'
+//!                              worth) and a read is queued only if its value reaches a price that
+//!                              keeps the average spend at --budget-mb (0 = off; 3 measured best)
+//!   --rate-eta E               step size of that price (default 0.2)
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
 //!   --cache-policy lru|mass|freq  keep refinements by recency (default), decayed gate mass, or
 //!                              decayed use frequency with an admission screen (no read for an
@@ -77,6 +88,7 @@
 
 mod http;
 mod server;
+mod stage;
 
 use tidal_core::{kv, model, pack, profile, quant, sched};
 
@@ -174,6 +186,8 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         forecast_slots: a.n("forecast-slots", 0usize)?,
         forecast_tokens: a.n("forecast-tokens", 64usize)?,
         prefill_tail,
+        rate_reservoir: a.n("rate-reservoir", 0.0f32)?,
+        rate_eta: a.n("rate-eta", 0.2f32)?,
     })
 }
 
@@ -359,6 +373,8 @@ fn main() -> Result<()> {
             println!("tidal {v}");
             Ok(())
         }
+        "stage-serve" => stage::cmd_serve(&a),
+        "stage-run" => stage::cmd_run(&a),
         "help" | "-h" | "--help" => {
             println!("{}", usage());
             Ok(())
@@ -616,6 +632,10 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
         "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
         "forecast_slots": opts.forecast_slots,
+        "rate_reservoir": opts.rate_reservoir, "rate_eta": opts.rate_eta,
+        "rate_lambda_end": m.rate.lock().lambda,
+        "layer_cand_refined_pct": st.layer_cand.lock().iter()
+            .map(|&(c, r)| (1000.0 * r as f64 / c.max(1) as f64).round() / 10.0).collect::<Vec<_>>(),
     });
     println!("{}", res);
     Ok(())

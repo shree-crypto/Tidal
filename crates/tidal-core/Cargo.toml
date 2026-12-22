@@ -23,6 +23,10 @@ memmap2.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
 seismic-io = { path = "../../vendor/magnitude/seismic-io" }
+# pipeline stages: HMAC-SHA256 handshake between driver and stage processes (stage.rs)
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.3"
 
 [features]
 default = ["ggml"]

@@ -215,6 +215,9 @@ pub struct ExpertStore {
     pub low_rec: usize,
     /// Payload bytes of one low record.
     pub low_payload: usize,
+    /// Layers whose base planes are in RAM (all of them unless opened with
+    /// [`ExpertStore::open_layers`] for a pipeline stage).
+    pub held: std::ops::Range<usize>,
     base: AlignedBuf,
     base_len: usize,
     /// (hidden, inter) of the experts
@@ -248,6 +251,30 @@ impl ExpertStore {
         Self::open_with(dir, meta, cache_bytes, readers, try_direct, magnitude_io)
     }
 
+    /// Open the store holding only the base planes of `layers` (a pipeline stage's shard):
+    /// the other layers' records are never read. Picks the reader as [`ExpertStore::open`].
+    pub fn open_layers(
+        dir: &Path,
+        meta: &PackMeta,
+        layers: std::ops::Range<usize>,
+        cache_bytes: usize,
+        readers: usize,
+        try_direct: bool,
+    ) -> Result<Self> {
+        let magnitude_io = std::env::var("TIDAL_IO")
+            .map(|v| v != "direct" && v != "3fs")
+            .unwrap_or(true);
+        Self::open_range(
+            dir,
+            meta,
+            layers,
+            cache_bytes,
+            readers,
+            try_direct,
+            magnitude_io,
+        )
+    }
+
     /// Open the store with an explicit reader choice (`magnitude_io` false: Tidal's own reader).
     /// Pack files must remain unchanged for the lifetime of the store.
     pub fn open_with(
@@ -258,9 +285,29 @@ impl ExpertStore {
         try_direct: bool,
         magnitude_io: bool,
     ) -> Result<Self> {
+        let all = 0..meta.config.layers;
+        Self::open_range(
+            dir,
+            meta,
+            all,
+            cache_bytes,
+            readers,
+            try_direct,
+            magnitude_io,
+        )
+    }
+
+    fn open_range(
+        dir: &Path,
+        meta: &PackMeta,
+        held: std::ops::Range<usize>,
+        cache_bytes: usize,
+        readers: usize,
+        try_direct: bool,
+        magnitude_io: bool,
+    ) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
         let cfg = &meta.config;
-        let mut file = std::fs::File::open(dir.join("base.bin")).context("open base.bin")?;
-        let base_len = file.metadata().context("stat base.bin")?.len() as usize;
         let records = cfg
             .layers
             .checked_mul(cfg.experts)
@@ -273,11 +320,21 @@ impl ExpertStore {
             .filter(|&bytes| bytes > 0)
             .context("invalid low.bin size")?;
         anyhow::ensure!(
-            base_len == want,
-            "base.bin is {base_len} bytes, expected {want}"
+            held.start < held.end && held.end <= cfg.layers,
+            "layers {}..{} are not inside the model's 0..{}",
+            held.start,
+            held.end,
+            cfg.layers
         );
-        let mut base = AlignedBuf::new(want);
-        std::io::Read::read_exact(&mut file, &mut base.as_mut_slice()[..want])
+        let mut f = std::fs::File::open(dir.join("base.bin")).context("open base.bin")?;
+        let have = f.metadata()?.len() as usize;
+        anyhow::ensure!(have == want, "base.bin is {have} bytes, expected {want}");
+        // layer-major records: a stage reads one contiguous slice
+        let lb = cfg.experts * meta.base_rec;
+        let base_len = held.len() * lb;
+        let mut base = AlignedBuf::new(base_len);
+        f.seek(SeekFrom::Start((held.start * lb) as u64))?;
+        f.read_exact(&mut base.as_mut_slice()[..base_len])
             .context("read base.bin")?;
         let dims = (cfg.hidden, cfg.inter);
         let panels = Arc::new(AtomicBool::new(false));
@@ -406,6 +463,7 @@ impl ExpertStore {
             base_rec: meta.base_rec,
             low_rec: meta.low_rec,
             low_payload: meta.low_payload,
+            held,
             base,
             base_len,
             dims,
@@ -425,7 +483,8 @@ impl ExpertStore {
         (l * self.experts + e) as u32
     }
 
-    /// Every expert's base planes, in key order (layer-major).
+    /// Every held expert's base planes, in key order (layer-major), starting at layer
+    /// `held.start`.
     pub fn base_all(&self) -> &[u8] {
         &self.base.as_slice()[..self.base_len]
     }
@@ -457,9 +516,13 @@ impl ExpertStore {
         true
     }
 
-    /// Base planes (gate, up, down) of expert `e` in layer `l`.
+    /// Base planes (gate, up, down) of expert `e` in layer `l`. Panics if `l` is not held.
     pub fn base(&self, l: usize, e: usize) -> &[u8] {
-        let k = self.key(l, e) as usize;
+        assert!(
+            self.held.contains(&l),
+            "layer {l} is not held by this store"
+        );
+        let k = (l - self.held.start) * self.experts + e;
         &self.base.as_slice()[k * self.base_rec..(k + 1) * self.base_rec]
     }
     /// Name of the SSD reader in use.
