@@ -447,13 +447,17 @@ fn cmd_ppl(a: &Args) -> Result<()> {
     let mut dec_s = 0f64;
     let b0 = m.store.stats.bytes_read.load(Relaxed);
     let mut pre_bytes = 0u64;
+    let (mut pre_s, mut pre_tokens) = (0f64, 0usize);
     for chunk in ids.chunks(ctx) {
         if chunk.len() <= prefix + 1 {
             continue;
         }
         let mut s = m.new_session(kv);
         let pb = m.store.stats.bytes_read.load(Relaxed);
+        let tp = Instant::now();
         let mut logits = m.forward(&mut s, &chunk[..prefix], &opts, false);
+        pre_s += tp.elapsed().as_secs_f64();
+        pre_tokens += prefix;
         pre_bytes += m.store.stats.bytes_read.load(Relaxed) - pb;
         let td = Instant::now();
         for i in prefix..chunk.len() {
@@ -483,6 +487,9 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "decode_ssd_mb_per_token": dec_bytes / 1e6 / dec_tokens.max(1) as f64,
         "decode_tok_s": dec_tokens as f64 / dec_s.max(1e-9),
         "seconds": t0.elapsed().as_secs_f64(),
+        "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
+        "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
+        "forecast_slots": opts.forecast_slots,
     });
     println!("{}", res);
     Ok(())
@@ -672,6 +679,24 @@ fn cmd_bench(a: &Args) -> Result<()> {
         .map(|i| encode(&tk, &tool_output(i, tool_tokens)))
         .collect::<Result<_>>()?;
     let (mut tool_s, mut tool_bytes, mut tool_n) = (0f64, 0u64, 0usize);
+    // --force FILE: feed each agent the token streams of an earlier run (`--outs`, usually from
+    // --mode full) instead of its own greedy picks, and score them: a quality measure per agent
+    // that does not depend on where greedy outputs first diverge
+    let forced: Option<Vec<Vec<u32>>> = match a.get("force") {
+        Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
+        None => None,
+    };
+    if let Some(f) = &forced {
+        anyhow::ensure!(
+            f.len() >= n_agents && f.iter().all(|v| v.len() >= tokens),
+            "--force: need {n_agents} streams of at least {tokens} tokens"
+        );
+    }
+    let mut nll = vec![0f64; n_agents];
+    let pick = |i: usize, k: usize, l: &[f32]| match &forced {
+        Some(f) => f[i][k],
+        None => argmax(l),
+    };
     let b0 = eng.model.store.stats.bytes_read.load(Relaxed);
     let mut produced = vec![0usize; n_agents];
     let mut resume_at = vec![0usize; n_agents];
@@ -716,8 +741,11 @@ fn cmd_bench(a: &Args) -> Result<()> {
             let toks: Vec<(usize, u32)> = active
                 .iter()
                 .enumerate()
-                .map(|(k, &i)| (k, argmax(&last[i])))
+                .map(|(k, &i)| (k, pick(i, produced[i], &last[i])))
                 .collect();
+            for (k, &i) in active.iter().enumerate() {
+                nll[i] -= logprob(&last[i], toks[k].1);
+            }
             let model = &eng.model;
             let mut sess: Vec<&mut model::Session> = eng
                 .agents
@@ -742,7 +770,8 @@ fn cmd_bench(a: &Args) -> Result<()> {
             }
         } else {
             for &i in &active {
-                let t = argmax(&last[i]);
+                let t = pick(i, produced[i], &last[i]);
+                nll[i] -= logprob(&last[i], t);
                 outs[i].push(t);
                 let mut o = opts.clone();
                 if priority {
@@ -810,6 +839,8 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "gpu": gpu_info(&eng.model), "gpu_slot_misses": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
         "priority": priority, "fg_share": if priority { fg_share } else { 0.0 },
         "cand_refined_pct_per_agent": per_agent,
+        "forced": forced.is_some(),
+        "nll_per_agent": nll.iter().zip(&produced).map(|(x, &n)| x / n.max(1) as f64).collect::<Vec<_>>(),
         "tool_tokens": tool_tokens, "tool_prefills": tool_n, "tool_prefill_s": tool_s,
         "tool_prefill_ms_each": 1e3 * tool_s / tool_n.max(1) as f64,
         "tool_prefill_ssd_mb": tool_bytes as f64 / 1e6,
