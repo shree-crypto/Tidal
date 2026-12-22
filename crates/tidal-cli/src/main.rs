@@ -31,8 +31,17 @@
 //!   --budget-mb 25             SSD MB that may be queued per decode token (tidal)
 //!   --refine-top 2             refinement candidates per token per layer (tidal)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
-//!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
-//!                              gate weight; packs without profile.bin always rank by gate
+//!   --refine-rank profile|gate|token rank candidates by gate^2 x profile error score (default),
+//!                              by gate weight, or (token) by gate^2 x score x r(x), the token
+//!                              input's energy on the channels where the expert's base plane is
+//!                              worst (needs chanerr.bin from `tidal profile`); packs without
+//!                              profile.bin always rank by gate
+//!   --rate-reservoir R         rate control: carry unspent budget over (up to R tokens' worth) and
+//!                              queue a read only if its value reaches a price adjusted after each
+//!                              token to keep the average spend at --budget-mb (0 = off)
+//!   --rate-eta E               step size of that price (default 0.2)
+//!   --rate-entropy K           with rate control, scale a token's allowance by the last token's
+//!                              output entropy vs its mean, 1 + K (H - mean) / mean (0 = off)
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
 //!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
 //!   --half-life 1024           gate-mass half-life in tokens (mass policy)
@@ -142,12 +151,15 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         lookahead: a.on("lookahead", true),
         prefetch_hot: a.on("prefetch-hot", true),
         refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))
-            .context("--refine-rank must be gate or profile")?,
+            .context("--refine-rank must be gate, profile or token")?,
         use_resident: a.on("use-resident", true),
         priority: Vec::new(),
         forecast_slots: a.n("forecast-slots", 0usize)?,
         forecast_tokens: a.n("forecast-tokens", 64usize)?,
         prefill_tail,
+        rate_reservoir: a.n("rate-reservoir", 0.0f32)?,
+        rate_eta: a.n("rate-eta", 0.2f32)?,
+        rate_entropy: a.n("rate-entropy", 0.0f32)?,
     })
 }
 
@@ -409,6 +421,9 @@ fn cmd_profile(a: &Args) -> Result<()> {
     let dir = PathBuf::from(a.req("pack")?);
     let t0 = Instant::now();
     let p = profile::build(&dir, a.n("samples", 10usize)?)?;
+    if a.on("channels", true) {
+        profile::build_channels(&dir)?;
+    }
     let meta = pack::PackMeta::load(&dir)?;
     let c = &meta.config;
     // report the spread of the scores
@@ -496,6 +511,11 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
         "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
         "forecast_slots": opts.forecast_slots,
+        "rate_reservoir": opts.rate_reservoir, "rate_eta": opts.rate_eta,
+        "rate_lambda_end": m.rate.lock().lambda,
+        "rate_entropy": opts.rate_entropy,
+        "layer_cand_refined_pct": st.layer_cand.lock().iter()
+            .map(|&(c, r)| (1000.0 * r as f64 / c.max(1) as f64).round() / 10.0).collect::<Vec<_>>(),
     });
     println!("{}", res);
     Ok(())

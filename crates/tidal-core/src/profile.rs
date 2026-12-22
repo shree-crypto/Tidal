@@ -171,6 +171,161 @@ pub fn build(dir: &Path, samples: usize) -> Result<Profile> {
     Ok(p)
 }
 
+/// Per-channel error weights of every expert (`chanerr.bin`), for the token-adaptive ranking
+/// (`--refine-rank token`).
+///
+/// For an expert's gate and up matrices, `c_j = sum_i (w_exact[i, j] - w_base[i, j])^2` over both
+/// matrices' rows is the squared error the missing low plane adds along input channel `j`. For an
+/// input `x`, `sum_j c_j x_j^2` is then the expected squared error of `gate x` and `up x` on the
+/// base planes (exact if the low-plane errors of different rows are uncorrelated). The stored
+/// weights are `c_j` scaled to mean 1 per expert, so `r(x) = sum_j c_j x_j^2 / ||x||^2` is 1 for an
+/// input spread evenly over channels (like `tidal profile`'s Gaussian inputs) and larger when `x`
+/// puts its energy on the channels where this expert's base plane is worst. Decode ranks by
+/// `gate^2 * eps * r(x)`. Builds on DP-LLM (per-input error estimates, dense models) and
+/// adaptive mesh refinement's a-posteriori error indicators; uses the nested layout to make the
+/// estimate exact per channel instead of sampled.
+///
+/// File layout (little-endian): `TIDALCE1`, u32 layers, u32 experts, u32 hidden, then
+/// `layers * experts * hidden` f32 weights.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChanErr {
+    experts: usize,
+    hidden: usize,
+    w: Vec<f32>,
+}
+
+const CE_MAGIC: &[u8; 8] = b"TIDALCE1";
+/// File name of the per-channel weights inside a pack directory.
+pub const CE_FILE: &str = "chanerr.bin";
+
+impl ChanErr {
+    /// `r(x)` for expert `e` of layer `l`: the input's error-weighted energy over its energy.
+    pub fn ratio(&self, l: usize, e: usize, x: &[f32]) -> f32 {
+        let o = (l * self.experts + e) * self.hidden;
+        let c = &self.w[o..o + self.hidden];
+        let (mut num, mut den) = (0f32, 0f32);
+        for (cj, xj) in c.iter().zip(x) {
+            let q = xj * xj;
+            num += cj * q;
+            den += q;
+        }
+        if den > 0.0 {
+            num / den
+        } else {
+            1.0
+        }
+    }
+
+    fn to_bytes(&self, layers: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(20 + self.w.len() * 4);
+        v.extend_from_slice(CE_MAGIC);
+        for d in [layers, self.experts, self.hidden] {
+            v.extend_from_slice(&(d as u32).to_le_bytes());
+        }
+        for x in &self.w {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v
+    }
+
+    fn parse(b: &[u8], cfg: &ModelConfig) -> Result<Self> {
+        ensure!(b.len() >= 20 && &b[..8] == CE_MAGIC, "not a chanerr.bin file");
+        let d = |i: usize| u32::from_le_bytes(b[8 + 4 * i..12 + 4 * i].try_into().unwrap()) as usize;
+        let (l, e, h) = (d(0), d(1), d(2));
+        ensure!(
+            (l, e, h) == (cfg.layers, cfg.experts, cfg.hidden),
+            "chanerr.bin is for {l} layers x {e} experts x {h} channels, the pack has {} x {} x {}",
+            cfg.layers,
+            cfg.experts,
+            cfg.hidden
+        );
+        ensure!(b.len() == 20 + l * e * h * 4, "chanerr.bin has the wrong size");
+        let w: Vec<f32> = b[20..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        ensure!(
+            w.iter().all(|v| v.is_finite() && *v >= 0.0),
+            "chanerr.bin has a negative or non-finite weight"
+        );
+        Ok(Self {
+            experts: e,
+            hidden: h,
+            w,
+        })
+    }
+
+    /// Read `chanerr.bin` from a pack directory; `Ok(None)` if the pack has none.
+    pub fn load(dir: &Path, cfg: &ModelConfig) -> Result<Option<Self>> {
+        let p = dir.join(CE_FILE);
+        if !p.exists() {
+            return Ok(None);
+        }
+        let b = std::fs::read(&p).with_context(|| format!("read {}", p.display()))?;
+        Self::parse(&b, cfg)
+            .with_context(|| format!("{}", p.display()))
+            .map(Some)
+    }
+}
+
+/// Per-channel error weights of one expert's gate and up matrices, scaled to mean 1.
+pub fn channel_weights(cfg: &ModelConfig, base: &[u8], low: &[u8]) -> Vec<f32> {
+    let (h, inter) = (cfg.hidden, cfg.inter);
+    let (bo, lo) = PackMeta::expert_offsets(cfg);
+    let (rb, rl) = (crate::quant::base_bytes(1, h), crate::quant::low_bytes(1, h));
+    let mut c = vec![0f64; h];
+    let (mut wb, mut wf) = (vec![0f32; h], vec![0f32; h]);
+    for k in 0..2 {
+        for i in 0..inter {
+            let b = &base[bo[k] + i * rb..bo[k] + (i + 1) * rb];
+            let w = &low[lo[k] + i * rl..lo[k] + (i + 1) * rl];
+            crate::quant::dequant_row_nested(b, None, &mut wb);
+            crate::quant::dequant_row_nested(b, Some(w), &mut wf);
+            for j in 0..h {
+                c[j] += ((wf[j] - wb[j]) as f64).powi(2);
+            }
+        }
+    }
+    let mean = c.iter().sum::<f64>() / h as f64;
+    c.iter()
+        .map(|v| if mean > 0.0 { (v / mean) as f32 } else { 1.0 })
+        .collect()
+}
+
+/// Compute every expert's channel weights (reads `base.bin` and `low.bin` once) and write
+/// `chanerr.bin` next to them.
+pub fn build_channels(dir: &Path) -> Result<ChanErr> {
+    let meta = PackMeta::load(dir)?;
+    let cfg = &meta.config;
+    let mut bf = std::fs::File::open(dir.join("base.bin")).context("open base.bin")?;
+    let mut lf = std::fs::File::open(dir.join("low.bin")).context("open low.bin")?;
+    let mut w = Vec::with_capacity(cfg.layers * cfg.experts * cfg.hidden);
+    for _ in 0..cfg.layers {
+        let mut base = vec![0u8; cfg.experts * meta.base_rec];
+        let mut low = vec![0u8; cfg.experts * meta.low_rec];
+        bf.read_exact(&mut base).context("read base.bin")?;
+        lf.read_exact(&mut low).context("read low.bin")?;
+        let per: Vec<Vec<f32>> = (0..cfg.experts)
+            .into_par_iter()
+            .map(|e| {
+                let b = &base[e * meta.base_rec..(e + 1) * meta.base_rec];
+                let l = &low[e * meta.low_rec..e * meta.low_rec + meta.low_payload];
+                channel_weights(cfg, b, l)
+            })
+            .collect();
+        for v in per {
+            w.extend(v);
+        }
+    }
+    let ce = ChanErr {
+        experts: cfg.experts,
+        hidden: cfg.hidden,
+        w,
+    };
+    std::fs::write(dir.join(CE_FILE), ce.to_bytes(cfg.layers)).context("write chanerr.bin")?;
+    Ok(ce)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
