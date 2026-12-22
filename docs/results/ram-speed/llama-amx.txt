@@ -1,0 +1,15 @@
+build-native models/tiny-q4_k_m.gguf
+prompt 446.1 439.6
+decode 85.0 89.0
+x4 prompt    288.91   decode     87.01 
+build-native gg/olmoe-q4_k_m.gguf
+prompt 88.9 116.8
+decode 21.1 21.5
+x4 prompt    164.20   decode     49.29 
+build-native models/tiny-q4_k_m.gguf
+prompt 423.4 432.6
+decode 87.1 92.6
+x4 prompt    396.07   decode    136.46 
+build-native gg/olmoe-q4_k_m.gguf
+prompt 96.0 121.1
+decode 26.9 26.0

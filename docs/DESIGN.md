@@ -20,7 +20,9 @@ Per layer and token, the router picks top-k experts. The top `--refine-top` of t
 `gate^2 x error score` when the pack has a `profile.bin` (by gate weight otherwise, or with
 `--refine-rank gate`), are the refinement candidates. A candidate runs refined if its low planes
 are in RAM. If not, a read is queued if the token's byte budget (`--budget-mb`) still allows it,
-and the expert runs on its base plane now. Any other routed expert whose low planes happen to be in
+and the experts whose planes are still being read run after the layer's other experts. They use the
+planes if they arrive in time and the base plane if not: a decode step waits at most `--wait-us`
+(default 2000, 0 for never) per layer, so a slow disk cannot hold it longer than that. Any other routed expert whose low planes happen to be in
 RAM also runs refined (`--use-resident`, default on); no read is queued for it. With lookahead (default
 on), the next layer's router is applied to the current hidden state and the predicted experts'
 reads are queued one layer early. Prefill reads every used expert's low planes and runs exact
@@ -61,9 +63,9 @@ reconstruction towards the group centre, which shrinks weights systematically; t
 does not. The code is on branch `pagedmoe-base-tables`.
 
 Not taken: PagedMoE's 8-plane k-means tree codebook with 1-8-bit prefixes (a new pack format;
-Tidal keeps 2 + 2 bits), its AVX-512 bit-plane kernel (Tidal targets AVX2 laptops; AVX-512 is
-unused so far), the average-bit budget across more than two levels, and waiting for missing planes
-in decode (Tidal never waits).
+Tidal keeps 2 + 2 bits), its bit-serial AVX-512 kernel (Tidal's AVX-512
+kernel multiplies 2-bit codes directly), the average-bit budget across more than two levels, and
+waiting for missing planes without a limit in decode (Tidal's wait is bounded by `--wait-us`).
 
 ### What came from APRO-MoE
 
