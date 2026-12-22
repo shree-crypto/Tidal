@@ -1271,16 +1271,49 @@ pub fn matmul_nested(
     out: &mut [f32],
 ) {
     assert_eq!(x.cols, cols, "activation length does not match the matrix");
-    let bpr = (cols / G) * BASE_GROUP;
     let lpr = (cols / G) * LOW_GROUP;
+    matmul_nested_view(
+        base,
+        (cols / G) * BASE_GROUP,
+        low.map(|l| (l, lpr)),
+        rows,
+        x,
+        out,
+    )
+}
+
+/// [`matmul_nested`] over a column window of a larger matrix: row `r` of the base planes starts
+/// at `base[r * bstride]` and row `r` of the low planes at `low[r * lstride]`, and each row covers
+/// `x.cols` columns from there. Channel bundles use it to multiply by the columns (or rows) one
+/// bundle refines.
+pub fn matmul_nested_view(
+    base: &[u8],
+    bstride: usize,
+    low: Option<(&[u8], usize)>,
+    rows: usize,
+    x: &Xq,
+    out: &mut [f32],
+) {
+    let cols = x.cols;
+    let gw = cols / G;
+    assert!(
+        rows == 0
+            || (base.len() >= (rows - 1) * bstride + gw * BASE_GROUP
+                && low.is_none_or(|(l, s)| l.len() >= (rows - 1) * s + gw * LOW_GROUP)),
+        "matmul_nested_view: planes shorter than {rows} rows"
+    );
+    let (bpr, lpr) = (bstride, low.map_or(0, |l| l.1));
+    let low = low.map(|l| l.0);
     let n = x.n;
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && rows.is_multiple_of(4) {
         for r in (0..rows).step_by(4) {
-            let bp: [*const u8; 4] =
-                std::array::from_fn(|i| base[(r + i) * bpr..(r + i + 1) * bpr].as_ptr());
-            let lp: Option<[*const u8; 4]> =
-                low.map(|l| std::array::from_fn(|i| l[(r + i) * lpr..(r + i + 1) * lpr].as_ptr()));
+            let bp: [*const u8; 4] = std::array::from_fn(|i| {
+                base[(r + i) * bpr..(r + i) * bpr + gw * BASE_GROUP].as_ptr()
+            });
+            let lp: Option<[*const u8; 4]> = low.map(|l| {
+                std::array::from_fn(|i| l[(r + i) * lpr..(r + i) * lpr + gw * LOW_GROUP].as_ptr())
+            });
             let mut b0 = 0;
             if has_vnni() && token_reuse() {
                 // tokens in pairs: unpack each group of codes once for both
@@ -1314,8 +1347,8 @@ pub fn matmul_nested(
         return;
     }
     for r in 0..rows {
-        let br = &base[r * bpr..(r + 1) * bpr];
-        let lr = low.map(|l| &l[r * lpr..(r + 1) * lpr]);
+        let br = &base[r * bpr..r * bpr + gw * BASE_GROUP];
+        let lr = low.map(|l| &l[r * lpr..r * lpr + gw * LOW_GROUP]);
         for b in 0..n {
             let (qs, d, sum) = x.row(b);
             out[b * rows + r] = dot_nested(br, lr, qs, d, sum);

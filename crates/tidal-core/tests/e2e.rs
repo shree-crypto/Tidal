@@ -223,6 +223,8 @@ fn search_quant_packs_and_records_method() {
         dense: DType::Bf16,
         quant: QuantMethod::Search,
         alpha: 0.5,
+        bundles: 0,
+        channel_order: None,
     };
     pack_with(&src, &out, &opts).unwrap();
     let m = Model::load(&out, 64 << 20, 1, false).unwrap();
