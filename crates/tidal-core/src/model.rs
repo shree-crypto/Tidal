@@ -213,6 +213,15 @@ pub struct Session {
 pub const WS_HALF_LIFE: f32 = 64.0;
 
 impl Session {
+    /// Keep only the first `n` positions, for example to drop guessed tokens a check rejected
+    /// (speculative decoding). Works with the KV cache on the CPU or on the GPU: the GPU
+    /// forward pass writes over the dropped positions next time.
+    pub fn rollback(&mut self, n: usize) {
+        let n = n.min(self.kv.len);
+        self.kv.truncate(n);
+        self.tokens.truncate(n);
+    }
+
     /// The session's `n` heaviest expert records by recent gate mass, heaviest first.
     pub fn working_set(&self, n: usize) -> Vec<u32> {
         let mut v: Vec<(f32, u32)> = self.mass.iter().map(|(&k, &m)| (m, k)).collect();
