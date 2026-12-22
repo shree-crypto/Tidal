@@ -102,6 +102,7 @@ Other commands:
 | `tidal profile` | score every expert's base-plane error into `profile.bin` (after PagedMoE) |
 | `tidal run` | generate text for one prompt |
 | `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
+| `tidal serve` | local HTTP server with streaming, see [docs/SERVER.md](docs/SERVER.md) |
 | `tidal ppl` | perplexity on a text file through the real decode path |
 | `tidal logits` | dump logits for parity checks |
 | `tidal info`, `tidal devices` | pack details, accelerator plugins |
@@ -224,6 +225,8 @@ listed in [NOTICE](NOTICE):
 - `vendor/3fs`: the [DeepSeek 3FS](https://github.com/deepseek-ai/3FS) USRBIO header, MIT.
 - Shared-prefix KV blocks follow [vLLM](https://github.com/vllm-project/vllm)'s design,
   Apache-2.0.
+- `tidal serve` speaks [llama.cpp](https://github.com/ggml-org/llama.cpp)'s server format for
+  `/completion` and `/health` (the API only; no code is copied).
 
 ## Contributing
 
