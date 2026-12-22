@@ -18,6 +18,7 @@ typedef struct tg_ctx {
     ggml_backend_buffer_t pin; // pinned host staging for one layer's inputs and output (may be NULL)
     int64_t hidden, inter;
     int32_t slots;
+    int igpu; // shares RAM with the CPU: experts are written straight into its memory
     char name[256];
 } tg_ctx;
 
@@ -47,6 +48,7 @@ tg_ctx * tg_open(int64_t hidden, int64_t inter, int32_t slots, char * err, size_
     c->backend = ggml_backend_dev_init(dev, NULL);
     if (!c->backend) { tg_err(err, errlen, "could not open the GPU"); free(c); return NULL; }
     snprintf(c->name, sizeof c->name, "%s: %s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+    c->igpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     c->hidden = hidden; c->inter = inter; c->slots = slots;
     struct ggml_init_params p = { 3 * ggml_tensor_overhead(), NULL, true };
     c->bank_ctx = ggml_init(p);
@@ -62,13 +64,17 @@ tg_ctx * tg_open(int64_t hidden, int64_t inter, int32_t slots, char * err, size_
 const char * tg_name(const tg_ctx * c) { return c->name; }
 size_t tg_slot_bytes(const tg_ctx * c) { return c->gate->nb[2] + c->up->nb[2] + c->down->nb[2]; }
 
-// Queue one expert's three matrices (Q4_1 blocks, row-major) for a slot. The caller keeps the three
-// buffers alive until the next tg_moe returns (ggml's Vulkan backend waits on these copies anyway).
+// Copy one expert's three matrices (Q4_1 blocks, row-major) to a slot no queued work uses. On an
+// integrated GPU this is a plain memcpy, done on return. Otherwise the copy is queued and the caller
+// keeps the buffers alive until the next tg_moe returns.
 int tg_upload(tg_ctx * c, int32_t slot, const void * gate, const void * up, const void * down) {
     if (slot < 0 || slot >= c->slots) return -1;
-    ggml_backend_tensor_set_async(c->backend, c->gate, gate, slot * c->gate->nb[2], c->gate->nb[2]);
-    ggml_backend_tensor_set_async(c->backend, c->up, up, slot * c->up->nb[2], c->up->nb[2]);
-    ggml_backend_tensor_set_async(c->backend, c->down, down, slot * c->down->nb[2], c->down->nb[2]);
+    struct ggml_tensor * t[3] = { c->gate, c->up, c->down };
+    const void * src[3] = { gate, up, down };
+    for (int k = 0; k < 3; k++) {
+        if (c->igpu) ggml_backend_tensor_set(t[k], src[k], slot * t[k]->nb[2], t[k]->nb[2]);
+        else ggml_backend_tensor_set_async(c->backend, t[k], src[k], slot * t[k]->nb[2], t[k]->nb[2]);
+    }
     return 0;
 }
 
@@ -126,8 +132,6 @@ done:
     ggml_free(g);
     return rc;
 }
-
-void tg_sync(tg_ctx * c) { ggml_backend_synchronize(c->backend); }
 
 void tg_close(tg_ctx * c) {
     if (!c) return;
