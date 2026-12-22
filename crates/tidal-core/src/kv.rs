@@ -416,11 +416,55 @@ impl KvCache {
     /// Read back a snapshot written by [`KvCache::spill`] into this cache's private part.
     /// Returns the bytes of K and V restored. The file stays valid for an incremental spill.
     pub fn restore(&mut self, path: &Path) -> Result<usize> {
+        let snap = self.shape().read(path)?;
+        Ok(self.install(snap))
+    }
+
+    /// What reading this cache's snapshot needs to know, without borrowing the cache (so a
+    /// background thread can read the file while the session waits on its tool).
+    pub fn shape(&self) -> SnapShape {
+        SnapShape {
+            layers: self.layers,
+            tb: self.tok_bytes(),
+            shared: self.shared_len(),
+        }
+    }
+
+    /// Put a snapshot read by [`SnapShape::read`] in place of the private part. Returns the bytes.
+    pub fn install(&mut self, snap: Snapshot) -> usize {
+        assert_eq!(snap.k.len(), self.layers);
+        self.k = snap.k;
+        self.v = snap.v;
+        self.len = self.shared_len() + snap.private;
+        self.saved = snap.private;
+        snap.bytes
+    }
+}
+
+/// Shape of a session's KV snapshot (see [`KvCache::shape`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SnapShape {
+    layers: usize,
+    tb: usize,
+    shared: usize,
+}
+
+/// A KV snapshot read back into RAM, ready for [`KvCache::install`].
+pub struct Snapshot {
+    k: Vec<Pages>,
+    v: Vec<Pages>,
+    private: usize,
+    bytes: usize,
+}
+
+impl SnapShape {
+    /// Read a snapshot written by [`KvCache::spill`] for a cache of this shape.
+    pub fn read(&self, path: &Path) -> Result<Snapshot> {
         let file = open_snapshot(path, Open::Read)
             .with_context(|| format!("open KV snapshot {}", path.display()))?;
         let mut left = file.metadata()?.len() as u128;
         let mut f = std::io::BufReader::new(file);
-        let (tb, sl) = (self.tok_bytes(), self.shared_len());
+        let (tb, sl) = (self.tb, self.shared);
         let bad = || anyhow::anyhow!("KV snapshot {} does not match this cache", path.display());
         let mut k = vec![Pages::default(); self.layers];
         let mut v = vec![Pages::default(); self.layers];
@@ -448,11 +492,12 @@ impl KvCache {
             n += seg as usize;
             segments += 1;
         }
-        self.k = k;
-        self.v = v;
-        self.len = sl + private;
-        self.saved = private;
-        Ok(n)
+        Ok(Snapshot {
+            k,
+            v,
+            private,
+            bytes: n,
+        })
     }
 }
 

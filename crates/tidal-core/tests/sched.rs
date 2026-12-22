@@ -232,3 +232,49 @@ fn incremental_spill_writes_only_new_kv_on_the_second_pause() {
     );
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn kv_prefetch_restores_before_resume_and_charges_the_kv_early() {
+    let (root, mut e) = engine("sched-prefetch", true, 0.25);
+    e.kv_prefetch = true;
+    paused_agent_matches(&mut e, |e| {
+        let active = e.cache_capacity();
+        e.pause(0).unwrap();
+        assert!(e.cache_capacity() > active, "lent while the tool runs");
+        e.prepare_resume(0);
+        assert!(e.agents[0].kv_pending.is_some());
+        assert_eq!(
+            e.cache_capacity(),
+            active,
+            "reclaimed when the restore starts"
+        );
+        e.resume(0).unwrap();
+        assert!(e.agents[0].kv_pending.is_none());
+        assert_eq!(e.stats.kv_prefetched, 1);
+    });
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn adaptive_lending_keeps_short_pauses_in_ram() {
+    let (root, mut e) = engine("sched-adaptive", true, 0.25);
+    e.lend_min_pause = 4.0;
+    paused_agent_matches(&mut e, |e| {
+        // first pause: nothing known yet, so it is lent; it lasts one step
+        e.clock = 10;
+        e.pause(0).unwrap();
+        assert!(e.agents[0].spilled);
+        e.clock = 11;
+        e.resume(0).unwrap();
+        assert_eq!(e.agents[0].pause_est, 1.0);
+        // second pause is predicted short: KV stays in RAM, nothing is written
+        let written = e.stats.spill_bytes;
+        e.pause(0).unwrap();
+        assert!(e.agents[0].paused && !e.agents[0].spilled);
+        assert_eq!(e.stats.spill_bytes, written);
+        assert_eq!(e.stats.lend_skipped, 1);
+        e.clock = 12;
+        e.resume(0).unwrap();
+    });
+    std::fs::remove_dir_all(&root).ok();
+}

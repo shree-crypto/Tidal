@@ -207,6 +207,20 @@ pub struct ExpertStore {
     file: Arc<Backend>,
     /// refinements pinned in RAM outside the cache (sensitivity floor, technique 9)
     pinned: HashMap<u32, Arc<AlignedBuf>>,
+    /// number of required reads (KV restores) in flight; optional refinement reads wait for 0
+    hold: Arc<(Mutex<usize>, Condvar)>,
+}
+
+/// While alive, the store starts no optional (read-ahead) refinement read: a required read
+/// that unblocks an agent, such as its KV restore, gets the SSD first. See
+/// [`ExpertStore::hold_optional`].
+pub struct HoldGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        *self.0 .0.lock() -= 1;
+        self.0 .1.notify_all();
+    }
 }
 
 impl ExpertStore {
@@ -295,6 +309,7 @@ impl ExpertStore {
         ));
         let stats = Arc::new(StoreStats::default());
         let (tx, rx): (Sender<ReadReq>, Receiver<ReadReq>) = unbounded();
+        let hold: Arc<(Mutex<usize>, Condvar)> = Arc::new((Mutex::new(0), Condvar::new()));
         // reader threads live until the store (and with it `tx`) is dropped
         for _ in 0..readers.max(1) {
             let rx = rx.clone();
@@ -302,8 +317,16 @@ impl ExpertStore {
             let file = file.clone();
             let stats = stats.clone();
             let rec = meta.low_rec;
+            let hold = hold.clone();
             std::thread::spawn(move || {
                 while let Ok((key, urgent)) = rx.recv() {
+                    if !urgent {
+                        // a required read (KV restore) goes first; read-ahead waits for it
+                        let mut n = hold.0.lock();
+                        while *n > 0 {
+                            hold.1.wait(&mut n);
+                        }
+                    }
                     let mut buf = {
                         let mut c = cache.0.lock();
                         c.free.pop().unwrap_or_else(|| AlignedBuf::new(rec))
@@ -364,7 +387,17 @@ impl ExpertStore {
             direct,
             file,
             pinned: HashMap::new(),
+            hold,
         })
+    }
+
+    /// Hold optional refinement reads back until the guard is dropped (blocking fetches still
+    /// run). Used around required KV reads so they are not queued behind read-ahead: after
+    /// ToolKV's tool-wait restore scheduling and Ferry's transfer-window accounting, here the
+    /// required read and the optional expert upgrades share one SSD and the required one wins.
+    pub fn hold_optional(&self) -> HoldGuard {
+        *self.hold.0.lock() += 1;
+        HoldGuard(self.hold.clone())
     }
 
     /// Record key of expert `e` in layer `l` (`layer * experts + expert`).
