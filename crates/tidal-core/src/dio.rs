@@ -157,4 +157,32 @@ mod tests {
         assert_eq!(b.as_slice(), &data[ALIGN..2 * ALIGN]);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn align_up_rounds_to_pages() {
+        assert_eq!(align_up(0), 0);
+        assert_eq!(align_up(1), ALIGN);
+        assert_eq!(align_up(ALIGN), ALIGN);
+        assert_eq!(align_up(ALIGN + 1), 2 * ALIGN);
+        let b = AlignedBuf::new(10);
+        assert_eq!(b.len(), ALIGN);
+        assert_eq!(b.as_slice().as_ptr() as usize % ALIGN, 0);
+        assert!(b.as_slice().iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn short_tail_reads_leave_the_rest_untouched() {
+        let dir = std::env::temp_dir().join(format!("tidal-dio-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.bin");
+        std::fs::write(&p, vec![7u8; 100]).unwrap();
+        let f = DirectFile::open(&p, false).unwrap();
+        assert!(!f.direct);
+        let mut b = AlignedBuf::new(ALIGN);
+        f.read_at(b.as_mut_slice(), 0).unwrap();
+        assert!(b.as_slice()[..100].iter().all(|&x| x == 7));
+        assert!(b.as_slice()[100..].iter().all(|&x| x == 0));
+        assert!(DirectFile::open(&dir.join("missing"), false).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -706,3 +706,45 @@ pub fn logprob(logits: &[f32], target: u32) -> f64 {
     let z: f64 = logits.iter().map(|&v| ((v as f64) - mx).exp()).sum();
     logits[target as usize] as f64 - mx - z.ln()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precision_names() {
+        assert_eq!(Precision::parse("base"), Some(Precision::Base));
+        assert_eq!(Precision::parse("full"), Some(Precision::Full));
+        assert_eq!(Precision::parse("q4"), Some(Precision::Full));
+        assert_eq!(Precision::parse("tidal"), Some(Precision::Tidal));
+        assert_eq!(Precision::parse("Tidal"), None);
+    }
+
+    #[test]
+    fn argmax_takes_the_first_maximum() {
+        assert_eq!(argmax(&[0.0, 3.0, -1.0, 3.0]), 1);
+        assert_eq!(argmax(&[5.0]), 0);
+        assert_eq!(argmax(&[-2.0, -1.0]), 1);
+    }
+
+    #[test]
+    fn logprob_is_a_log_softmax() {
+        let l = [1.0f32, 2.0, 3.0, 1000.0];
+        // stable with large logits and the probabilities sum to one
+        let total: f64 = (0..4).map(|t| logprob(&l, t).exp()).sum();
+        assert!((total - 1.0).abs() < 1e-9);
+        assert!(logprob(&l, 3).abs() < 1e-9);
+        let u = [0.5f32; 8];
+        assert!((logprob(&u, 2) + (8f64).ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stats_reset_zeroes_every_counter() {
+        let s = ModelStats::default();
+        s.decode_tokens.store(3, Relaxed);
+        s.lookahead_issued.store(5, Relaxed);
+        s.reset();
+        assert_eq!(s.decode_tokens.load(Relaxed), 0);
+        assert_eq!(s.lookahead_issued.load(Relaxed), 0);
+    }
+}

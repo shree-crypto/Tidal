@@ -583,4 +583,141 @@ mod tests {
         c.attend(0, &q, heads, BLOCK + 3, &mut y);
         assert_eq!(x, y);
     }
+
+    fn cache_with(mode: KvMode, layers: usize, n: usize, seed: u32) -> KvCache {
+        let (kvd, hd) = (64, 32);
+        let mut c = KvCache::new(mode, layers, kvd, hd);
+        let mut s = seed;
+        for _ in 0..n {
+            for l in 0..layers {
+                let mut r = || {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (s >> 8) as f32 / (1 << 24) as f32 - 0.5
+                };
+                let k: Vec<f32> = (0..kvd).map(|_| r()).collect();
+                let v: Vec<f32> = (0..kvd).map(|_| r()).collect();
+                c.push(l, &k, &v);
+            }
+            c.len += 1;
+        }
+        c
+    }
+
+    fn attend_all(c: &KvCache, n: usize) -> Vec<f32> {
+        let (heads, hd) = (4, 32);
+        let q: Vec<f32> = (0..heads * hd)
+            .map(|i| ((i * 7 % 13) as f32 - 6.0) / 3.0)
+            .collect();
+        let mut out = Vec::new();
+        for l in 0..c.layers {
+            let mut o = vec![0f32; heads * hd];
+            c.attend(l, &q, heads, n, &mut o);
+            out.extend(o);
+        }
+        out
+    }
+
+    #[test]
+    fn mode_names_and_sizes() {
+        assert_eq!(KvMode::parse("f32"), Some(KvMode::F32));
+        assert_eq!(KvMode::parse("q4"), Some(KvMode::Q4));
+        assert_eq!(KvMode::parse("q8"), None);
+        let f = KvCache::new(KvMode::F32, 3, 128, 64);
+        let q = KvCache::new(KvMode::Q4, 3, 128, 64);
+        assert_eq!(f.tok_bytes(), 512);
+        // 4 groups of 32 values, each 16 bytes of codes + f16 scale + f16 min
+        assert_eq!(q.tok_bytes(), 4 * 20);
+        assert_eq!(q.bytes_per_token(), 2 * 3 * 80);
+    }
+
+    #[test]
+    fn q4_quantization_is_exact_for_constant_groups() {
+        let x = vec![0.75f32; KG * 2];
+        let mut p = vec![0u8; 2 * KQ_GROUP];
+        quantize_kv(&x, &mut p);
+        let mut back = vec![0f32; KG * 2];
+        dequant_kv(&p, &mut back);
+        assert_eq!(back, x);
+    }
+
+    #[test]
+    fn spill_and_restore_round_trip() {
+        for mode in [KvMode::F32, KvMode::Q4] {
+            let mut c = cache_with(mode, 2, 21, 5);
+            let want = attend_all(&c, 21);
+            let path = std::env::temp_dir()
+                .join(format!("tidal-kv-spill-{}-{mode:?}", std::process::id()));
+            let n = c.spill(&path).unwrap();
+            assert_eq!(n, 21 * c.bytes_per_token());
+            assert_eq!(c.bytes(), 0, "{mode:?}: spill frees the private KV");
+            c.len = 0;
+            assert_eq!(c.restore(&path).unwrap(), n);
+            assert_eq!(c.len, 21);
+            assert_eq!(attend_all(&c, 21), want, "{mode:?}");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn truncate_matches_a_shorter_cache() {
+        let mut long = cache_with(KvMode::Q4, 2, 30, 9);
+        let short = cache_with(KvMode::Q4, 2, 12, 9);
+        long.truncate(12);
+        assert_eq!(long.len, 12);
+        assert_eq!(attend_all(&long, 12), attend_all(&short, 12));
+    }
+
+    #[test]
+    fn block_hash_is_chained_and_stable() {
+        let t: Vec<u32> = (0..BLOCK as u32).collect();
+        assert_eq!(block_hash(0, &t), block_hash(0, &t));
+        assert_ne!(block_hash(0, &t), block_hash(1, &t));
+        let mut t2 = t.clone();
+        t2[BLOCK - 1] += 1;
+        assert_ne!(block_hash(0, &t), block_hash(0, &t2));
+        // FNV-1a of nothing but the parent bytes: fixed across platforms and runs
+        assert_eq!(block_hash(0, &[]), 0xa8c7f832281a39c5);
+    }
+
+    #[test]
+    fn pool_evicts_only_unheld_blocks_lru_first() {
+        let n = 4 * BLOCK;
+        let toks_a: Vec<u32> = (0..n as u32).collect();
+        let toks_b: Vec<u32> = (1000..1000 + n as u32).collect();
+        let mut pool = PrefixPool::new(KvMode::Q4, 4);
+        // a holds its 4 blocks: nothing can be evicted while it lives
+        let mut a = cache_with(KvMode::Q4, 1, n, 1);
+        pool.publish(&mut a, &toks_a);
+        assert_eq!(pool.blocks(), 4);
+        let mut b = cache_with(KvMode::Q4, 1, n, 2);
+        pool.publish(&mut b, &toks_b);
+        assert_eq!(pool.blocks(), 8, "held blocks stay over the cap");
+        assert!(pool.bytes() > 0);
+        // once a is gone its blocks are free, and they are the least recently used
+        drop(a);
+        drop(b);
+        let mut c = cache_with(KvMode::Q4, 1, 2 * BLOCK, 3);
+        pool.publish(&mut c, &toks_b[..2 * BLOCK]);
+        assert_eq!(pool.blocks(), 4);
+        let mut probe = KvCache::new(KvMode::Q4, 1, 64, 32);
+        assert_eq!(
+            pool.attach(&mut probe, &toks_a, n),
+            0,
+            "a's blocks were evicted"
+        );
+        let mut probe = KvCache::new(KvMode::Q4, 1, 64, 32);
+        assert_eq!(pool.attach(&mut probe, &toks_b, n), 4 * BLOCK);
+        assert_eq!(pool.lookups, 2);
+        assert_eq!(pool.hits, 1);
+    }
+
+    #[test]
+    fn publish_ignores_a_cache_of_another_format() {
+        let toks: Vec<u32> = (0..2 * BLOCK as u32).collect();
+        let mut pool = PrefixPool::new(KvMode::Q4, 8);
+        let mut f = cache_with(KvMode::F32, 1, 2 * BLOCK, 4);
+        pool.publish(&mut f, &toks);
+        assert_eq!(pool.blocks(), 0);
+        assert_eq!(f.shared_len(), 0);
+    }
 }
