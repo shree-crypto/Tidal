@@ -16,6 +16,9 @@
 //!                --ctx must cover the prompt and generated tokens of each agent.
 //!                decode_tok_s times model calls. decode_wall_tok_s includes scheduling and KV spill/restore.
 //!                Expert read totals include background reads completed during the phase's reported drain time.
+//!   tidal serve  --pack DIR [--port 8080] [--slots 4] [--queue 16] [--ctx 4096] [--max-tokens 512]
+//!                [--deadline-s 600] [--mem-gb G] [--lending on|off] [run options]
+//!                local HTTP server: GET /health, POST /completion (llama.cpp format, stream on|off)
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
@@ -60,6 +63,9 @@
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
 #![recursion_limit = "256"]
+
+mod http;
+mod server;
 
 use tidal_core::{kv, model, pack, profile, quant, sched};
 
@@ -321,6 +327,7 @@ fn main() -> Result<()> {
         "bench" => cmd_bench(&a),
         "devices" => cmd_devices(&a),
         "power" => cmd_power(&a),
+        "serve" => server::cmd_serve(&a),
         "help" | "-h" | "--help" => {
             println!("{}", usage());
             Ok(())
