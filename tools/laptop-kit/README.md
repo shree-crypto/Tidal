@@ -25,9 +25,10 @@ results file.
 
 Single steps can be run on their own with `-Step check|setup|pack|bench|gpu|llama|summary`; `-Work`
 changes the work folder (default `%USERPROFILE%\tidal-kit`). `all` runs check, setup, pack, bench,
-gpu, llama and summary. `gpu` repeats three benches and one perplexity check with Tidal's experts
-on the integrated GPU (Vulkan or DirectX 12); it is skipped if tidal.exe was built without GPU
-support or no GPU driver is found.
+gpu, llama and summary. Tidal does not use llama.cpp; the `llama` step downloads it only to compare,
+and if that fails `all` skips the comparison and keeps Tidal's results. `gpu` repeats three benches
+and one perplexity check with Tidal's experts on the integrated GPU (Vulkan or DirectX 12); it is
+skipped if tidal.exe was built without GPU support or no GPU driver is found.
 
 Status: the script has not been run end to end on a Windows machine yet. If a step fails, the
 error and the log in the results folder are useful to report.
