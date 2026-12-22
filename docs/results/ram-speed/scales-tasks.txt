@@ -1,0 +1,24 @@
+tidal gen on docs/results/task-bench/tasks (tool, code), exact 4-bit (full) and 2-bit base planes (base), --kv k8v4,
+pack --dense q4k with default scales (olmoe-q4k) and --quant search (olmoe-s). llama = task-bench/runs/llama-q4_k_m.
+
+tool
+  llama                   65/80   81.2%  [71.3, 88.3]  valid 80/80  prefill   47.7 tok/s  decode  17.7 tok/s
+  olmoe-q4k-base          60/80   75.0%  [64.5, 83.2]  valid 80/80  prefill  140.7 tok/s  decode  45.6 tok/s
+  olmoe-q4k-full          66/80   82.5%  [72.7, 89.3]  valid 80/80  prefill  146.7 tok/s  decode  42.0 tok/s
+  olmoe-s-base            60/80   75.0%  [64.5, 83.2]  valid 80/80  prefill  146.4 tok/s  decode  46.6 tok/s
+  olmoe-s-full            65/80   81.2%  [71.3, 88.3]  valid 80/80  prefill  139.1 tok/s  decode  39.5 tok/s
+    llama minus olmoe-q4k-full: -1.2 points [-6.2, +3.8]
+    olmoe-q4k-base minus olmoe-q4k-full: -7.5 points [-16.2, +0.0]
+    olmoe-s-base minus olmoe-q4k-full: -7.5 points [-13.8, -2.5]
+    olmoe-s-full minus olmoe-q4k-full: -1.2 points [-5.0, +2.5]
+
+code
+  llama                   29/30   96.7%  [83.3, 99.4]  prefill   58.4 tok/s  decode  20.9 tok/s
+  olmoe-q4k-base          20/30   66.7%  [48.8, 80.8]  prefill  172.3 tok/s  decode  56.3 tok/s
+  olmoe-q4k-full          26/30   86.7%  [70.3, 94.7]  prefill  173.3 tok/s  decode  46.9 tok/s
+  olmoe-s-base            20/30   66.7%  [48.8, 80.8]  prefill  160.6 tok/s  decode  51.5 tok/s
+  olmoe-s-full            28/30   93.3%  [78.7, 98.2]  prefill  153.7 tok/s  decode  41.8 tok/s
+    llama minus olmoe-q4k-full: +10.0 points [+0.0, +23.3]
+    olmoe-q4k-base minus olmoe-q4k-full: -20.0 points [-40.0, +0.0]
+    olmoe-s-base minus olmoe-q4k-full: -20.0 points [-36.7, -6.7]
+    olmoe-s-full minus olmoe-q4k-full: +6.7 points [+0.0, +16.7]

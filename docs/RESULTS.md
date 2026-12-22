@@ -139,6 +139,8 @@ scoring the second half of each window (1,280 tokens), which matches `llama-perp
 
 Searched scales (`--quant search`) pick each group's scale and min to lower the error of the 4-bit
 and the 2-bit base reconstructions together. The base gets 5% better, exact 4-bit 1% worse.
+Since December 23 they are no longer recommended: they cost answers on
+[long prompts](#answers-on-long-prompts-december-23).
 
 Dense weights in llama.cpp's Q4_K format, multiplied with ggml's kernels, raise single-agent
 decode from 13.9 to 16.9 tok/s (medians of 3, alternating; last six lines of
@@ -1024,24 +1026,32 @@ OLMoE got 1.5% worse. Tables above this section used `q4`.
 The [task benchmark](#rerun-after-43-in-ram-speed-change) found that #43 cost retrieval answers that
 perplexity does not show. The same 96 prompts, scored twice: right answers, and minus the log of the
 odds each build gives the right code (`answer_nll` in `tidal gen`; lower is better), which can be
-compared prompt by prompt. Main 2c7dcd6 (with 8-bit keys, #47), OLMoE, this VM
+compared prompt by prompt. Main 2c7dcd6, OLMoE, this VM
 ([raw](results/ram-speed/retrieval-odds.txt)):
 
-| Build | Right | Answer NLL | Against exact KV, prompt by prompt |
+| Pack and KV | Right | Answer NLL | Against the second row, prompt by prompt |
 |---|---:|---:|---:|
 | llama.cpp Q4_K_M | 69/96 | 1.34 | +0.05 ± 0.09 |
-| `--kv f32` | 71/96 | 1.29 |  |
-| `--kv f32`, kernels from before #43 | 68/96 | 1.28 | -0.01 ± 0.04 |
-| `--kv k8v4` (default since #47) | 66/96 | 1.36 | +0.06 ± 0.05 |
-| `--kv q4` (default when #43 was tested) | 63/96 | 1.69 | +0.39 ± 0.10 |
+| default scales, `--kv f32` | 71/96 | 1.29 |  |
+| default scales, `--kv f32`, kernels from before #43 | 68/96 | 1.28 | -0.01 ± 0.04 |
+| default scales, `--kv k8v4` (default since #47) | 66/96 | 1.36 | +0.06 ± 0.05 |
+| default scales, `--kv q4` | 63/96 | 1.69 | +0.39 ± 0.10 |
+| `--quant search`, `--kv k8v4` | 62/96 | 1.64 | +0.34 ± 0.10 |
+| `--quant search`, `--kv q4` (what the benchmark ran) | 55/96 | 1.99 | +0.69 ± 0.13 |
 
-What costs answers is the 4-bit KV that was the default before and after #43, not #43's kernels: with
-exact KV they match the older ones. The benchmark's 64 and 54 right were two builds with the same
-4-bit KV, and one prompt's odds move by a factor of three with any change of rounding there, so part
-of that gap may be chance; the older build is too slow to repeat all 96 here. With 8-bit keys the
-default is level with llama.cpp on these prompts, and what its 4-bit values still cost against exact
-KV is within the noise. The pack here has default scales; the benchmark's (`--quant search`) was not
-rerun.
+- #43 is not the cause. On the benchmark's own pack the build before it and today's with the same
+  4-bit KV give the right code equal odds (-0.05 ± 0.12 over 48 prompts), and with exact KV its
+  kernels match the older ones. A change of rounding alone moves one prompt's odds by a factor of
+  three there, so 64 and 54 right were the same quality with different luck.
+- 4-bit keys cost answers (+0.33 to +0.35 ± 0.11). #47 replaced them with 8-bit keys; what the
+  4-bit values still cost is within the noise.
+- `--quant search` costs answers too when experts run in exact 4-bit (+0.28 ± 0.09): it gives up
+  4-bit error for a better 2-bit base. With default scales Tidal is level with llama.cpp here.
+- The 2-bit base alone does worse with `--quant search` as well: 40 right against 57 with default
+  scales (+0.66 ± 0.22), though its perplexity is 5% better. Tool calls and code do not tell the two
+  apart (4-bit: 93 and 92 of 110 right, 2-bit: 80 and 80;
+  [scores](results/ram-speed/scales-tasks.txt)). The README and the laptop kit now pack with default
+  scales, which is also several times faster. Packs made before keep working.
 
 `default_kv_finds_one_record_among_a_thousand` (in `kv.rs`, run by CI) now holds the default cache
 to this: one record among a thousand similar keys, where 4-bit keys change the odds of the right

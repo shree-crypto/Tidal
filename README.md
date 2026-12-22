@@ -128,7 +128,7 @@ cargo build --release
 hf download allenai/OLMoE-1B-7B-0924 --local-dir OLMoE-1B-7B-0924
 
 # pack it into Tidal's layout: 2-bit base planes, 2-bit refinement planes, 4-bit dense weights
-./target/release/tidal pack --src OLMoE-1B-7B-0924 --out olmoe.tidal --dense q4k --quant search
+./target/release/tidal pack --src OLMoE-1B-7B-0924 --out olmoe.tidal --dense q4k
 
 # score each expert's base-plane error (seconds; decode uses it to pick which experts to refine)
 ./target/release/tidal profile --pack olmoe.tidal
