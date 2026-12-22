@@ -80,10 +80,12 @@ function Step-Setup {
   foreach($f in 'config.json','tokenizer.json','model.safetensors.index.json','model-00001-of-00003.safetensors','model-00002-of-00003.safetensors','model-00003-of-00003.safetensors'){
     Log "  $f"; Fetch "$hf/$f" (Join-Path $Ck $f)
   }
-  Log 'Downloading llama.cpp (latest Windows CPU build from GitHub)'
-  $rel = Invoke-RestMethod 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest' -Headers @{ 'User-Agent'='tidal-kit' }
+  Log 'Downloading llama.cpp (newest Windows CPU build from GitHub)'
+  # not releases/latest: that can be a release without programs, such as v1.2.0
+  $rels = Invoke-RestMethod 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=50' -Headers @{ 'User-Agent'='tidal-kit' }
+  $rel = $rels | Where-Object { $_.assets | Where-Object name -match 'bin-win-cpu-x64\.zip$' } | Select-Object -First 1
+  if(!$rel){ throw 'None of the 50 newest llama.cpp releases has a Windows CPU build (bin-win-cpu-x64.zip). See https://github.com/ggml-org/llama.cpp/releases' }
   $asset = $rel.assets | Where-Object name -match 'bin-win-cpu-x64\.zip$' | Select-Object -First 1
-  if(!$asset){ throw "No Windows CPU asset in llama.cpp release $($rel.tag_name)" }
   $zip = Join-Path $Work $asset.name
   Fetch $asset.browser_download_url $zip
   Expand-Archive $zip -DestinationPath $Bin -Force
