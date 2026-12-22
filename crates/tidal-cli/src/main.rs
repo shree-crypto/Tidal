@@ -13,6 +13,9 @@
 //!                [--tool-tokens N]  (on resume, prefill N tokens of tool output before decoding)
 //!                [--restore on] [--restore-slots 256] [--restore-lead 2] [--restore-protect 64]
 //!                [--power-aware on] [--power-every 32]
+//!                --ctx must cover the prompt and generated tokens of each agent.
+//!                decode_tok_s times model calls. decode_wall_tok_s includes scheduling and KV spill/restore.
+//!                Expert read totals include background reads completed during the phase's reported drain time.
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
@@ -155,14 +158,24 @@ fn kv_mode(a: &Args) -> Result<KvMode> {
     KvMode::parse(&a.s("kv", "q4")).context("--kv must be q4 or f32")
 }
 
+fn bytes_arg(a: &Args, key: &str, default: f64, unit: f64) -> Result<usize> {
+    let amount = a.n(key, default)?;
+    let bytes = amount * unit;
+    anyhow::ensure!(
+        amount.is_finite() && amount >= 0.0 && bytes < usize::MAX as f64,
+        "--{key} must be a finite, nonnegative size representable in bytes"
+    );
+    Ok(bytes as usize)
+}
+
 fn load_model(a: &Args) -> Result<Model> {
     let dir = PathBuf::from(a.req("pack")?);
-    let cache_mb: f64 = a.n("cache-mb", 1024.0)?;
+    let cache_bytes = bytes_arg(a, "cache-mb", 1024.0, 1e6)?;
     // `m` is only mutated when the pjrt feature attaches an accelerator
     #[allow(unused_mut)]
     let mut m = Model::load(
         &dir,
-        (cache_mb * 1e6) as usize,
+        cache_bytes,
         a.n("readers", 4usize)?,
         a.on("direct", true),
     )?;
@@ -333,7 +346,7 @@ fn cmd_run(a: &Args) -> Result<()> {
     let n: usize = a.n("n", 64)?;
     let mut s = m.new_session(kv_mode(a)?);
     let t0 = Instant::now();
-    let mut logits = m.forward(&mut s, &ids, &opts, false);
+    let mut logits = m.prefill(&mut s, &ids, &opts, false);
     let tp = t0.elapsed().as_secs_f64();
     let b0 = m.store.stats.bytes_read.load(Relaxed);
     let mut out = Vec::new();
@@ -388,7 +401,7 @@ fn cmd_logits(a: &Args) -> Result<()> {
         }
         all
     } else {
-        m.forward(&mut s, &ids, &opts, true)
+        m.prefill(&mut s, &ids, &opts, true)
     };
     let n = ids.len();
     let rows: Vec<serde_json::Value> = (0..n)
@@ -461,7 +474,7 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         let mut s = m.new_session(kv);
         let pb = m.store.stats.bytes_read.load(Relaxed);
         let tp = Instant::now();
-        let mut logits = m.forward(&mut s, &chunk[..prefix], &opts, false);
+        let mut logits = m.prefill(&mut s, &chunk[..prefix], &opts, false);
         pre_s += tp.elapsed().as_secs_f64();
         pre_tokens += prefix;
         pre_bytes += m.store.stats.bytes_read.load(Relaxed) - pb;
@@ -545,6 +558,14 @@ fn cmd_devices_pjrt(_a: &Args) -> Result<()> {
 }
 
 /// A long, fixed agent system prompt, so several agents share a real prefix.
+fn latency_percentile(sorted_ms: &[f64], quantile: f64) -> Option<f64> {
+    let end = sorted_ms.len().checked_sub(1)?;
+    let rank = quantile * end as f64;
+    let low = rank.floor() as usize;
+    let high = rank.ceil() as usize;
+    Some(sorted_ms[low] + (sorted_ms[high] - sorted_ms[low]) * rank.fract())
+}
+
 fn system_prompt() -> String {
     let tools = [
         ("search_web", "query: string", "Searches the web and returns the ten best results with titles, links and short excerpts."),
@@ -615,18 +636,53 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let lending = a.on("lending", true);
     let ctx: usize = a.n("ctx", 4096)?;
     let kv = kv_mode(a)?;
-    let mem_gb: f64 = a.n("mem-gb", 0.0)?;
-    let reserve = (a.n("reserve-mb", 300.0f64)? * 1e6) as usize;
-    let budget = if mem_gb > 0.0 {
-        (mem_gb * 1e9) as usize
+    let sys = if shared_prefix {
+        system_prompt()
+    } else {
+        String::new()
+    };
+    let prompts: Vec<Vec<u32>> = (0..n_agents)
+        .map(|i| {
+            let ids = encode(&tk, &format!("{sys}{}", PROMPTS[i % PROMPTS.len()]))?;
+            anyhow::ensure!(!ids.is_empty(), "agent {i} has an empty prompt");
+            let context = ids
+                .len()
+                .checked_add(tokens)
+                .context("context length overflow")?;
+            anyhow::ensure!(
+                context <= ctx,
+                "agent {i} needs {context} context tokens, exceeding --ctx {ctx}"
+            );
+            anyhow::ensure!(
+                context <= m.cfg.max_ctx,
+                "agent {i} needs {context} context tokens, exceeding model limit {}",
+                m.cfg.max_ctx
+            );
+            Ok(ids)
+        })
+        .collect::<Result<_>>()?;
+    let explicit_budget = bytes_arg(a, "mem-gb", 0.0, 1e9)?;
+    let reserve = bytes_arg(a, "reserve-mb", 300.0, 1e6)?;
+    let budget = if explicit_budget > 0 {
+        explicit_budget
     } else {
         // no budget given: size it so the cache gets --cache-mb with all agents active
-        let kvb = n_agents * ctx * m.new_session(kv).kv.bytes_per_token();
-        m.dense_bytes()
-            + m.store.base_bytes_total()
-            + reserve
-            + kvb
-            + (a.n("cache-mb", 1024.0f64)? * 1e6) as usize
+        let kv_per_token = m.new_session(kv).kv.bytes_per_token();
+        let kv_bytes = n_agents
+            .checked_mul(ctx)
+            .and_then(|tokens| tokens.checked_mul(kv_per_token))
+            .context("KV reservation exceeds the addressable byte range")?;
+        let cache_bytes = bytes_arg(a, "cache-mb", 1024.0, 1e6)?;
+        [
+            m.dense_bytes(),
+            m.store.base_bytes_total(),
+            reserve,
+            kv_bytes,
+            cache_bytes,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .context("bench memory budget exceeds the addressable byte range")?
     };
     let spill = PathBuf::from(a.s("spill-dir", &default_spill_dir().display().to_string()));
     let mut eng = sched::Engine::new(
@@ -654,28 +710,26 @@ fn cmd_bench(a: &Args) -> Result<()> {
         eng.kv_reserve as f64 / 1e6,
         lending
     );
-    // prefill every agent, then reset counters
-    let tp = Instant::now();
-    let mut last: Vec<Vec<f32>> = Vec::new();
-    let mut ptoks = 0;
+    // Time prompt forward passes and prefix reuse. Wait for speculative reads before
+    // taking the prefill I/O snapshot, and report the wait separately.
+    let prefill_start_bytes = eng.model.store.stats.bytes_read.load(Relaxed);
+    let ptoks: usize = prompts.iter().map(Vec::len).sum();
+    let mut last = Vec::with_capacity(n_agents);
     let mut reused = 0;
-    let sys = if shared_prefix {
-        system_prompt()
-    } else {
-        String::new()
-    };
-    for i in 0..n_agents {
-        let ids = encode(&tk, &format!("{sys}{}", PROMPTS[i % PROMPTS.len()]))?;
-        ptoks += ids.len();
-        let sess = &mut eng.agents[i].sess;
-        let r = eng.model.reuse_prefix(sess, &ids);
+    let tp = Instant::now();
+    for (agent, ids) in eng.agents.iter_mut().zip(&prompts) {
+        let sess = &mut agent.sess;
+        let r = eng.model.reuse_prefix(sess, ids);
         reused += r;
-        last.push(eng.model.forward(sess, &ids[r..], &opts, false));
+        last.push(eng.model.prefill(sess, &ids[r..], &opts, false));
     }
     let prefill_s = tp.elapsed().as_secs_f64();
-    let kv_private_after_prefill: usize = eng.agents.iter().map(|g| g.sess.kv.bytes()).sum();
-    let prefill_mb = eng.model.store.stats.bytes_read.load(Relaxed) as f64 / 1e6;
+    let t_drain = Instant::now();
     eng.model.store.drain();
+    let prefill_drain_s = t_drain.elapsed().as_secs_f64();
+    let kv_private_after_prefill: usize = eng.agents.iter().map(|g| g.sess.kv.bytes()).sum();
+    let prefill_mb =
+        (eng.model.store.stats.bytes_read.load(Relaxed) - prefill_start_bytes) as f64 / 1e6;
     eng.model.stats.reset();
     for g in eng.agents.iter_mut() {
         g.sess.cand_uses = 0;
@@ -721,6 +775,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let mut cap_n = 0f64;
     let td = Instant::now();
     let mut dec_s = 0f64;
+    let mut forward_ms: Vec<f64> = Vec::new();
     let mut outs: Vec<Vec<u32>> = vec![Vec::new(); n_agents];
     let batch = a.on("batch", false);
     while produced.iter().any(|&p| p < tokens) {
@@ -741,7 +796,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
                         eng.model.store.stats.bytes_read.load(Relaxed),
                     );
                     let sess = &mut eng.agents[i].sess;
-                    last[i] = eng.model.forward(sess, &tool_ids[i], &opts, false);
+                    last[i] = eng.model.prefill(sess, &tool_ids[i], &opts, false);
                     tool_s += ts.elapsed().as_secs_f64();
                     tool_bytes += eng.model.store.stats.bytes_read.load(Relaxed) - tb;
                     tool_n += 1;
@@ -777,6 +832,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
             let ts = Instant::now();
             let out = model.forward_batch(&mut sess, &toks, &o, false);
             dec_s += ts.elapsed().as_secs_f64();
+            forward_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
             for (k, &i) in active.iter().enumerate() {
                 outs[i].push(toks[k].1);
                 last[i] = out[k].clone();
@@ -799,6 +855,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
                 let sess = &mut eng.agents[i].sess;
                 last[i] = eng.model.forward(sess, &[t], &o, false);
                 dec_s += ts.elapsed().as_secs_f64();
+                forward_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
                 produced[i] += 1;
                 cap_sum += eng.model.store.capacity() as f64;
                 cap_n += 1.0;
@@ -821,6 +878,10 @@ fn cmd_bench(a: &Args) -> Result<()> {
         step += 1;
     }
     let wall = td.elapsed().as_secs_f64();
+    let t_drain = Instant::now();
+    eng.model.store.drain();
+    let decode_drain_s = t_drain.elapsed().as_secs_f64();
+    forward_ms.sort_unstable_by(f64::total_cmp);
     let st = &eng.model.stats;
     let dec = st.decode_tokens.load(Relaxed) as f64;
     let ssd = (eng.model.store.stats.bytes_read.load(Relaxed) - b0) as f64;
@@ -841,6 +902,15 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "kv_private_mb_end": eng.agents.iter().map(|g| g.sess.kv.bytes()).sum::<usize>() as f64 / 1e6,
         "kv_shared_pool_mb": eng.model.prefix.as_ref().map_or(0.0, |p| p.lock().bytes() as f64 / 1e6),
         "decode_tokens": dec, "decode_s": dec_s, "decode_tok_s": dec / dec_s.max(1e-9), "wall_s": wall,
+        "decode_wall_tok_s": dec / wall.max(1e-9), "decode_drain_s": decode_drain_s,
+        "decode_forward_calls": forward_ms.len(),
+        "decode_forward_p50_ms": latency_percentile(&forward_ms, 0.50),
+        "decode_forward_p95_ms": latency_percentile(&forward_ms, 0.95),
+        "decode_forward_p99_ms": latency_percentile(&forward_ms, 0.99),
+        "prefill_drain_s": prefill_drain_s, "ctx": ctx,
+        "pause_every": pause_every, "pause_len": pause_len,
+        "prefill_mode": if opts.prefill_full || opts.decode == Precision::Full { "full" } else { "decode" },
+        "ssd_wall_read_mb_s": ssd / 1e6 / (wall + decode_drain_s).max(1e-9),
         "ssd_mb_per_token": ssd / 1e6 / dec.max(1.0),
         "ssd_read_mb_s": ssd / 1e6 / dec_s.max(1e-9),
         "cand_refined_pct": 100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,

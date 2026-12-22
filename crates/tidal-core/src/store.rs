@@ -144,6 +144,12 @@ impl Cache {
     /// `incoming` key, an entry with at least the incoming expert's mass is never evicted for it
     /// (admission control). Returns false if not enough room could be made.
     fn make_room(&mut self, want_free: usize, stats: &StoreStats, incoming: Option<u32>) -> bool {
+        // A resize must return spare allocations, even when borrowed entries
+        // prevent us from evicting everything above the new limit.
+        if want_free == 0 {
+            self.free
+                .truncate(self.cap_slots.saturating_sub(self.used()));
+        }
         let floor = match (&self.mass, incoming) {
             (Some(m), Some(k)) => Some(m.at(k as usize)),
             _ => None,
@@ -170,7 +176,8 @@ impl Cache {
                 Some((_, k)) => {
                     if let Some(Entry::Ready { buf, .. }) = self.map.remove(&k) {
                         if let Ok(b) = Arc::try_unwrap(buf) {
-                            if self.free.len() < 8 {
+                            // Only recycle a buffer for a replacement, never for a shrink.
+                            if self.used() < self.cap_slots && self.free.len() < 8 {
                                 self.free.push(b);
                             }
                         }
@@ -225,6 +232,7 @@ impl ExpertStore {
     }
 
     /// Open the store with an explicit reader choice (`magnitude_io` false: Tidal's own reader).
+    /// Pack files must remain unchanged for the lifetime of the store.
     pub fn open_with(
         dir: &Path,
         meta: &PackMeta,
@@ -235,7 +243,17 @@ impl ExpertStore {
     ) -> Result<Self> {
         let cfg = &meta.config;
         let base = std::fs::read(dir.join("base.bin")).context("read base.bin")?;
-        let want = cfg.layers * cfg.experts * meta.base_rec;
+        let records = cfg
+            .layers
+            .checked_mul(cfg.experts)
+            .context("expert count overflows")?;
+        let want = records
+            .checked_mul(meta.base_rec)
+            .context("base.bin size overflows")?;
+        let expected = records
+            .checked_mul(meta.low_rec)
+            .filter(|&bytes| bytes > 0)
+            .context("invalid low.bin size")?;
         anyhow::ensure!(
             base.len() == want,
             "base.bin is {} bytes, expected {}",
@@ -243,6 +261,12 @@ impl ExpertStore {
             want
         );
         let low = dir.join("low.bin");
+        // A short tail read can leave another expert's bytes in a recycled buffer.
+        let size = std::fs::metadata(&low).context("stat low.bin")?.len();
+        anyhow::ensure!(
+            size == expected as u64,
+            "low.bin is {size} bytes, expected {expected}"
+        );
         #[cfg(all(feature = "hf3fs", target_os = "linux"))]
         let use_3fs = std::env::var("TIDAL_IO").as_deref() == Ok("3fs");
         #[cfg(not(all(feature = "hf3fs", target_os = "linux")))]
@@ -690,5 +714,32 @@ impl ExpertStore {
         self.drain();
         let mut c = self.cache.0.lock();
         c.map.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrinking_returns_recycled_and_evicted_buffers() {
+        let mut cache = Cache {
+            map: HashMap::from([(
+                0,
+                Entry::Ready {
+                    buf: Arc::new(AlignedBuf::new(4096)),
+                    last: 1,
+                },
+            )]),
+            cap_slots: 0,
+            clock: 1,
+            free: vec![AlignedBuf::new(4096)],
+            mass: None,
+            tok: 0,
+            protect: HashMap::new(),
+        };
+        assert!(cache.make_room(0, &StoreStats::default(), None));
+        assert_eq!(cache.used(), 0);
+        assert!(cache.free.is_empty());
     }
 }

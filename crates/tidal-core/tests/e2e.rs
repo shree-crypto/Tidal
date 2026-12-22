@@ -15,9 +15,10 @@ use tidal_core::pack::{pack, pack_with, DType, PackOpts};
 use tidal_core::quant::QuantMethod;
 
 fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
-    a.iter()
-        .zip(b)
-        .all(|(x, y)| (x - y).abs() <= tol * (1.0 + x.abs()))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| (x - y).abs() <= tol * (1.0 + x.abs()))
 }
 
 fn toks() -> Vec<u32> {
@@ -516,6 +517,58 @@ fn hot_experts_are_prefetched_with_leftover_budget() {
         "reads exceeded the per-token budget"
     );
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn explicit_prefill_keeps_precision_for_a_single_token_per_session() {
+    let root = temp_dir("explicit-prefill");
+    let out = packed(&root, &Tiny::new(Family::Qwen3Moe), DType::Q8);
+    let model = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let mut a = model.new_session(KvMode::F32);
+    let mut b = model.new_session(KvMode::F32);
+    let opts = RunOpts {
+        decode: Precision::Base,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let actual = model.prefill_batch(&mut [&mut a, &mut b], &[(0, 7), (1, 9)], &opts, false);
+    assert_eq!(model.stats.prefill_tokens.load(Relaxed), 2);
+    assert_eq!(model.stats.decode_tokens.load(Relaxed), 0);
+
+    let mut reference = model.new_session(KvMode::F32);
+    let first = model.forward(&mut reference, &[7], &full(), false);
+    let mut reference = model.new_session(KvMode::F32);
+    let second = model.forward(&mut reference, &[9], &full(), false);
+    assert!(close(&actual[0], &first, 1e-5));
+    assert!(close(&actual[1], &second, 1e-5));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn one_token_after_prefix_reuse_obeys_prefill_policy() {
+    let root = temp_dir("one-token-prefix-tail");
+    let out = packed(&root, &Tiny::new(Family::Qwen3Moe), DType::Q8);
+    let mut model = Model::load(&out, 64 << 20, 2, false).unwrap();
+    model.enable_prefix_cache(KvMode::F32, 8);
+    let boundary = tidal_core::kv::BLOCK;
+    let prompt: Vec<u32> = (0..=boundary as u32).collect();
+    for prefill_full in [true, false] {
+        // Reset the pool between precision regimes.
+        model.enable_prefix_cache(KvMode::F32, 8);
+        let opts = RunOpts {
+            prefill_full,
+            decode: Precision::Base,
+            ..Default::default()
+        };
+        let mut cold = model.new_session(KvMode::F32);
+        let expected = model.prefill(&mut cold, &prompt, &opts, false);
+        let mut warm = model.new_session(KvMode::F32);
+        let reused = model.reuse_prefix(&mut warm, &prompt);
+        assert_eq!(reused, boundary);
+        let got = model.prefill(&mut warm, &prompt[reused..], &opts, false);
+        assert!(close(&got, &expected, 1e-4));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

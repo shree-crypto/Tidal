@@ -68,6 +68,11 @@ pub struct Engine {
 
 impl Engine {
     /// Create `n_agents` sessions and size the refinement cache from the RAM budget.
+    ///
+    /// The budget must cover dense and base weights, the runtime reserve, and all
+    /// agents' KV reservations at `ctx` tokens. Equality leaves no cache initially.
+    /// These are planning estimates. Allocator overhead, live buffers and sessions
+    /// that grow past `ctx` can raise process memory above this budget.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: Model,
@@ -81,6 +86,29 @@ impl Engine {
         spill_dir: PathBuf,
     ) -> Result<Self> {
         anyhow::ensure!(n_agents > 0, "the engine needs at least one agent");
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&guard),
+            "guard must be between 0 and 1"
+        );
+        let kv_dim = model
+            .cfg
+            .kv_heads
+            .checked_mul(model.cfg.head_dim)
+            .context("KV dimension overflows")?;
+        let kv_reserve = kv
+            .checked_bytes_per_token(model.cfg.layers, kv_dim)
+            .and_then(|bytes| bytes.checked_mul(ctx))
+            .context("per-agent KV reservation overflows")?;
+        let minimum = kv_reserve
+            .checked_mul(n_agents)
+            .and_then(|n| n.checked_add(model.dense_bytes()))
+            .and_then(|n| n.checked_add(model.store.base_bytes_total()))
+            .and_then(|n| n.checked_add(runtime_reserve))
+            .context("minimum RAM budget overflows")?;
+        anyhow::ensure!(
+            budget >= minimum,
+            "RAM budget of {budget} bytes is below the required minimum of {minimum} bytes"
+        );
         prepare_spill_dir(&spill_dir)?;
         let agents: Vec<Agent> = (0..n_agents)
             .map(|_| Agent {
@@ -90,7 +118,6 @@ impl Engine {
                 ws: Vec::new(),
             })
             .collect();
-        let kv_reserve = ctx * agents[0].sess.kv.bytes_per_token();
         let e = Self {
             model,
             agents,
@@ -105,35 +132,28 @@ impl Engine {
             restore_protect: 64,
         };
         let cap = e.cache_capacity();
-        if cap == 0 {
-            eprintln!(
-            "warning: no room for refinement planes: {:.2} GB budget < dense {:.2} + base {:.2} + KV {:.2} + reserve {:.2} GB",
-            budget as f64 / 1e9,
-            e.model.dense_bytes() as f64 / 1e9,
-            e.model.store.base_bytes_total() as f64 / 1e9,
-            (n_agents * kv_reserve) as f64 / 1e9,
-            runtime_reserve as f64 / 1e9
-            );
-        }
         e.model.store.set_capacity(cap);
         Ok(e)
     }
 
     /// RAM left for refinement planes under the current pause state.
     pub fn cache_capacity(&self) -> usize {
-        let fixed = self.model.dense_bytes()
-            + self.model.store.base_bytes_total()
-            + self.model.store.pinned_bytes()
-            + self.runtime_reserve;
-        let mut kv = 0f64;
+        let mut available = self
+            .budget
+            .saturating_sub(self.model.dense_bytes())
+            .saturating_sub(self.model.store.base_bytes_total())
+            .saturating_sub(self.model.store.pinned_bytes())
+            .saturating_sub(self.runtime_reserve);
+        let guarded = ((self.kv_reserve as f64 * self.guard).ceil() as usize).min(self.kv_reserve);
         for a in &self.agents {
-            if a.paused && self.lending {
-                kv += self.kv_reserve as f64 * self.guard;
+            let reserved = if a.paused && self.lending {
+                guarded
             } else {
-                kv += self.kv_reserve as f64;
-            }
+                self.kv_reserve
+            };
+            available = available.saturating_sub(reserved);
         }
-        self.budget.saturating_sub(fixed + kv as usize)
+        available
     }
 
     fn spill_path(&self, i: usize) -> PathBuf {
@@ -145,7 +165,6 @@ impl Engine {
         if self.agents[i].paused {
             return Ok(());
         }
-        self.stats.pauses += 1;
         if self.restore_slots > 0 {
             self.agents[i].ws = self.agents[i].sess.working_set(self.restore_slots);
         }
@@ -158,6 +177,7 @@ impl Engine {
             self.agents[i].spilled = true;
         }
         self.agents[i].paused = true;
+        self.stats.pauses += 1;
         let cap = self.cache_capacity();
         self.model.store.set_capacity(cap);
         Ok(())
@@ -197,6 +217,7 @@ impl Engine {
     }
 
     /// Resume agent `i`: shrink the cache first, then read its KV back.
+    /// If the read fails the agent stays paused and can retry the same snapshot.
     pub fn resume(&mut self, i: usize) -> Result<()> {
         if !self.agents[i].paused {
             return Ok(());
@@ -208,7 +229,15 @@ impl Engine {
         if self.agents[i].spilled {
             let p = self.spill_path(i);
             let t = std::time::Instant::now();
-            let n = self.agents[i].sess.kv.restore(&p)?;
+            let n = match self.agents[i].sess.kv.restore(&p) {
+                Ok(n) => n,
+                Err(err) => {
+                    // Restore commits KV only after reading the whole snapshot.
+                    self.agents[i].paused = true;
+                    self.model.store.set_capacity(self.cache_capacity());
+                    return Err(err);
+                }
+            };
             self.stats.restore_s += t.elapsed().as_secs_f64();
             self.stats.restore_bytes += n as u64;
             self.agents[i].spilled = false;

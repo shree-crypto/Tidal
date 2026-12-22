@@ -193,7 +193,26 @@ fn run_ppl_and_bench() {
             spill.to_str().unwrap(),
         ];
         args.extend_from_slice(extra);
-        ok(&args);
+        let report: serde_json::Value = serde_json::from_str(&ok(&args)).unwrap();
+        assert_eq!(report["decode_tokens"].as_f64(), Some(12.0));
+        assert_eq!(report["prefill_mode"], "full");
+        let wall = report["wall_s"].as_f64().unwrap();
+        let forward_time = report["decode_s"].as_f64().unwrap();
+        assert!(wall >= forward_time);
+        let wall_rate = report["decode_wall_tok_s"].as_f64().unwrap();
+        assert!((wall_rate * wall - 12.0).abs() < 1e-6);
+        let calls = report["decode_forward_calls"].as_u64().unwrap();
+        if report["batch"].as_bool().unwrap() {
+            assert!(calls < 12);
+        } else {
+            assert_eq!(calls, 12);
+        }
+        let p50 = report["decode_forward_p50_ms"].as_f64().unwrap();
+        let p95 = report["decode_forward_p95_ms"].as_f64().unwrap();
+        let p99 = report["decode_forward_p99_ms"].as_f64().unwrap();
+        assert!(0.0 < p50 && p50 <= p95 && p95 <= p99);
+        assert!(report["prefill_drain_s"].as_f64().unwrap() >= 0.0);
+        assert!(report["decode_drain_s"].as_f64().unwrap() >= 0.0);
     }
     ok(&[
         "bench",
@@ -225,6 +244,32 @@ fn bad_options_give_clear_errors() {
     let out = root.join("x.json");
     let o = out.to_str().unwrap();
     fails(&["info"], "missing --pack");
+    fails(
+        &["bench", "--pack", p, "--ctx", "64", "--tokens", "64"],
+        "exceeding --ctx 64",
+    );
+    fails(
+        &[
+            "bench",
+            "--pack",
+            p,
+            "--agents",
+            "1",
+            "--ctx",
+            &usize::MAX.to_string(),
+        ],
+        "KV reservation exceeds the addressable byte range",
+    );
+    for (option, value) in [
+        ("--mem-gb", "NaN"),
+        ("--reserve-mb", "inf"),
+        ("--cache-mb", "-1"),
+    ] {
+        fails(
+            &["bench", "--pack", p, option, value],
+            &format!("{option} must be a finite, nonnegative size"),
+        );
+    }
     fails(
         &[
             "logits", "--pack", p, "--ids", "1", "--out", o, "--mode", "fast",
