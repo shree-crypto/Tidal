@@ -17,6 +17,13 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `ab2.txt` | Round 3 in-RAM speed vs llama.cpp (first twelve lines); the `cg-` lines are a discarded bigger-than-RAM run |
 | `cg2.txt` | Bigger than RAM (3.2 GB cgroup), Tidal vs llama.cpp |
 | `pagedmoe/` | PagedMoE techniques (December 22); see [pagedmoe/README.md](pagedmoe/README.md) |
+| `six_priority.jsonl`, `six_tool.jsonl` | Six techniques: agent priority, forecast and restore speed and SSD (two rounds each) |
+| `six_quality.jsonl` | Six techniques: per-agent perplexity with `--force-text` (one run each) |
+| `six_bench_ref.jsonl` | Exact-mode bench runs used as references |
+| `six_tail.jsonl` | Tail prefill perplexity |
+| `six_floor.jsonl`, `six_floor_nossd.jsonl` | Sensitivity floor, with and without SSD reads |
+| `six_power.jsonl` | Power- and heat-aware budget with faked readings |
+| `six_recheck.jsonl` | Six techniques: priority, forecast and restore rechecked on the PagedMoE defaults |
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3

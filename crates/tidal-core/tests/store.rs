@@ -264,3 +264,49 @@ fn lru_policy_tracks_no_mass() {
     assert!(s.hot_missing(4).is_empty());
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn protected_entries_are_evicted_last() {
+    let (root, dir) = tiny_pack("store-protect");
+    let s = open(&dir, 2, false);
+    for e in 0..2 {
+        assert!(s.request(0, e));
+        s.drain();
+    }
+    // expert 0 is the LRU entry, but protected: expert 1 goes instead
+    s.protect(&[s.key(0, 0)], 10);
+    assert_eq!(s.protected(), 1);
+    assert!(s.request(0, 2));
+    s.drain();
+    assert_eq!(s.state(0, 0), 2);
+    assert_eq!(s.state(0, 1), 0);
+    // protection runs out with the token clock
+    s.tick(10);
+    assert_eq!(s.protected(), 0);
+    assert!(s.request(0, 3));
+    s.drain();
+    assert_eq!(s.state(0, 0), 0, "unprotected LRU entry is evicted again");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn pinned_refinements_live_outside_the_cache() {
+    let (root, dir) = tiny_pack("store-pin");
+    let mut s = open(&dir, 1, false);
+    let k = s.key(1, 2);
+    assert_eq!(s.pin(&[k, k]), 1);
+    assert_eq!(s.pinned_bytes(), s.low_rec);
+    assert_eq!(s.state(1, 2), 2);
+    assert!(!s.request(1, 2), "a pinned record is never queued");
+    let got = s.try_low(1, 2).unwrap();
+    assert_eq!(got.as_slice(), &low_record(&dir, &s, 1, 2)[..]);
+    let b = s.fetch_blocking(1, 2).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&got, &b));
+    // the one cache slot is still free for others, and shrinking never touches pins
+    assert!(s.request(0, 0));
+    s.drain();
+    s.set_capacity(0);
+    assert!(s.try_low(1, 2).is_some());
+    assert!(s.base_error_energy(1, 2) > 0.0);
+    std::fs::remove_dir_all(&root).ok();
+}

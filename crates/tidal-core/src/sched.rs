@@ -18,6 +18,8 @@ pub struct Agent {
     pub paused: bool,
     /// its KV cache is on SSD (paused with lending on)
     pub spilled: bool,
+    /// its working set when it paused (heaviest expert records first), for resume-time restore
+    pub ws: Vec<u32>,
 }
 
 /// Totals for pause, spill and restore.
@@ -33,6 +35,8 @@ pub struct LendStats {
     pub spill_s: f64,
     /// Seconds spent reading spill files.
     pub restore_s: f64,
+    /// Refinement reads queued by resume-time restore (technique 7).
+    pub ws_restore_reads: u64,
 }
 
 /// A model shared by several agents under one RAM budget.
@@ -55,6 +59,11 @@ pub struct Engine {
     pub spill_dir: PathBuf,
     /// Pause and spill totals.
     pub stats: LendStats,
+    /// Resume-time restore (technique 7): how many of a paused agent's heaviest refinements
+    /// [`Engine::prepare_resume`] reads back before it resumes. 0: off.
+    pub restore_slots: usize,
+    /// How many engine tokens restored refinements stay protected from eviction.
+    pub restore_protect: u64,
 }
 
 impl Engine {
@@ -78,6 +87,7 @@ impl Engine {
                 sess: model.new_session(kv),
                 paused: false,
                 spilled: false,
+                ws: Vec::new(),
             })
             .collect();
         let kv_reserve = ctx * agents[0].sess.kv.bytes_per_token();
@@ -91,6 +101,8 @@ impl Engine {
             guard,
             spill_dir,
             stats: LendStats::default(),
+            restore_slots: 0,
+            restore_protect: 64,
         };
         let cap = e.cache_capacity();
         if cap == 0 {
@@ -109,8 +121,10 @@ impl Engine {
 
     /// RAM left for refinement planes under the current pause state.
     pub fn cache_capacity(&self) -> usize {
-        let fixed =
-            self.model.dense_bytes() + self.model.store.base_bytes_total() + self.runtime_reserve;
+        let fixed = self.model.dense_bytes()
+            + self.model.store.base_bytes_total()
+            + self.model.store.pinned_bytes()
+            + self.runtime_reserve;
         let mut kv = 0f64;
         for a in &self.agents {
             if a.paused && self.lending {
@@ -132,6 +146,9 @@ impl Engine {
             return Ok(());
         }
         self.stats.pauses += 1;
+        if self.restore_slots > 0 {
+            self.agents[i].ws = self.agents[i].sess.working_set(self.restore_slots);
+        }
         if self.lending {
             let p = self.spill_path(i);
             let t = std::time::Instant::now();
@@ -144,6 +161,39 @@ impl Engine {
         let cap = self.cache_capacity();
         self.model.store.set_capacity(cap);
         Ok(())
+    }
+
+    /// Resume-time restore (technique 7): while agent `i` still waits on its tool, queue reads
+    /// for the refinements it used most before it paused, and protect them for a while, so its
+    /// first decode tokens after the tool returns find them in RAM. Call it a little before the
+    /// tool is expected back; the reads use the otherwise idle SSD. Returns reads queued.
+    pub fn prepare_resume(&mut self, i: usize) -> usize {
+        if !self.agents[i].paused || self.agents[i].ws.is_empty() {
+            return 0;
+        }
+        let ws = std::mem::take(&mut self.agents[i].ws);
+        // the cache shrinks back when the agent resumes: restore at most half of what fits then
+        let after = self.cache_capacity_if_active(i) / self.model.store.low_rec.max(1);
+        let store = &self.model.store;
+        let keys: Vec<u32> = ws.into_iter().take(after / 2).collect();
+        store.protect(&keys, self.restore_protect);
+        let mut n = 0;
+        for &k in &keys {
+            let (l, e) = (k as usize / store.experts, k as usize % store.experts);
+            if store.request(l, e) {
+                n += 1;
+            }
+        }
+        self.stats.ws_restore_reads += n as u64;
+        n
+    }
+
+    fn cache_capacity_if_active(&mut self, i: usize) -> usize {
+        let was = self.agents[i].paused;
+        self.agents[i].paused = false;
+        let c = self.cache_capacity();
+        self.agents[i].paused = was;
+        c
     }
 
     /// Resume agent `i`: shrink the cache first, then read its KV back.

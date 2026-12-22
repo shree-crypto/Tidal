@@ -6,7 +6,7 @@ the results folder.
 
 Run in PowerShell from the folder holding this file and tidal.exe:
   powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all
-Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | summary | all
+Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | power | summary | all
   all = check, setup, pack, bench, gpu, llama, summary
   gpu = the same benches with experts on the GPU (Vulkan/DirectX 12; needs a tidal.exe built with --features gpu)   (quality is slower; run it after)
   glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
@@ -14,7 +14,7 @@ Disk: about 25 GB free (14 GB checkpoint, 3.7 GB pack, 6.6 GB GGUF files, 0.2 GB
 plus 11 GB for the optional glimmer step.
 #>
 param(
-  [ValidateSet('check','setup','pack','bench','gpu','quality','llama','glimmer','summary','all')][string]$Step = 'all',
+  [ValidateSet('check','setup','pack','bench','gpu','quality','llama','glimmer','power','summary','all')][string]$Step = 'all',
   [string]$Work = "$env:USERPROFILE\tidal-kit",
   [int]$Threads = 4,
   [int]$Tokens = 64
@@ -139,6 +139,15 @@ function Step-Bench {
     Log "Bench: 4 agents with the same system prompt, shared-prefix KV cache $pc"
     Run-Tidal ($c + @('--agents','4','--mode','full','--cache-mb','1700','--pause-every','0','--batch','on','--shared-prefix','on','--prefix-cache',$pc)) "b7-agents4-prefix-$pc" | Out-Null
   }
+  $a4 = @('--agents','4','--mode','tidal','--budget-mb','25','--mem-gb','3.85','--ctx','4096','--pause-every','12','--pause-len','12')
+  foreach($pr in 'off','on'){
+    Log "Bench: 4 agents, agent priority $pr (agent 0 is the one you wait on)"
+    Run-Tidal ($c + $a4 + @('--priority',$pr)) "b8-agents4-priority-$pr" | Out-Null
+  }
+  Log 'Bench: 4 agents with 64-token tool results: plain, prefill forecast, resume-time restore'
+  Run-Tidal ($c + $a4 + @('--tool-tokens','64')) 'b9-tool-plain' | Out-Null
+  Run-Tidal ($c + $a4 + @('--tool-tokens','64','--forecast-slots','96')) 'b9-tool-forecast' | Out-Null
+  Run-Tidal ($c + $a4 + @('--tool-tokens','64','--restore','on')) 'b9-tool-restore' | Out-Null
   Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, top-2 refined {3:N0}%, peak RAM {4} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.cand_refined_pct,$j.peak_ram_GB) }
 }
 
@@ -160,6 +169,20 @@ function Step-Gpu {
   & $Tidal ppl --pack $Pack --threads $Threads --text $Text --ctx 512 --prefix 256 --max-tokens 1536 --mode tidal --cache-mb 300 --budget-mb 25 --gpu on 2> "$out.err" | Set-Content $out
   Log "  $(Get-Content $out -Raw)"
   Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; if($j.run -like 'g*'){ Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, peak RAM {3} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.peak_ram_GB) } }
+}
+
+# Power- and heat-aware SSD budget (untested on a laptop until this runs): readings on the charger
+# and on battery, then a long 4-agent run on battery that reads the SSD hard enough to warm it.
+function Step-Power {
+  $c = @('--pack',$Pack,'--threads',"$Threads",'--spill-dir',$Spill)
+  Log 'Power: reading on the charger'
+  & $Tidal power | Tee-Object -FilePath (Join-Path $Res 'power-charger.json') | ForEach-Object { Log "  $_" }
+  Read-Host 'Unplug the charger now, then press Enter'
+  & $Tidal power | Tee-Object -FilePath (Join-Path $Res 'power-battery.json') | ForEach-Object { Log "  $_" }
+  Log 'Power: 4 agents on battery, power- and heat-aware budget on, 256 tokens each'
+  Run-Tidal ($c + @('--agents','4','--tokens','256','--mode','tidal','--budget-mb','50','--mem-gb','3.85','--pause-every','0','--power-aware','on','--power-every','8')) 'p1-battery-aware' | Out-Null
+  & $Tidal power | Tee-Object -FilePath (Join-Path $Res 'power-after.json') | ForEach-Object { Log "  $_" }
+  Log 'Plug the charger back in.'
 }
 
 function Step-Quality {
@@ -215,7 +238,7 @@ function Step-Glimmer {
 function Step-Summary {
   $out = Join-Path $Res 'tidal-results.txt'
   "Tidal laptop kit results $(Get-Date -Format s)" | Set-Content $out
-  foreach($f in 'hardware.json','gpu-devices.txt','tidal.jsonl'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
+  foreach($f in 'hardware.json','gpu-devices.txt','tidal.jsonl','power-charger.json','power-battery.json','power-after.json'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
   foreach($f in Get-ChildItem $Res -Filter 'ppl-*.json'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
   foreach($f in Get-ChildItem $Res -Filter 'llama-bench-*.csv'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
   foreach($f in Get-ChildItem $Res -Filter 'llama-batched-*.txt'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Select-String '^\|' | ForEach-Object { $_.Line } | Add-Content $out }
@@ -227,6 +250,6 @@ function Step-Summary {
 switch($Step){
   'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench } 'gpu' { Step-Gpu; Step-Summary }
   'quality' { Step-Quality; Step-Summary } 'llama' { Step-Llama } 'summary' { Step-Summary }
-  'glimmer' { Step-Glimmer }
+  'glimmer' { Step-Glimmer } 'power' { Step-Power; Step-Summary }
   'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Gpu; Step-Llama; Step-Summary }
 }

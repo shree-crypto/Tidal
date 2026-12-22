@@ -91,6 +91,49 @@ Not taken: APRO's 4-bit base with 8-bit upgrades (Tidal's planes are 2 + 2 bits;
 changes every pack), CPU/GPU placement by invocation share (the GPU backend runs every expert for now), and whole-set
 swaps at checkpoints with a coverage-gain threshold.
 
+## Six techniques from the Tidal techniques study (December 22)
+
+Each is behind a flag and off by default unless a measurement below says otherwise. Novelty was
+rechecked on December 22 against papers since October 2026; none copies prior work, and each
+names what it builds on. Measurements are in [RESULTS.md](RESULTS.md#six-techniques-december-22).
+
+- **Agent priority (`bench --priority on --fg-share 0.75`).** Builds on CoMixKV (per-agent KV
+  precision) and Agent.xpu (agent-aware scheduling); new here: the per-token SSD *weight*
+  refinement budget is split by which agent a person is waiting on. `RunOpts::priority` gives
+  each session in a batch a weight; each session gets its share of the batch's budget, and a
+  refinement wanted by several sessions is charged to the one with the most budget left.
+  Without the flag the budget stays pooled, as before.
+- **Tail prefill (`--prefill tail:N`).** Builds on APRO-MoE's non-waiting prefill, Mix-Quant and
+  PMPD (mixed-precision prefill); new here: only the last N prompt tokens run at exact 4-bit,
+  the rest under the decode rule (cached refinements, nothing waits). The tokens nearest the next
+  decode get exact experts and an exact KV, which is where `--prefill decode` lost quality.
+- **Prefill forecast (`--forecast-slots N --forecast-tokens T`).** Builds on Patterns behind
+  Chaos, MoE-Infinity and DuoServe-MoE (prefill routing predicts decode); new here: per session,
+  in a cache shared by several agents. After a prefill (a prompt or a tool result) the N
+  refinements with the most gate mass in that prefill are protected from eviction for T engine
+  tokens (`ExpertStore::protect`, protected entries are evicted last) and evicted ones are read
+  again in the background.
+- **Resume-time restore (`bench --restore on --restore-slots S --restore-lead L`).** Builds on
+  JointServe (whole-model reload) and TokenCake/TripleKV (KV reload around tool calls); new here:
+  each session keeps a decayed gate-mass working set (`Session::mass`, half-life 64 tokens); on
+  pause it is snapshotted, and L steps before the tool is expected back `Engine::prepare_resume`
+  queues reads for its heaviest S refinements (at most half of the cache the agent will have)
+  and protects them, using the idle SSD during the tool wait.
+- **Power- and heat-aware budget (`--power-aware on`, `tidal power`).** Builds on GreenDynaMix
+  and MNN-AECS; new here: the control target is the SSD refinement budget, which in Tidal changes
+  quality, never speed. `power.rs` reads the power source and the NVMe temperature every
+  `--power-every` tokens: on battery the budget is multiplied by `--battery-scale` (0.5), and
+  from `--ssd-temp-soft` (65 °C) to `--ssd-temp-hard` (75 °C) it falls linearly to
+  `--heat-min-scale` (0). Linux reads sysfs; Windows reads `GetSystemPowerStatus` (power source
+  only). Untested on a laptop: the VM has no battery or NVMe sensor, so the measurements use
+  `TIDAL_FAKE_BATTERY` / `TIDAL_FAKE_SSD_TEMP`.
+- **Sensitivity floor (`--floor-mb M --floor-calib FILE`).** Builds on GEMQ (per-expert static
+  mixed precision), MatQuant and MatMoE (nested bit planes); new here: under a fixed pinned-RAM
+  cap, the refinements with the highest calibration gate mass x base-plane error energy (sum of
+  squared group scales) are pinned in RAM for good, so those experts never drop to 2 bits, and
+  the rest share the cache. The floor is 2 or 4 bits per expert; a 3-bit floor would need the
+  low plane split into two 1-bit planes and a new kernel, and is not built.
+
 ## SSD reads
 
 Reads go through magnitude's `seismic-io` engine (vendored): io_uring + O_DIRECT on Linux,

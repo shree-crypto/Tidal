@@ -128,3 +128,25 @@ fn a_budget_too_small_leaves_no_cache() {
     assert_eq!(e.model.store.capacity(), 0);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn resume_time_restore_reads_the_working_set_back() {
+    let (root, mut e) = engine("sched-restore", true, 0.25);
+    e.restore_slots = 4;
+    let prompt: Vec<u32> = (0..10).map(|i| i * 7).collect();
+    {
+        let Engine { model, agents, .. } = &mut e;
+        model.forward(&mut agents[0].sess, &prompt, &opts(), false);
+    }
+    e.pause(0).unwrap();
+    assert!(!e.agents[0].ws.is_empty());
+    e.model.store.clear();
+    let n = e.prepare_resume(0);
+    e.model.store.drain();
+    assert!(n > 0, "nothing restored");
+    assert_eq!(e.stats.ws_restore_reads, n as u64);
+    assert!(e.model.store.resident() > 0);
+    assert_eq!(e.prepare_resume(0), 0, "the snapshot is used once");
+    e.resume(0).unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}

@@ -9,6 +9,11 @@
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
 //!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
+//!                [--priority on] [--fg-share 0.75]  (agent 0 is waited on and gets that share of the budget)
+//!                [--tool-tokens N]  (on resume, prefill N tokens of tool output before decoding)
+//!                [--restore on] [--restore-slots 256] [--restore-lead 2] [--restore-protect 64]
+//!                [--power-aware on] [--power-every 32]
+//!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
@@ -16,8 +21,13 @@
 //!
 //! run options:
 //!   --mode tidal|base|full     decode precision (default tidal)
-//!   --prefill full|decode      full: exact 4-bit, waits on the SSD (default); decode: same rule
-//!                              as --mode, so tidal prefill never waits ("base" is an alias)
+//!   --prefill full|decode|tail:N  full: exact 4-bit, waits on the SSD (default); decode: same rule
+//!                              as --mode, so tidal prefill never waits ("base" is an alias);
+//!                              tail:N: decode rule for all but the last N tokens, exact for those
+//!   --forecast-slots 0         after a prefill, keep its N heaviest refinements resident (and
+//!                              fetch evicted ones) for --forecast-tokens 64 engine tokens
+//!   --floor-mb 0               pin the most sensitive refinements in RAM (needs --floor-calib
+//!                              FILE; --floor-score energy|mass; --floor-calib-tokens 2048)
 //!   --budget-mb 25             SSD MB that may be queued per decode token (tidal)
 //!   --refine-top 2             refinement candidates per token per layer (tidal)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
@@ -109,10 +119,17 @@ impl Args {
 fn run_opts(a: &Args) -> Result<RunOpts> {
     let decode =
         Precision::parse(&a.s("mode", "tidal")).context("--mode must be tidal, base or full")?;
-    let prefill_full = match a.s("prefill", "full").as_str() {
-        "full" => true,
-        "decode" | "base" => false,
-        o => bail!("--prefill {o}: use full or decode"),
+    let pf = a.s("prefill", "full");
+    let (prefill_full, prefill_tail) = match pf.as_str() {
+        "full" => (true, 0),
+        "decode" | "base" => (false, 0),
+        o => match o
+            .strip_prefix("tail:")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            Some(n) if n >= 2 => (true, n),
+            _ => bail!("--prefill {o}: use full, decode or tail:N (N >= 2)"),
+        },
     };
     Ok(RunOpts {
         decode,
@@ -124,6 +141,10 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))
             .context("--refine-rank must be gate or profile")?,
         use_resident: a.on("use-resident", true),
+        priority: Vec::new(),
+        forecast_slots: a.n("forecast-slots", 0usize)?,
+        forecast_tokens: a.n("forecast-tokens", 64usize)?,
+        prefill_tail,
     })
 }
 
@@ -146,6 +167,45 @@ fn load_model(a: &Args) -> Result<Model> {
         "mass" => m.store.track_mass(a.n("half-life", 1024.0f64)?),
         "lru" => {}
         o => bail!("--cache-policy {o}: use mass or lru"),
+    }
+    let floor_mb: f64 = a.n("floor-mb", 0.0)?;
+    if floor_mb > 0.0 {
+        // technique 9: calibrate gate mass on a text, then pin the most sensitive refinements
+        let calib = a
+            .req("floor-calib")
+            .context("--floor-mb needs --floor-calib FILE")?;
+        let tk = tokenizer(&dir)?;
+        let mut ids = encode(&tk, &std::fs::read_to_string(&calib)?)?;
+        ids.truncate(a.n("floor-calib-tokens", 2048usize)?);
+        let opts = RunOpts {
+            decode: Precision::Base,
+            prefill_full: false,
+            ..Default::default()
+        };
+        let mut mass = std::collections::HashMap::new();
+        for c in ids.chunks(512) {
+            let mut s = m.new_session(KvMode::Q4);
+            m.forward(&mut s, c, &opts, false);
+            for (k, w) in s.mass {
+                *mass.entry(k).or_insert(0f32) += w;
+            }
+        }
+        let energy = match a.s("floor-score", "energy").as_str() {
+            "energy" => true,
+            "mass" => false,
+            o => bail!("--floor-score {o}: use energy or mass"),
+        };
+        let n = m.pin_floor(&mass, (floor_mb * 1e6) as usize, energy);
+        m.stats.reset();
+        eprintln!(
+            "floor: pinned {n} refinements ({:.0} MB) by {}",
+            m.store.pinned_bytes() as f64 / 1e6,
+            if energy {
+                "gate mass x base error"
+            } else {
+                "gate mass"
+            }
+        );
     }
     if a.on("gpu", false) {
         #[cfg(feature = "gpu")]
@@ -236,6 +296,7 @@ fn main() -> Result<()> {
         "logits" => cmd_logits(&a),
         "bench" => cmd_bench(&a),
         "devices" => cmd_devices(&a),
+        "power" => cmd_power(&a),
         "help" | "-h" | "--help" => {
             println!("{}", usage());
             Ok(())
@@ -386,13 +447,17 @@ fn cmd_ppl(a: &Args) -> Result<()> {
     let mut dec_s = 0f64;
     let b0 = m.store.stats.bytes_read.load(Relaxed);
     let mut pre_bytes = 0u64;
+    let (mut pre_s, mut pre_tokens) = (0f64, 0usize);
     for chunk in ids.chunks(ctx) {
         if chunk.len() <= prefix + 1 {
             continue;
         }
         let mut s = m.new_session(kv);
         let pb = m.store.stats.bytes_read.load(Relaxed);
+        let tp = Instant::now();
         let mut logits = m.forward(&mut s, &chunk[..prefix], &opts, false);
+        pre_s += tp.elapsed().as_secs_f64();
+        pre_tokens += prefix;
         pre_bytes += m.store.stats.bytes_read.load(Relaxed) - pb;
         let td = Instant::now();
         for i in prefix..chunk.len() {
@@ -422,6 +487,9 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "decode_ssd_mb_per_token": dec_bytes / 1e6 / dec_tokens.max(1) as f64,
         "decode_tok_s": dec_tokens as f64 / dec_s.max(1e-9),
         "seconds": t0.elapsed().as_secs_f64(),
+        "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
+        "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
+        "forecast_slots": opts.forecast_slots,
     });
     println!("{}", res);
     Ok(())
@@ -505,10 +573,36 @@ fn cmd_bench(a: &Args) -> Result<()> {
     if prefix_cache {
         m.enable_prefix_cache(kv_mode(a)?, a.n("prefix-blocks", 4096usize)?);
     }
-    let opts = run_opts(a)?;
+    let mut opts = run_opts(a)?;
     let pack = PathBuf::from(a.req("pack")?);
     let tk = tokenizer(&pack)?;
     let n_agents: usize = a.n("agents", 4)?;
+    // technique 6: agent 0 is the one a person is waiting on and gets --fg-share of the budget
+    let priority = a.on("priority", false);
+    let fg_share: f64 = a.n("fg-share", 0.75)?;
+    let weights: Vec<f64> = (0..n_agents)
+        .map(|i| {
+            if !priority || n_agents == 1 {
+                1.0
+            } else if i == 0 {
+                fg_share
+            } else {
+                (1.0 - fg_share) / (n_agents - 1) as f64
+            }
+        })
+        .collect();
+    // tool returns: on resume, prefill this many tokens of tool output before decoding again
+    let tool_tokens: usize = a.n("tool-tokens", 0)?;
+    // technique 7: read a paused agent's working set back this many steps before it resumes
+    let restore = a.on("restore", false);
+    let restore_lead: usize = a.n("restore-lead", 2)?;
+    let mut gov = a.on("power-aware", false).then(|| {
+        tidal_core::power::Governor::new(
+            power_cfg(a).unwrap_or_default(),
+            opts.budget_bytes,
+            a.n("power-every", 32u64).unwrap_or(32),
+        )
+    });
     let tokens: usize = a.n("tokens", 64)?;
     let pause_every: usize = a.n("pause-every", 16)?;
     let pause_len: usize = a.n("pause-len", 8)?;
@@ -540,6 +634,10 @@ fn cmd_bench(a: &Args) -> Result<()> {
         a.n("guard", 0.25f64)?,
         spill,
     )?;
+    if restore {
+        eng.restore_slots = a.n("restore-slots", 256usize)?;
+        eng.restore_protect = a.n("restore-protect", 64u64)?;
+    }
     let cap0 = eng.model.store.capacity();
     eprintln!(
         "bench: {} agents x {} tokens, budget {:.2} GB, cache {:.0} MB with all active, KV reservation {:.0} MB/agent, lending {}",
@@ -573,6 +671,42 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let prefill_mb = eng.model.store.stats.bytes_read.load(Relaxed) as f64 / 1e6;
     eng.model.store.drain();
     eng.model.stats.reset();
+    for g in eng.agents.iter_mut() {
+        g.sess.cand_uses = 0;
+        g.sess.cand_refined = 0;
+    }
+    let tool_ids: Vec<Vec<u32>> = (0..n_agents)
+        .map(|i| encode(&tk, &tool_output(i, tool_tokens)))
+        .collect::<Result<_>>()?;
+    let (mut tool_s, mut tool_bytes, mut tool_n) = (0f64, 0u64, 0usize);
+    // --force FILE: feed each agent the token streams of an earlier run (`--outs`, usually from
+    // --mode full) instead of its own greedy picks, and score them: a quality measure per agent
+    // that does not depend on where greedy outputs first diverge
+    // --force-text FILE does the same with real text: agent i reads tokens from the i-th quarter
+    let forced: Option<Vec<Vec<u32>>> = match (a.get("force"), a.get("force-text")) {
+        (Some(p), _) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
+        (None, Some(p)) => {
+            let ids = encode(&tk, &std::fs::read_to_string(p)?)?;
+            let step = ids.len() / n_agents.max(1);
+            Some(
+                (0..n_agents)
+                    .map(|i| ids[i * step..(i * step + tokens).min(ids.len())].to_vec())
+                    .collect(),
+            )
+        }
+        (None, None) => None,
+    };
+    if let Some(f) = &forced {
+        anyhow::ensure!(
+            f.len() >= n_agents && f.iter().all(|v| v.len() >= tokens),
+            "--force: need {n_agents} streams of at least {tokens} tokens"
+        );
+    }
+    let mut nll = vec![0f64; n_agents];
+    let pick = |i: usize, k: usize, l: &[f32]| match &forced {
+        Some(f) => f[i][k],
+        None => argmax(l),
+    };
     let b0 = eng.model.store.stats.bytes_read.load(Relaxed);
     let mut produced = vec![0usize; n_agents];
     let mut resume_at = vec![0usize; n_agents];
@@ -584,22 +718,44 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let mut outs: Vec<Vec<u32>> = vec![Vec::new(); n_agents];
     let batch = a.on("batch", false);
     while produced.iter().any(|&p| p < tokens) {
-        // resume agents whose pause is over
-        for (i, &at) in resume_at.iter().enumerate() {
-            if eng.agents[i].paused && step >= at {
+        if let Some(g) = &mut gov {
+            opts.budget_bytes = g.budget(0);
+        }
+        // resume agents whose pause is over; restore working sets of those about to resume
+        for i in 0..n_agents {
+            if restore && eng.agents[i].paused && step + restore_lead == resume_at[i] {
+                eng.prepare_resume(i);
+            }
+            if eng.agents[i].paused && step >= resume_at[i] {
                 eng.resume(i)?;
+                if tool_tokens > 0 && produced[i] < tokens {
+                    // the tool's output arrives: prefill it (this is where a person waits)
+                    let (ts, tb) = (
+                        Instant::now(),
+                        eng.model.store.stats.bytes_read.load(Relaxed),
+                    );
+                    let sess = &mut eng.agents[i].sess;
+                    last[i] = eng.model.forward(sess, &tool_ids[i], &opts, false);
+                    tool_s += ts.elapsed().as_secs_f64();
+                    tool_bytes += eng.model.store.stats.bytes_read.load(Relaxed) - tb;
+                    tool_n += 1;
+                }
             }
         }
         let active: Vec<usize> = (0..n_agents)
             .filter(|&i| !eng.agents[i].paused && produced[i] < tokens)
             .collect();
+        let wsum: f64 = active.iter().map(|&i| weights[i]).sum::<f64>().max(1e-12);
         if batch && !active.is_empty() {
             // one forward pass for every active agent (continuous batching)
             let toks: Vec<(usize, u32)> = active
                 .iter()
                 .enumerate()
-                .map(|(k, &i)| (k, argmax(&last[i])))
+                .map(|(k, &i)| (k, pick(i, produced[i], &last[i])))
                 .collect();
+            for (k, &i) in active.iter().enumerate() {
+                nll[i] -= logprob(&last[i], toks[k].1);
+            }
             let model = &eng.model;
             let mut sess: Vec<&mut model::Session> = eng
                 .agents
@@ -608,8 +764,12 @@ fn cmd_bench(a: &Args) -> Result<()> {
                 .filter(|(i, _)| active.contains(i))
                 .map(|(_, a)| &mut a.sess)
                 .collect();
+            let mut o = opts.clone();
+            if priority {
+                o.priority = active.iter().map(|&i| weights[i] as f32).collect();
+            }
             let ts = Instant::now();
-            let out = model.forward_batch(&mut sess, &toks, &opts, false);
+            let out = model.forward_batch(&mut sess, &toks, &o, false);
             dec_s += ts.elapsed().as_secs_f64();
             for (k, &i) in active.iter().enumerate() {
                 outs[i].push(toks[k].1);
@@ -620,16 +780,26 @@ fn cmd_bench(a: &Args) -> Result<()> {
             }
         } else {
             for &i in &active {
-                let t = argmax(&last[i]);
+                let t = pick(i, produced[i], &last[i]);
+                nll[i] -= logprob(&last[i], t);
                 outs[i].push(t);
+                let mut o = opts.clone();
+                if priority {
+                    // this agent's share of the step's budget (B per active agent in total)
+                    o.budget_bytes = (opts.budget_bytes as f64 * active.len() as f64 * weights[i]
+                        / wsum) as usize;
+                }
                 let ts = Instant::now();
                 let sess = &mut eng.agents[i].sess;
-                last[i] = eng.model.forward(sess, &[t], &opts, false);
+                last[i] = eng.model.forward(sess, &[t], &o, false);
                 dec_s += ts.elapsed().as_secs_f64();
                 produced[i] += 1;
                 cap_sum += eng.model.store.capacity() as f64;
                 cap_n += 1.0;
             }
+        }
+        if let Some(g) = &mut gov {
+            g.budget(active.len() as u64);
         }
         // agents pause at staggered points to mimic tool calls
         for &i in &active {
@@ -649,6 +819,11 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let dec = st.decode_tokens.load(Relaxed) as f64;
     let ssd = (eng.model.store.stats.bytes_read.load(Relaxed) - b0) as f64;
     let ls = eng.stats.clone();
+    let per_agent: Vec<f64> = eng
+        .agents
+        .iter()
+        .map(|g| 100.0 * g.sess.cand_refined as f64 / g.sess.cand_uses.max(1) as f64)
+        .collect();
     let res = serde_json::json!({
         "family": eng.model.cfg.family, "agents": n_agents, "tokens_per_agent": tokens,
         "mode": a.s("mode", "tidal"), "budget_mb_per_token": opts.budget_bytes as f64 / 1e6, "refine_top": opts.refine_top,
@@ -672,6 +847,20 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
         "threads": rayon::current_num_threads(),
         "gpu": gpu_info(&eng.model), "gpu_slot_misses": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
+        "priority": priority, "fg_share": if priority { fg_share } else { 0.0 },
+        "cand_refined_pct_per_agent": per_agent,
+        "forced": forced.is_some(),
+        "nll_per_agent": nll.iter().zip(&produced).map(|(x, &n)| x / n.max(1) as f64).collect::<Vec<_>>(),
+        "tool_tokens": tool_tokens, "tool_prefills": tool_n, "tool_prefill_s": tool_s,
+        "tool_prefill_ms_each": 1e3 * tool_s / tool_n.max(1) as f64,
+        "tool_prefill_ssd_mb": tool_bytes as f64 / 1e6,
+        "decode_only_ssd_mb_per_token": (ssd - tool_bytes as f64) / 1e6 / dec.max(1.0),
+        "prefill_tail": opts.prefill_tail, "forecast_slots": opts.forecast_slots,
+        "forecast_issued": st.forecast_issued.load(Relaxed),
+        "restore": restore, "restore_slots": eng.restore_slots, "ws_restore_reads": ls.ws_restore_reads,
+        "floor_mb": eng.model.store.pinned_bytes() as f64 / 1e6,
+        "power_aware": gov.is_some(),
+        "power_scale_last": gov.as_ref().map_or(1.0, |g| g.last.1),
     });
     println!("{}", res);
     if let Some(p) = a.get("outs") {
@@ -685,6 +874,59 @@ fn cmd_bench(a: &Args) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// A synthetic tool result for agent `i`, about `n` tokens long (a directory listing and search
+/// results, as agents get back from tools). Deterministic, so runs compare.
+fn tool_output(i: usize, n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    let words = [
+        "src/main.rs 24 KB modified 2026-12-20",
+        "README.md 8 KB modified 2026-12-21",
+        "Result: The Kyoto city bus pass costs 700 yen per day and covers most temples.",
+        "Result: Hash maps resize when the load factor passes 0.75, doubling the bucket array.",
+        "error: test parse_orders failed: expected 3 customers, found 2 (line 41)",
+        "Result: The French Revolution began in 1789 after a fiscal crisis and poor harvests.",
+        "calendar: 10:00-10:30 standup with Priya; 14:00-15:00 design review",
+        "Result: UDP suits position updates; TCP suits chat, where every message must arrive.",
+    ];
+    let mut s = String::from("Tool output:\n");
+    let mut k = i;
+    // about 12 tokens per line
+    for _ in 0..n.div_ceil(12) {
+        s.push_str(words[k % words.len()]);
+        s.push('\n');
+        k = k * 7 + 3;
+    }
+    s
+}
+
+/// Power- and heat-aware budget settings (technique 8).
+fn power_cfg(a: &Args) -> Result<tidal_core::power::PowerCfg> {
+    let d = tidal_core::power::PowerCfg::default();
+    Ok(tidal_core::power::PowerCfg {
+        battery_scale: a.n("battery-scale", d.battery_scale)?,
+        temp_soft: a.n("ssd-temp-soft", d.temp_soft)?,
+        temp_hard: a.n("ssd-temp-hard", d.temp_hard)?,
+        min_scale: a.n("heat-min-scale", d.min_scale)?,
+    })
+}
+
+/// `tidal power`: print what the power- and heat-aware budget sees now.
+fn cmd_power(a: &Args) -> Result<()> {
+    let c = power_cfg(a)?;
+    let r = tidal_core::power::read();
+    println!(
+        "{}",
+        serde_json::json!({
+            "on_battery": r.on_battery, "ssd_temp_c": r.ssd_temp_c,
+            "budget_scale": tidal_core::power::scale(&r, &c),
+            "battery_scale": c.battery_scale, "ssd_temp_soft": c.temp_soft, "ssd_temp_hard": c.temp_hard,
+        })
+    );
     Ok(())
 }
 
