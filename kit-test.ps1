@@ -26,8 +26,11 @@ Kit 'old-pack' '.\old-kit.ps1' 'pack' $false
 "before: pack exit $code"
 Kit 'new-pack' '.\new.ps1' 'pack' $false
 Expect 'pack survives stderr output' ($code -eq 0)
+Kit 'old-all' '.\old-kit.ps1' 'bench' $false
+"before: b1 in log: $([regex]::Match($log,'b1-full-allram failed.*').Value)"
 Kit 'no-download' '.\nollama.ps1' 'all' $false
 Expect 'exit 0' ($code -eq 0)
+Expect 'no bench failed' ($log -notmatch ' failed \(exit')
 Expect 'comparison skipped is logged' ($log -match 'llama.cpp comparison skipped')
 Expect 'CPU and GPU benches in the results' ($res -match 'b1-full-allram' -and $res -match 'b9-tool-restore' -and $res -match 'g6-agents4-batch-on')
 Kit 'bad-models' '.\new.ps1' 'all' $true

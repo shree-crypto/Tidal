@@ -27,7 +27,7 @@ $Models = Join-Path $Work 'models'; $Ck = Join-Path $Models 'olmoe'; $Pack = Joi
 $Bin = Join-Path $Work 'llama'; $BinVk = Join-Path $Work 'llama-vulkan'; $Res = Join-Path $Work 'results'; $Spill = Join-Path $Work 'spill'
 New-Item -ItemType Directory -Force $Work,$Models,$Ck,$Bin,$BinVk,$Res,$Spill | Out-Null
 $Text = Join-Path $Work 'eval-text.txt'
-function Log($m){ $l = "[{0:HH:mm:ss}] $m" -f (Get-Date); Write-Host $l; Add-Content (Join-Path $Res 'log.txt') $l }
+function Log($m){ $l = "[$(Get-Date -Format HH:mm:ss)] $m"; Write-Host $l; Add-Content (Join-Path $Res 'log.txt') $l }
 function Exe($n, $dir = $Bin){ $p = Get-ChildItem $dir -Recurse -Filter "$n.exe" | Select-Object -First 1; if(!$p){ throw "$n.exe not found, run -Step llama" }; $p.FullName }
 function Fetch($url, $out){
   if(Test-Path $out){ return }
@@ -35,10 +35,10 @@ function Fetch($url, $out){
   if($LASTEXITCODE -ne 0){ throw "Download failed: $url (rerun the step to resume)" }
   Move-Item "$out.part" $out
 }
-# Run tidal.exe, keep its JSON line, and record peak RAM of the process.
+# Run `tidal bench`, keep its JSON line, and record peak RAM of the process.
 function Run-Tidal([string[]]$argv, $name){
   $out = Join-Path $Res "$name.json"; $err = Join-Path $Res "$name.err"
-  $p = Start-Process $Tidal -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+  $p = Start-Process $Tidal -ArgumentList (@('bench') + $argv) -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
   $null = $p.Handle # without this, Windows PowerShell leaves ExitCode empty and every run looks failed
   $peak = 0
   while(-not $p.HasExited){ Start-Sleep -Milliseconds 500; try { $p.Refresh(); if($p.PeakWorkingSet64 -gt $peak){ $peak = $p.PeakWorkingSet64 } } catch {} }
