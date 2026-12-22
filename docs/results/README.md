@@ -1,0 +1,22 @@
+# Raw result files
+
+All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.md), OLMoE-1B-7B.
+`.jsonl` files hold one JSON object per run, as printed by `tidal bench` or `tidal ppl`; a line
+`DONE` ends some files. `.txt` files hold one line per run: the setting, then decode tok/s, then
+(for Tidal) SSD MB per token and the share of top experts that ran refined.
+
+| File | What it backs |
+|---|---|
+| `parity.txt` | Parity table (Tidal vs Hugging Face transformers) |
+| `ppl.jsonl`, `ppl2.jsonl`, `ppl3.jsonl` | Quality table (WikiText-2, 1,792 scored tokens) |
+| `ab_tidal_vs_llamacpp.txt` | Speed table, Tidal vs llama.cpp, all in RAM (three alternating rounds) |
+| `llama_bench.txt` | llama.cpp speed before the optimization round (25.6 tok/s) |
+| `bench_v2.jsonl` | Single-agent modes; the last four lines are the memory-lending table |
+| `new_round.jsonl` | Round 3: shared-prefix KV (first three lines), Q8 vs Q4_K dense (last six, alternating) |
+| `ppl_llstyle.jsonl`, `qsearch.jsonl` | Round 3 perplexity, scored like `llama-perplexity` (1,280 tokens) |
+| `ab2.txt` | Round 3 in-RAM speed vs llama.cpp (first twelve lines); the `cg-` lines are a discarded bigger-than-RAM run |
+| `cg2.txt` | Bigger than RAM (3.2 GB cgroup), Tidal vs llama.cpp |
+| `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
+
+Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3
+perplexities 7.85 and 8.32, and the per-change rows of the optimization table.

@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Tidal: CPU inference for mixture-of-experts models with RAM-resident 2-bit base planes and
 //! SSD-resident 2-bit refinement planes read under a per-token budget.
+//!
+//! Every expert weight is stored as two 2-bit planes: the base plane stays in RAM and gives an
+//! approximate weight, base plus refinement plane gives the exact asymmetric 4-bit value. While
+//! decoding, the router's top experts run refined when their refinement plane is cached;
+//! otherwise they run on the base plane and a read is queued within the token's byte budget.
+//! `docs/DESIGN.md` in the repository describes the format and policy in full.
+//!
+//! Modules, in the order data flows through them:
+//!
+//! - [`config`]: model hyperparameters read from a Hugging Face `config.json`.
+//! - [`pack`]: converts a checkpoint into a pack (`base.bin`, `low.bin`, `dense.bin`, `tidal.json`)
+//!   and reads pack metadata.
+//! - [`quant`]: the nested 2+2-bit and Q8 formats and the SIMD matrix-vector kernels.
+//! - [`ggml`]: llama.cpp's ggml Q4_K / Q8_0 / Q6_K kernels for dense weights.
+//! - [`dio`], [`store`]: unbuffered SSD reads and the refinement-plane cache ([`store::ExpertStore`]).
+//! - [`kv`]: the f32 or 4-bit KV cache and shared prompt-prefix blocks.
+//! - [`model`]: the forward pass and the per-token refinement policy ([`model::Model`]).
+//! - [`sched`]: several agents on one model, with KV spill and memory lending on pause.
+//! - `pjrt`, `hf3fs` (Linux, behind the `pjrt` and `hf3fs` features): accelerator plugins and the
+//!   DeepSeek 3FS reader; both untested on real devices.
+//!
+//! Typical use, as in the `tidal` command: [`pack::pack_with`] once, then [`model::Model::load`],
+//! [`model::Model::new_session`] and [`model::Model::forward`] for each step.
 
 pub mod config;
 pub mod dio;

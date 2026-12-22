@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/shree-crypto/Tidal/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shree-crypto/Tidal/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange.svg">
   <img alt="Linux and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg">
@@ -25,7 +26,7 @@ Tidal takes a middle path:
   copy instead of waiting.
 - **When an agent pauses** (a tool call, a user turn), most of its KV memory is lent to the expert
   cache and given back when it resumes.
-- **Agents with the same system prompt share its KV blocks.**
+- **Agents with the same system prompt share its KV blocks** (in `tidal bench --prefix-cache on`).
 
 ## Results
 
@@ -41,7 +42,10 @@ page cache dropped before each run):
 |---|---:|---:|
 | llama.cpp Q4_K_M (mmap, pages from the SSD) | 9.1 | 7.23 |
 | llama.cpp Q2_K (fits in RAM) | 23.2 | 9.33 |
-| **Tidal, top 4 experts refined, 500 MB cache** | **16.2** | **7.85** |
+| **Tidal, top 4 experts refined, 500 MB cache** | **16.2** | **7.85**\* |
+
+Speed and perplexity come from separate runs with the same settings. \*The raw output of the 7.85
+perplexity run was not saved; it will be re-run (see [docs/RESULTS.md](docs/RESULTS.md)).
 
 So when the model does not fit, Tidal runs about **1.8x faster than llama.cpp's Q4_K_M** at 9%
 higher perplexity, and gives **16% lower perplexity than Q2_K** at about 70% of its speed.
@@ -61,13 +65,20 @@ fits, use llama.cpp. [docs/DESIGN.md](docs/DESIGN.md) explains where the gap com
 
 ## Quick start
 
-You need Rust 1.89 or newer and a Hugging Face MoE checkpoint (OLMoE or Qwen3-MoE).
+You need:
+
+- Rust 1.89 or newer ([rustup](https://rustup.rs)).
+- A C compiler, because the vendored ggml kernels are compiled at build time: gcc or clang on
+  Linux, the Visual Studio Build Tools (MSVC) on Windows.
+- A Hugging Face MoE checkpoint (OLMoE or Qwen3-MoE) and the `hf` command
+  (`pip install -U huggingface_hub`).
+- Disk space for the checkpoint (about 14 GB for OLMoE-1B-7B in bf16) plus the pack (about 4 GB).
 
 ```sh
 git clone https://github.com/shree-crypto/Tidal && cd Tidal
 cargo build --release
 
-# get a model, for example OLMoE-1B-7B (about 14 GB in bf16)
+# get a model, for example OLMoE-1B-7B
 hf download allenai/OLMoE-1B-7B-0924 --local-dir OLMoE-1B-7B-0924
 
 # pack it into Tidal's layout: 2-bit base planes, 2-bit refinement planes, 4-bit dense weights
@@ -82,14 +93,36 @@ Other commands:
 
 | Command | What it does |
 |---|---|
+| `tidal pack` | convert a Hugging Face checkpoint into a pack (`--dense`, `--quant`) |
+| `tidal run` | generate text for one prompt |
 | `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
 | `tidal ppl` | perplexity on a text file through the real decode path |
 | `tidal logits` | dump logits for parity checks |
 | `tidal info`, `tidal devices` | pack details, accelerator plugins |
 | `tidal help` | every option |
 
-On Windows, `cargo build --release` works with the MSVC or GNU toolchain. A one-command benchmark
-against llama.cpp is in [tools/laptop-kit](tools/laptop-kit).
+A one-command Windows benchmark against llama.cpp is in [tools/laptop-kit](tools/laptop-kit).
+
+## Building from source
+
+```sh
+cargo build --release                      # target/release/tidal (tidal.exe on Windows)
+cargo test --release --workspace           # unit, end-to-end and doc tests
+TIDAL_NO_SIMD=1 cargo test --release --workspace   # same tests on the portable kernels
+cargo doc --no-deps -p tidal-core --open   # API docs for the library
+```
+
+- **Linux and Windows (MSVC):** CI builds and tests both on every push. The release binaries are
+  built the same way. Nobody has measured Tidal on a Windows machine yet.
+- **Windows from Linux:** `.cargo/config.toml` sets the MinGW linker, so
+  `cargo build --release --target x86_64-pc-windows-gnu` works once `x86_64-w64-mingw32-gcc` and
+  that Rust target are installed.
+- **Optional features (Linux only, untested on real hardware):** `--features pjrt` for TPU and
+  Trainium/Inferentia through PJRT plugins, `--features hf3fs` for DeepSeek 3FS reads. Build them
+  with `cargo build --release -p tidal-cli --features pjrt,hf3fs`.
+- **Environment variables:** `TIDAL_NO_SIMD=1` forces the portable kernels, `TIDAL_NO_VNNI=1`
+  turns off AVX-VNNI, `TIDAL_IO=direct` uses Tidal's own SSD reader instead of seismic-io, and
+  `TIDAL_IO=3fs` selects the 3FS reader (`hf3fs` builds only).
 
 ## How it works
 
@@ -133,13 +166,14 @@ RapidMoE.
 
 Tidal is a research prototype (v0.1, December 2026). Be aware that:
 
-- All results come from one cloud VM. No laptop NVMe or real Windows measurements yet; the Windows
-  build compiles and runs its tests in CI.
+- All results come from one cloud VM. No laptop NVMe or Windows measurements yet; the Windows
+  build compiles and passes its tests in CI.
 - Tested models: OLMoE-1B-7B, and a tiny random Qwen3-MoE (40 of 40 positions match
   transformers). Mixtral is implemented but untested. No model larger than 7B has been run yet.
 - Quality is measured as perplexity only, not yet on task benchmarks.
-- GPU, NPU, TPU, Trainium/Inferentia (`--features pjrt`) and DeepSeek 3FS (`--features hf3fs`)
-  paths build in CI but have never run on that hardware. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- There is no GPU or NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has the plan. The TPU
+  and Trainium/Inferentia path (`--features pjrt`) and the DeepSeek 3FS reader
+  (`--features hf3fs`) build in CI on Linux but have never run on that hardware.
 - Model requirements: hidden size and expert size are multiples of 64, head size a multiple of 32,
   standard RoPE.
 

@@ -3,15 +3,15 @@
 Status: CPU is built and measured. GPU and NPU paths are a plan, checked against what exists
 today; nothing here has been run on a GPU or NPU yet.
 
-## The laptop we target first
+## The first target laptop
 
-AMD Ryzen AI 5 330 (ASUS Vivobook S14): 4 Zen 5 cores, Radeon 820M iGPU (2 compute units),
+AMD Ryzen AI 5 330 (for example the ASUS Vivobook S14): 4 Zen 5 cores, Radeon 820M iGPU (2 compute units),
 XDNA 2 NPU (up to 50 TOPS), 16 GB LPDDR5X shared by all three (AMD's spec sheet).
 
 All three units read weights from the same memory. Token-by-token decode is limited by memory
 bandwidth, not compute, so running CPU, iGPU and NPU at once does not make one stream of tokens
 faster: they share one memory bus. The llama.cpp XDNA2 fork reports the same thing on a Ryzen AI 9
-365: the NPU wins on prompts (560 vs 528 tok/s for Vulkan, at half the power) and loses on
+365 (its numbers, not measured by us): the NPU wins on prompts (560 vs 528 tok/s for Vulkan, at half the power) and loses on
 generation (19 vs 24 tok/s), and keeps decode and mixture-of-experts layers on the CPU because the
 cores read DRAM faster (~70 GB/s) than the NPU (~53 GB/s).
 Source: github.com/mistrjirka/llama.cpp-xdna2 (README benchmarks).
@@ -66,7 +66,7 @@ each dense matmul as a small StableHLO program; experts and Tidal's tiering stay
 This is a first step: it builds in CI, but has not run on a TPU or a Neuron device, and the weights
 go up as f32. Next: bf16 weights on the device, experts on the device with base planes resident in
 HBM and refinement planes streamed from host memory or NVMe, and a costed cloud test (TPU v5e or
-inf2) for your approval before any spend.
+inf2) before any paid run.
 
 ## Storage: DeepSeek 3FS (built, untested)
 
