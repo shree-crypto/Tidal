@@ -1,0 +1,8 @@
+{"agents":1,"blocks":12,"decode_ms_per_step":52.071446374999994,"mode":"Full","set":"fused+rowsplit","tok_per_s":19.204383008652314,"pack":"olmoe-q8 with top_k edited to 2"}
+{"agents":1,"blocks":12,"decode_ms_per_step":51.44614025,"mode":"Full","set":"fused only","tok_per_s":19.437804180071605,"pack":"olmoe-q8 with top_k edited to 2"}
+{"agents":1,"blocks":12,"decode_ms_per_step":54.926631375,"mode":"Full","set":"rowsplit only","tok_per_s":18.20610467029574,"pack":"olmoe-q8 with top_k edited to 2"}
+{"agents":1,"blocks":12,"decode_ms_per_step":53.973143625,"mode":"Full","set":"neither","tok_per_s":18.527733106448274,"pack":"olmoe-q8 with top_k edited to 2"}
+{"agents":4,"blocks":8,"decode_ms_per_step":110.370469625,"mode":"Full","set":"fused+rowsplit","tok_per_s":36.24157814667811,"pack":"olmoe-q8 with top_k edited to 2"}
+{"agents":4,"blocks":8,"decode_ms_per_step":112.69446362500001,"mode":"Full","set":"fused only","tok_per_s":35.49420150141825,"pack":"olmoe-q8 with top_k edited to 2"}
+{"agents":4,"blocks":8,"decode_ms_per_step":118.01092274999999,"mode":"Full","set":"rowsplit only","tok_per_s":33.89516755558121,"pack":"olmoe-q8 with top_k edited to 2"}
+{"agents":4,"blocks":8,"decode_ms_per_step":119.90939374999999,"mode":"Full","set":"neither","tok_per_s":33.358520753925504,"pack":"olmoe-q8 with top_k edited to 2"}
