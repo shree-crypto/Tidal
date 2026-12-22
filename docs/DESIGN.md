@@ -304,7 +304,7 @@ evicted), then the KV is read back.
   unpacking of the codes. Weights are prefetched 1 KB ahead, because the hardware prefetcher stops
   at every 4 KB page. `TIDAL_NO_AVX512=1` and `TIDAL_NO_VNNI=1` pick a lesser set;
   `TIDAL_NO_PANELS=1` goes back to the row kernels below.
-* CPUs without AVX2, the GPU backends and `--dense bf16|q8|q4` matrices use the row layout: 4 rows
+* CPUs without AVX2, packs with channel bundles, the GPU backends and `--dense bf16|q8|q4` matrices use the row layout: 4 rows
   per pass, F16C for scales, `vpdpbusd` or `maddubs`, and a portable fallback (`TIDAL_NO_SIMD=1`).
 * **Threads** (`pool.rs`). A token is about 100 parallel regions of tens of microseconds each. A
   small persistent pool keeps its workers spinning for up to 200 microseconds after a region, as

@@ -3,6 +3,9 @@
 //!
 //!   tidal pack   --src HF_DIR --out PACK_DIR [--dense bf16|q8|q4|q4k|q8_0|q6k]  (q4k/q8_0/q6k use llama.cpp ggml kernels)
 //!                [--quant rtn|search] [--alpha 0.5]  (search: lower error for 4-bit and 2-bit base together)
+//!                [--bundles 16 --channel-order ORDER.bin]  (channel bundles: refinement readable in parts)
+//!   tidal bundle-order --pack DIR --text FILE --out ORDER.bin [--seqs 8] [--seq-len 128] [--per-expert 24]
+//!                (rank each expert's channels by refinement error on real text, for pack --channel-order)
 //!   tidal run    --pack DIR --prompt TEXT [--n 64] [run options]
 //!   tidal ppl    --pack DIR --text FILE [--ctx 512] [--prefix 64] [--max-tokens N] [run options]
 //!   tidal logits --pack DIR --ids 1,2,3 | --text-in TEXT  --out FILE.json  [--stepwise on] [run options]
@@ -54,6 +57,9 @@
 //!   --wait-us 2000             longest wait per layer for refinements being read, after the
 //!                              layer's other experts ran (tidal decode; 0: never wait)
 //!   --refine-top 2             refinement candidates per token per layer (tidal)
+//!   --bundles K                bundle packs only: extend a missing refinement K channel bundles
+//!                              per read and run experts on the bundles that have arrived (tidal);
+//!                              0 reads whole records (default)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
@@ -90,7 +96,7 @@ mod http;
 mod server;
 mod stage;
 
-use tidal_core::{kv, model, pack, profile, quant, sched};
+use tidal_core::{bundles, kv, model, pack, profile, quant, sched};
 
 mod tasks;
 
@@ -188,6 +194,8 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         prefill_tail,
         rate_reservoir: a.n("rate-reservoir", 0.0f32)?,
         rate_eta: a.n("rate-eta", 0.2f32)?,
+        hook: None,
+        bundle_reads: a.n("bundles", 0usize)?,
     })
 }
 
@@ -340,12 +348,28 @@ fn main() -> Result<()> {
                 "search" => quant::QuantMethod::Search,
                 o => bail!("--quant {o}: use rtn or search"),
             };
+            let src = PathBuf::from(a.req("src")?);
+            let channel_order = match a.get("channel-order") {
+                Some(f) => {
+                    let cj: serde_json::Value =
+                        serde_json::from_str(&std::fs::read_to_string(src.join("config.json"))?)?;
+                    let c = tidal_core::config::ModelConfig::from_hf(&cj)?;
+                    Some(bundles::read_order(
+                        Path::new(f),
+                        c.layers * c.experts,
+                        c.inter,
+                    )?)
+                }
+                None => None,
+            };
             let opts = pack::PackOpts {
                 dense: dt,
                 quant,
                 alpha: a.n("alpha", 0.5f32)?,
+                bundles: a.n("bundles", 0usize)?,
+                channel_order,
             };
-            pack::pack_with(Path::new(&a.req("src")?), Path::new(&a.req("out")?), &opts)
+            pack::pack_with(&src, Path::new(&a.req("out")?), &opts)
         }
         "info" => {
             let meta = pack::PackMeta::load(Path::new(&a.req("pack")?))?;
@@ -357,6 +381,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         "profile" => cmd_profile(&a),
+        "bundle-order" => cmd_bundle_order(&a),
         "run" => cmd_run(&a),
         "ppl" => cmd_ppl(&a),
         "logits" => cmd_logits(&a),
@@ -447,6 +472,30 @@ fn cmd_gen(a: &Args) -> Result<()> {
     };
     let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
     tasks::gen(&r, &prompts, &mut out)
+}
+
+fn cmd_bundle_order(a: &Args) -> Result<()> {
+    let m = load_model(a)?;
+    let tk = tokenizer(Path::new(&a.req("pack")?))?;
+    let ids = encode(&tk, &std::fs::read_to_string(a.req("text")?)?)?;
+    let (n, len) = (a.n("seqs", 8usize)?, a.n("seq-len", 128usize)?);
+    let stride = (ids.len() / n.max(1)).max(len);
+    let seqs: Vec<Vec<u32>> = (0..n)
+        .filter_map(|i| ids.get(i * stride..i * stride + len).map(|s| s.to_vec()))
+        .collect();
+    if seqs.is_empty() {
+        bail!("--text is shorter than one --seq-len");
+    }
+    let t0 = Instant::now();
+    let orders = bundles::calibrate(&m, &seqs, a.n("per-expert", 24usize)?);
+    bundles::write_order(Path::new(&a.req("out")?), &orders)?;
+    eprintln!(
+        "channel order for {} experts from {} tokens in {:.0}s",
+        orders.len(),
+        seqs.len() * len,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 fn cmd_run(a: &Args) -> Result<()> {
@@ -626,6 +675,8 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "tokens_scored": cnt, "ppl": ppl, "top1_acc": agree_n as f64 / cnt.max(1) as f64,
         "cand_refined_pct": 100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
         "all_refined_pct": 100.0 * st.all_refined.load(Relaxed) as f64 / st.all_uses.load(Relaxed).max(1) as f64,
+        "cand_partial_pct": 100.0 * st.cand_partial.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
+        "cand_bundle_frac": st.cand_bundles.load(Relaxed) as f64 / (st.cand_uses.load(Relaxed).max(1) * m.store.nb as u64) as f64,
         "decode_ssd_mb_per_token": dec_bytes / 1e6 / dec_tokens.max(1) as f64,
         "decode_tok_s": dec_tokens as f64 / dec_s.max(1e-9),
         "seconds": t0.elapsed().as_secs_f64(),
