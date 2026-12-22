@@ -27,6 +27,29 @@ quantized the same way. 43 positions, f32 KV unless noted. Raw: [results/parity.
 | For scale: reference exact 4-bit vs original bf16 | 40/43 | 0.014 |
 | For scale: reference base planes vs original bf16 | 33/43 | 0.13 |
 
+Mixtral (December 22): `tools/parity/mixtral_ref.py` runs transformers' own `MixtralForCausalLM`
+with experts quantized like the packer and dense weights rounded to bf16 like a `--dense bf16`
+pack; 64 positions of English prose, f32 KV unless noted. The tiny random Mixtral is part of
+`cargo test --release -p tidal-cli --test parity -- --ignored`. Raw:
+[results/mixtral_parity.txt](results/mixtral_parity.txt).
+
+| Comparison | Same top-1 | KL (last position) |
+|---|---:|---:|
+| Tiny random Mixtral (8 experts, top-2), exact 4-bit and base | 40/40 each | 0.00002 |
+| tiny-mixtral-30m (trained, 8 experts), exact 4-bit | 60/64 | 0.00009 |
+| tiny-mixtral-30m, base planes | 63/64 | 0.00006 |
+| TinyMixtral-4x248M-MoE (12 layers, 4 experts), exact 4-bit | 61/64 | 0.00018 |
+| TinyMixtral-4x248M-MoE, base planes | 59/64 | 0.00067 |
+| Token-by-token decode vs prefill, all four | identical | |
+| Exact 4-bit with 4-bit KV, 30m / 4x248M | 56/64, 53/64 | 0.0024, 0.016 |
+| For scale: reference exact 4-bit vs original experts, 30m / 4x248M | 54/64, 57/64 | 0.0066, 0.0066 |
+
+Eleven of the thirteen top-1 misses are near-ties: the reference's top two tokens are within 0.07
+logits. The other two (reference margins 0.22 and 0.31, both on 4x248M) are probably router flips
+from Tidal's int8 activations, as on OLMoE, where f32 activations on the GPU give 43/43; this was
+not checked here. Mixtral's routing (softmax over the top two logits), its expert layout and its
+checkpoint names therefore match transformers. Not run: Mixtral-8x7B itself (90 GB).
+
 ## Quality (WikiText-2 test, 1,792 scored tokens, context 512, 4-bit KV unless noted)
 
 Each token is scored through the decode path, so the budget and cache rules apply as in real use.

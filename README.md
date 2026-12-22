@@ -187,8 +187,11 @@ Tidal is a research prototype (v0.1, December 2026). Be aware that:
 
 - All results come from one cloud VM. No laptop NVMe or Windows measurements yet; the Windows
   build compiles and passes its tests in CI.
-- Tested models: OLMoE-1B-7B, and a tiny random Qwen3-MoE (40 of 40 positions match
-  transformers). Mixtral is implemented but untested. No model larger than 7B has been run yet.
+- Tested models: OLMoE-1B-7B, a tiny random Qwen3-MoE (40 of 40 positions match
+  transformers), and Mixtral on a tiny random checkpoint (40 of 40) and two small trained ones
+  (92–98% of positions, the misses mostly near-ties; see
+  [docs/RESULTS.md](docs/RESULTS.md#parity-with-hugging-face-transformers)). Mixtral-8x7B itself and
+  any model larger than 7B have not been run yet.
 - Quality is measured as perplexity only, not yet on task benchmarks.
 - GPU (`--features vulkan`, `cuda` or `gpu`, then `--gpu on`): experts run on llama.cpp's Vulkan
   or CUDA code, or on Tidal's wgpu shaders. Both match the CPU on OLMoE but have only run on a
