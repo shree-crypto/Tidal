@@ -39,8 +39,28 @@ extern "C" {
 /// Q4_1 block: f16 scale, f16 min, 16 bytes of 4-bit codes (32 weights).
 pub const Q4_1_BLOCK: usize = 20;
 
+/// False on a Windows PC without a Vulkan driver. tidal.exe loads vulkan-1.dll on first use
+/// (tidal-cli/build.rs), so ggml's Vulkan code would crash there instead of finding no GPU.
+#[cfg(all(windows, feature = "vulkan"))]
+fn driver_present() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+    }
+    // SAFETY: the name is NUL-terminated; the library stays loaded for ggml to use
+    !unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr()) }.is_null()
+}
+
+#[cfg(not(all(windows, feature = "vulkan")))]
+fn driver_present() -> bool {
+    true
+}
+
 /// GPUs ggml can use, one line each.
 pub fn devices() -> Vec<String> {
+    if !driver_present() {
+        return Vec::new();
+    }
     let mut buf = vec![0u8; 4096];
     // SAFETY: the buffer is writable for its length and tg_devices NUL-terminates within it
     let n = unsafe { tg_devices(buf.as_mut_ptr() as *mut c_char, buf.len()) };
@@ -111,6 +131,10 @@ impl GgmlExperts {
     /// Open the first GPU ggml finds and reserve `slots` expert slots (at least one layer's
     /// worth, so a layer never runs out).
     pub fn new(shape: Shape, slots: usize) -> Result<Self> {
+        ensure!(
+            driver_present(),
+            "no Vulkan driver (vulkan-1.dll) on this PC"
+        );
         let slots = slots.max(shape.experts);
         let mut err = vec![0u8; 512];
         // SAFETY: err is writable for its length

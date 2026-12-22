@@ -110,6 +110,12 @@ fn build_ggml_gpu(v: &std::path::Path) {
         .define("BUILD_SHARED_LIBS", "OFF")
         .profile("Release")
         .build_target("ggml");
+    let crt = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if msvc && crt.split(',').any(|f| f == "crt-static") {
+        // ggml and Shaderc default to the DLL runtime, which would not link with the static one
+        c.define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded")
+            .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW");
+    }
     if vulkan {
         c.define("GGML_VULKAN", "ON");
         // offline builds: a local Shaderc checkout (utils/git-sync-deps) instead of a download

@@ -59,6 +59,7 @@ function Step-Check {
   $disk = Get-PhysicalDisk | Select-Object FriendlyName,BusType,@{n='SizeGB';e={[math]::Round($_.Size/1e9)}}
   $drive = Get-PSDrive ($Work.Substring(0,1))
   $info = [ordered]@{
+    tidal = "$(& $Tidal --version)"
     cpu = $cpu.Name; cores = $cpu.NumberOfCores; threads = $cpu.NumberOfLogicalProcessors
     ram_total_GB = [math]::Round(($mem | Measure-Object Capacity -Sum).Sum/1e9,1)
     ram_modules = ($mem | ForEach-Object { "$($_.DeviceLocator) $([math]::Round($_.Capacity/1e9))GB $($_.ConfiguredClockSpeed)MT/s" }) -join '; '
