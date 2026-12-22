@@ -39,6 +39,8 @@
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
 //!   tidal devices --gpu              (GPUs that --gpu on can use; builds with a GPU feature)
+//!   tidal npu [--pack DIR] [--emulate]  (short check of the NPU: right answers? how fast? With
+//!                a pack also prompts with and without it. Builds with --features npu, Windows)
 //!   tidal version                    (also --version; which build this is)
 //!
 //! run options:
@@ -82,11 +84,19 @@
 //!                              (1.5 MB each), base planes always on the GPU
 //!   --gpu-share 1.0            share of expert work sent to the GPU; the CPU runs the rest at the
 //!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
+//!   --npu on|off|emulate       read prompts with the NPU: the busiest experts of each layer run
+//!                              there, the others on the CPU at the same time (AMD Ryzen AI chips
+//!                              with an XDNA 2 NPU, Windows, builds with --features npu). emulate:
+//!                              the NPU's arithmetic on the CPU, slow, for testing
+//!   --npu-gb 4.5               RAM for the experts the NPU keeps in its own 4-bit format, besides
+//!                              the CPU's (all of OLMoE's: 4.1 GB)
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
 #![recursion_limit = "512"]
 
 mod http;
+#[cfg(feature = "npu")]
+mod npu;
 mod server;
 mod stage;
 
@@ -275,6 +285,16 @@ fn load_model(a: &Args) -> Result<Model> {
             "--gpu on: this build has no GPU support (build with --features vulkan, cuda or gpu)"
         );
     }
+    match a.s("npu", "off").as_str() {
+        "off" => {}
+        #[cfg(feature = "npu")]
+        on => {
+            let info = m.enable_npu(npu::device(on)?, npu::memory(a)?)?;
+            eprintln!("npu: {info}");
+        }
+        #[cfg(not(feature = "npu"))]
+        _ => bail!("--npu: this build has no NPU support (build with --features npu)"),
+    }
     if let Some(p) = a.get("pjrt") {
         #[cfg(all(feature = "pjrt", target_os = "linux"))]
         eprintln!("accelerator: {}", tidal_core::pjrt::attach(&mut m, p)?);
@@ -364,6 +384,8 @@ fn main() -> Result<()> {
         "tasks" => cmd_tasks(&a),
         "gen" => cmd_gen(&a),
         "devices" => cmd_devices(&a),
+        #[cfg(feature = "npu")]
+        "npu" => npu::cmd_npu(&a),
         "power" => cmd_power(&a),
         "serve" => server::cmd_serve(&a),
         "version" | "-V" | "--version" => {
@@ -1097,6 +1119,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
         "threads": rayon::current_num_threads(),
         "gpu": gpu_info(&eng.model), "gpu_uploads": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
+        "npu": npu_info(&eng.model),
         "priority": priority, "fg_share": if priority { fg_share } else { 0.0 },
         "cand_refined_pct_per_agent": per_agent,
         "forced": forced.is_some(),
@@ -1209,4 +1232,21 @@ fn gpu_misses(m: &Model) -> u64 {
 #[cfg(not(feature = "gpu-any"))]
 fn gpu_misses(_m: &Model) -> u64 {
     0
+}
+
+/// The NPU's name and the share of prefill expert work it did.
+#[cfg(feature = "npu")]
+fn npu_info(m: &Model) -> serde_json::Value {
+    match &m.npu {
+        Some(n) => {
+            let (npu, cpu) = (n.rows_npu.load(Relaxed), n.rows_cpu.load(Relaxed));
+            serde_json::json!({ "device": n.info(), "share_of_prefill": npu as f64 / (npu + cpu).max(1) as f64,
+                "stopped": n.stopped() })
+        }
+        None => serde_json::Value::Null,
+    }
+}
+#[cfg(not(feature = "npu"))]
+fn npu_info(_m: &Model) -> Option<String> {
+    None
 }

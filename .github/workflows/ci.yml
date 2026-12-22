@@ -32,6 +32,18 @@ jobs:
         run: cargo build --release -p tidal-cli --features pjrt,hf3fs
       - name: Build GPU backend (Vulkan / DirectX 12)
         run: cargo build --release -p tidal-cli --features gpu --locked
+      - name: Build and test NPU prompt reading (emulated NPU)
+        shell: bash
+        run: |
+          cargo build --release -p tidal-cli --features npu --locked
+          cargo test --release -p tidal-core --features npu --no-fail-fast npu
+          target/release/tidal npu --emulate
+      - name: A PC without an NPU gets an error message, not a crash (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          out=$(target/release/tidal npu 2>&1) && exit 1
+          echo "$out" && grep -q "no AMD NPU driver" <<< "$out"
       - name: Test GPU experts on software Vulkan (Mesa lavapipe, Linux)
         if: runner.os == 'Linux'
         shell: bash

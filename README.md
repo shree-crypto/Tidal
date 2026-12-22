@@ -242,7 +242,9 @@ Tidal is a research prototype (v0.1, December 2026). Be aware that:
 - Quality is measured as perplexity only, not yet on task benchmarks.
 - GPU (`--features vulkan`, `cuda` or `gpu`, then `--gpu on`): experts run on llama.cpp's Vulkan
   or CUDA code, or on Tidal's wgpu shaders. Both match the CPU on OLMoE but have only run on a
-  software Vulkan driver, so speed on a real GPU is unknown; CUDA has only been compiled. There is no NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has both. The TPU
+  software Vulkan driver, so speed on a real GPU is unknown; CUDA has only been compiled. [docs/HARDWARE.md](docs/HARDWARE.md) has the details.
+- NPU (`--features npu`, then `--npu on`; AMD XDNA 2 on Windows): the busiest experts of a prompt run
+  there. Checked only against an emulated NPU so far, so its speed is unknown. The TPU
   and Trainium/Inferentia path (`--features pjrt`) and the DeepSeek 3FS reader
   (`--features hf3fs`) build in CI on Linux but have never run on that hardware.
 - Model requirements: hidden size and expert size are multiples of 64, head size a multiple of 32,

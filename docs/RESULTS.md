@@ -829,7 +829,7 @@ at exact 4-bit, one token at a time, in any engine.
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
   hardware. The GPU backend has run only on a software Vulkan driver (speed unknown on real
-  GPUs). There is no NPU backend yet.
+  GPUs). The NPU backend (HARDWARE.md) has only run emulated.
 - Real laptop NVMe and Windows, including the power- and heat-aware budget's real readings.
 - A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
 - A task benchmark against the 88% quality bar, and energy per token.

@@ -42,3 +42,5 @@ gpu = ["tidal-core/gpu", "gpu-any"]
 vulkan = ["tidal-core/vulkan", "gpu-any"]
 cuda = ["tidal-core/cuda", "gpu-any"]
 gpu-any = []
+# prompt reading on an AMD NPU (Windows; not run on a real NPU yet)
+npu = ["tidal-core/npu"]

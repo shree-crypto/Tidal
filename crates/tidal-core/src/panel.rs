@@ -116,6 +116,20 @@ fn low_to_panels(m: &mut [u8], cols: usize, tmp: &mut Vec<u8>) {
     }
 }
 
+/// Undo [`low_to_panels`].
+#[cfg(feature = "npu")]
+fn low_to_rows(m: &mut [u8], cols: usize, tmp: &mut Vec<u8>) {
+    let gpr = cols / G;
+    let row = gpr * LOW_GROUP;
+    tmp.resize(ROWS * row, 0);
+    for p in m.chunks_exact_mut(ROWS * row) {
+        for g in 0..gpr {
+            unweave(|r| r * row + g * LOW_GROUP, &p[g * 256..][..256], tmp);
+        }
+        p.copy_from_slice(tmp);
+    }
+}
+
 /// Interleave a base plane of `[rows, cols]` in place, or put it back into rows.
 fn base_convert(m: &mut [u8], cols: usize, tmp: &mut Vec<u8>, to_panels: bool) {
     const PG: usize = ROWS * BASE_GROUP;
@@ -173,6 +187,18 @@ pub fn expert_low(rec: &mut [u8], hidden: usize, inter: usize) {
     for (r, c) in expert_mats(hidden, inter) {
         let n = crate::quant::low_bytes(r, c);
         low_to_panels(&mut rec[off..off + n], c, &mut tmp);
+        off += n;
+    }
+}
+
+/// Put one expert's interleaved low record back into rows.
+#[cfg(feature = "npu")]
+pub fn expert_low_rows(rec: &mut [u8], hidden: usize, inter: usize) {
+    let mut tmp = Vec::new();
+    let mut off = 0;
+    for (r, c) in expert_mats(hidden, inter) {
+        let n = crate::quant::low_bytes(r, c);
+        low_to_rows(&mut rec[off..off + n], c, &mut tmp);
         off += n;
     }
 }

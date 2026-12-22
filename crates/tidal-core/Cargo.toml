@@ -46,6 +46,9 @@ gpu = ["dep:wgpu", "dep:pollster", "gpu-any"]
 vulkan = ["ggml-gpu"]
 cuda = ["ggml-gpu"]
 ggml-gpu = ["ggml", "gpu-any"]
+# prompt reading on the NPU of AMD Ryzen AI chips (--npu on). The NPU itself: Windows only, with
+# AMD's runtime loaded from the driver on first use; the emulated NPU works everywhere.
+npu = []
 # set by either GPU backend
 gpu-any = []
 

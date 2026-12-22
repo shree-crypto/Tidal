@@ -29,6 +29,7 @@ fn main() {
             .compile("tidal_hf3fs");
         println!("cargo:rustc-link-lib=dl");
     }
+    build_npu();
     if std::env::var_os("CARGO_FEATURE_GGML").is_none() {
         return;
     }
@@ -180,4 +181,37 @@ fn build_ggml_gpu(v: &std::path::Path) {
     if !msvc {
         println!("cargo:rustc-link-lib=stdc++");
     }
+}
+
+/// The shim over AMD's NPU runtime (Windows). `xrt_coreutil.dll` comes with the NPU driver, so
+/// only an import library is made here, and the DLL is loaded on first use.
+fn build_npu() {
+    println!("cargo:rerun-if-changed=csrc/npu_xrt.cpp");
+    println!("cargo:rerun-if-changed=../../vendor/xrt");
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if std::env::var_os("CARGO_FEATURE_NPU").is_none() || !target.ends_with("windows-msvc") {
+        return;
+    }
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .file("csrc/npu_xrt.cpp")
+        .include("../../vendor/xrt/include")
+        .warnings(false)
+        .compile("tidal_npu");
+    let out = std::env::var("OUT_DIR").unwrap();
+    let made = cc::windows_registry::find(&target, "lib.exe")
+        .expect("lib.exe of Visual Studio")
+        .args([
+            "/nologo",
+            "/machine:x64",
+            "/def:../../vendor/xrt/xrt_coreutil.def",
+        ])
+        .arg(format!("/out:{out}/xrt_coreutil.lib"))
+        .status();
+    assert!(made.is_ok_and(|s| s.success()), "lib.exe failed");
+    println!("cargo:rustc-link-search=native={out}");
+    println!("cargo:rustc-link-lib=xrt_coreutil");
+    println!("cargo:rustc-link-arg=/DELAYLOAD:xrt_coreutil.dll");
+    println!("cargo:rustc-link-arg=delayimp.lib");
 }

@@ -43,8 +43,9 @@ OLMoE checkpoint (14 GB), llama.cpp's Windows CPU and Vulkan builds, two GGUF fi
 a public-domain text from Project Gutenberg for the quality check. tidal.exe is unsigned, so
 Windows may warn before running it.
 
-The NPU is not tested here: no engine runs a custom MoE kernel on a laptop NPU on Windows yet.
-See docs/HARDWARE.md in the repository.
+The NPU has its own short test, `tidal-npu.ps1` (AMD Ryzen AI 300 chips, about 3 minutes): it
+checks the NPU's answers and speed, then reads prompts with and without it. It uses the pack from
+step 3 and downloads and installs nothing. See docs/HARDWARE.md in the repository.
 
 magnitude is not in the comparison: it does not support OLMoE or Qwen3-MoE, the two model families
 Tidal runs today.
