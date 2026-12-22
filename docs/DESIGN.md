@@ -181,6 +181,52 @@ names what it builds on. Measurements are in [RESULTS.md](RESULTS.md#six-techniq
   needs a new pack layout and new AVX2, VNNI, portable and GPU kernels. Reusing the 2-bit low
   plane with its bottom bit dropped would hold the same bytes as a 4-bit floor and lose quality.
 
+## Rate control: a byte reservoir and one price across layers (`--rate-reservoir`)
+
+From the cross-field study of December 22 (video coding, online knapsack, real-time scheduling;
+see `research/cross-field-2.md` in the project files). Off by default; measurements in
+[RESULTS.md](RESULTS.md#rate-control-december-22).
+
+The per-token SSD budget used to be spent first-come in layer order, and bytes a token did not
+spend were lost. Early layers took most of it: on OLMoE (top-2, 300 MB cache, 25 MB/token) layer 5
+ran 91% of its candidates refined and layer 15 only 47%. Video encoders face the same problem, a
+bit budget spread over frames of uneven difficulty, and solve it with a bit reservoir plus a
+Lagrangian price (lambda-domain rate control, Li et al., IEEE TIP 2014; JPEG2000's PCRD-opt,
+Taubman 2000); ad budget pacing does the same with one dual price over many auctions (Zhou,
+Chakrabarty and Lukose, WWW 2008; Balseiro, Lu and Mirrokni, ICML 2020), and the
+imprecise-computation model of real-time systems (Liu, Lin, Shih et al., 1991) gives the same
+optimum: equal marginal error reduction per byte.
+
+`--rate-reservoir R` (R tokens' budget, 3 recommended) turns that on for the pooled decode budget:
+
+* A decode pass may queue its own budget plus the reservoir ([`RateState::allowance`]).
+* A refinement read (demand or lookahead) is queued only if its value, `gate^2 x error score`
+  (the same key that ranks candidates), is at least the price `lambda`. One `lambda` serves every
+  layer, so a cheap read at layer 0 no longer takes bytes a costly miss at layer 15 needed.
+* After the pass, `lambda += eta x mean value x (spent - budget) / budget` (floored at 0,
+  `--rate-eta`, default 0.2), and what was left, capped at R budgets, becomes the reservoir. With
+  rate control on, leftover bytes are not also spent on hot-expert prefetch.
+
+Neither half works alone. With the price only (reservoir near 0) the price stays near 0 because no
+pass can spend more than its budget; with the reservoir only (`--rate-eta 0`) the extra bytes are
+spent first-come again. Together, the price holds back low-value reads and the reservoir lets the
+saved bytes go to tokens with costly misses. Not applied with `--priority` (per-agent buckets).
+
+Closest prior work: DuoRate (arXiv 2610.13328) allocates prefix tiers per expert by rate-distortion
+offline, per workload; SeqMoE (arXiv 2609.12978) carries a smoothed leftover prefetch count per
+layer to raise hit rate; DPA-MoE (arXiv 2610.21378) solves a knapsack per dispatch for GPU-resident
+experts. Tidal's version is online, per token, prices SSD reads by expected error reduction under a
+never-wait rule, and carries bytes across tokens.
+
+Tried in the same study and not kept (code on branch `xf-token-rank`): a per-token error estimate
+(rank by `gate^2 x score x r(x)`, where `r(x)` is the input's energy on the channels where the
+expert's base plane is worst, from adaptive mesh refinement's error indicators and DP-LLM) gave
+0.1-0.6% lower perplexity in four comparisons, inside run-to-run noise; scaling a token's allowance
+by the last token's output entropy gave no gain; and re-running a candidate refined once its read
+landed and patching the residual (deferred correction) gave no gain, because a read queued at
+layer l almost never lands before layer l+1 starts here (40 of 1,640), and even forcing the exact
+patch changed perplexity by less than run-to-run noise.
+
 ## Tried and dropped from the December 22 paper sweep
 
 Measurements are in [RESULTS.md](RESULTS.md#three-techniques-from-the-december-22-paper-sweep-tried-dropped);

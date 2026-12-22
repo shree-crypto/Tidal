@@ -1,0 +1,4 @@
+stage: layers 0..8 of 16: dense 0.164 GB, base planes 1.007 GB in RAM
+pipeline: stage 0 lost (failed to fill whole buffer); recovering
+pipeline: stage 0 back on 127.0.0.1:7072
+driver: TTFT 1.24s, gap p50 115.5 ms p95 161.9 ms, 14089 wire bytes/token, driver RSS 1.48 GB, stages RSS [1.44] GB, reconnects 1, replayed 34

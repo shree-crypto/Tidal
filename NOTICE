@@ -39,7 +39,8 @@ This project includes or builds on third-party work:
 6. Rust crates used as dependencies (not vendored), all under licenses compatible with
    AGPL-3.0 (MIT, Apache-2.0, BSD-2-Clause, Zlib, BSL-1.0, Unlicense, Unicode-3.0), including:
    tokenizers and safetensors (Hugging Face, Apache-2.0), rayon, serde, serde_json, half,
-   memmap2, crossbeam-channel, parking_lot, anyhow, libc, tracing, windows-sys, cc (build),
+   memmap2, crossbeam-channel, parking_lot, anyhow, libc, tracing, windows-sys, hmac, sha2,
+   getrandom, cc (build),
    minijinja and minijinja-contrib (Armin Ronacher, Apache-2.0; chat templates in `tidal serve`).
    Run `cargo metadata` for the full list.
 
@@ -67,6 +68,11 @@ This project includes or builds on third-party work:
      trim_blocks, lstrip_blocks, loop controls, raise_exception, strftime_now, tojson as
      json.dumps); parsing tool-call arguments into objects before rendering and the
      chat_template_kwargs field, as vLLM does (Apache-2.0). Written in Rust; no code copied.
+   - Petals (Borzunov et al., ACL 2023 demo and NeurIPS 2023; MIT): servers holding contiguous
+     transformer blocks with their own attention caches, and a client that keeps the
+     activations it sent to each server and replays them to a replacement when one fails
+     (Tidal's pipeline stages, crates/tidal-core/src/stage.rs). Pipeline parallelism itself is
+     older (GPipe, PipeDream). No Petals code is used; see docs/STAGES.md.
 
 8. Test data in the repository: crates/tidal-cli/tests/chat_templates.json holds the chat
    templates of Qwen/Qwen3-30B-A3B, mistralai/Mixtral-8x7B-Instruct-v0.1 and

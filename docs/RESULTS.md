@@ -507,6 +507,53 @@ time with every plane in RAM, where 4-bit costs about what 2-bit does.
 - Energy is not measured: this VM has no power counters. The PC kit's `-Step tasks` reads the
   laptop battery before and after 40 tasks.
 
+## Rate control (December 22)
+
+`--rate-reservoir 3` (byte reservoir plus one price across layers; see
+[DESIGN.md](DESIGN.md#rate-control-a-byte-reservoir-and-one-price-across-layers---rate-reservoir)).
+WikiText-2, first 12,000 characters, 1,280 scored tokens, ctx 512, prefix 256, top-2, 300 MB
+cache, 4-bit KV. Rate control spends the whole budget on average while the old rule left some of
+it unused, so the fair comparison is at equal SSD bytes: the "current engine" rows raise its
+budget until it reads as much. Repeated runs of one setting differ by up to about 0.5% here
+(decode is timing-dependent). Raw: [results/cross-field/](results/cross-field/).
+
+| Setting (budget) | SSD MB/token | Perplexity | Candidates refined |
+|---|---:|---:|---:|
+| Current engine (25 MB) | 21.6 | 8.08, 8.06 | 73% |
+| Current engine (28 MB) | 23.6 | 7.97 | 76% |
+| **Rate control (22.5 MB)** | 21.8 | **7.84** | 74% |
+| **Rate control (25 MB)** | 24.0 | **7.78, 7.79** | 77% |
+| Current engine (12 MB) | 10.9 | 8.58, 8.62, 8.56 | 57% |
+| Current engine (13.2 MB) | 12.4 | 8.46 | 60% |
+| **Rate control (12 MB)** | 12.0 | **8.01, 8.00, 7.99** | 61% |
+| Rate control, reservoir 8 (12 MB) | 12.0 | 7.95 | 60% |
+| Rate control, reservoir 1 (12 MB) | 12.0 | 8.39 | 60% |
+| Reservoir only, `--rate-eta 0` (12 MB) | 12.0 | 8.51 | 59% |
+| Price only, reservoir 0.01 (25 MB) | 22.2 | 8.05 | 74% |
+| Current engine (6.6 MB) | 6.3 | 9.02 | 47% |
+| Rate control (6 MB) | 6.0 | 9.11 | 46% |
+| Top-4, 500 MB cache: current engine (56 MB) | 39.7 | 7.57 | 87% |
+| Top-4, 500 MB cache: rate control (50 MB) | 41.5 | 7.56 | 89% |
+
+So at equal SSD bytes, rate control lowers perplexity about 2-3% at 22-24 MB/token and about 5%
+at 12 MB/token; at 12 MB/token it is about as good as the current engine at 21 MB/token. It does
+nothing at top-4 with a 500 MB cache (87% of candidates already run refined) and is about 1% worse
+at 6 MB/token (three reads per token leave the price little to choose from). Both halves are
+needed: the reservoir alone or the price alone gives nothing.
+
+Where the refinements go (share of candidates refined, layers 0 to 15, 25 MB/token): current
+engine 41, 76, 88, 89, 89, 91, 91, 88, 85, 80, 73, 66, 61, 59, 51, 47; rate control 36, 48, 63,
+69, 72, 77, 83, 81, 84, 85, 88, 87, 89, 90, 91, 87. The price moves bytes from the early layers to
+the late ones, which the first-come rule starved.
+
+Speed: decode tok/s within run-to-run noise (12 MB/token: 17.0 vs 17.5 in the final pair; other
+pairs 14.6 vs 14.3 and 14.7 vs 15.2). Four agents with pauses, lending and batching
+(`tidal bench`, 12 MB/token): candidates refined 60.4% to 63.4%, SSD 11.6 to 12.0 MB/token,
+24.5 to 23.7 tok/s (one run each).
+
+Rechecked after rebasing onto `main` d0b18f2 (one q/k/v quantization, fewer parallel regions):
+at 12 MB/token, off 8.57 (10.9 MB/token) and on 8.03 (12.0 MB/token).
+
 ## Three techniques from the December 22 paper sweep (tried, dropped)
 
 A sweep of 2025-2026 papers for work Tidal had missed (gap list kept with the project's research
