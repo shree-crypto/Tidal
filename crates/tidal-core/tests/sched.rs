@@ -231,3 +231,38 @@ fn discard_drops_a_paused_kv_and_takes_the_lent_ram_back() {
     assert_eq!(e.cache_capacity(), cap_active);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn kv_prefetch_ends_lending_early_and_resume_has_nothing_left() {
+    let (root, mut e) = engine("sched-kvprefetch", true, 0.25);
+    let prompt: Vec<u32> = (0..10).map(|i| i * 5).collect();
+    let before = {
+        let Engine { model, agents, .. } = &mut e;
+        model.forward(&mut agents[0].sess, &prompt, &opts(), false);
+        agents[0].sess.kv.bytes()
+    };
+    let active_cap = e.cache_capacity();
+    e.pause(0).unwrap();
+    let lent_cap = e.cache_capacity();
+    assert!(lent_cap > active_cap);
+    let n = e.prefetch_kv(0).unwrap();
+    assert!(n > 0);
+    assert!(e.agents[0].paused && !e.agents[0].spilled && e.agents[0].kv_ready);
+    assert_eq!(
+        e.cache_capacity(),
+        active_cap,
+        "lending ends with the prefetch"
+    );
+    assert_eq!(
+        e.model.store.capacity() / e.model.store.low_rec,
+        active_cap / e.model.store.low_rec
+    );
+    assert!(e.agents[0].sess.kv.bytes() > 0 && before > 0);
+    assert_eq!(e.stats.restore_bytes, e.stats.spill_bytes);
+    assert_eq!(e.prefetch_kv(0).unwrap(), 0);
+    let restored = e.stats.restore_bytes;
+    e.resume(0).unwrap();
+    assert_eq!(e.stats.restore_bytes, restored, "resume reads nothing more");
+    assert_eq!(e.stats.kv_prefetches, 1);
+    std::fs::remove_dir_all(&root).ok();
+}

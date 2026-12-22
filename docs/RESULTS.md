@@ -467,6 +467,43 @@ part moves its weights at about 13–16 GB/s: for example q, k and v are 3 x 4 M
 192 MB per token, in 12 ms. Splitting rows over threads cannot help a bandwidth-bound step, and
 with top-2 the experts are only a few ms of it. Fewer bytes per token help: Q4_K dense weights
 (0.28 GB instead of 0.50 GB, [round 3](#round-3-december-21-llamacpp-kernels-prefix-caching-searched-scales)) are the bigger lever.
+## Selective escalation (December 22)
+
+Same VM, OLMoE with Q8 dense weights, 160 mock tool-call tasks (`tools/tasks/tool_calls.jsonl`:
+book a table, send money, set a reminder, convert currency; half with a distractor value, some
+needing one step of arithmetic), 8-shot prompt, greedy, every run deterministic
+([raw](results/escalation/)). "Wrong calls sent" are answers that would reach the tool and are
+wrong; abstentions send nothing. "4-bit on SSD" models each policy's time from its token counts
+and per-token times measured with refinement planes streaming from the SSD (200 MB cache: 2-bit
+decode 75 ms/token, 4-bit 182 ms/token; prefill 37 and 53 ms/token); "in RAM" is the measured
+time with every plane in RAM, where 4-bit costs about what 2-bit does.
+
+| Policy | Correct | Wrong calls sent | Abstain | Time, 4-bit on SSD | Time, in RAM |
+|---|---:|---:|---:|---:|---:|
+| always 2-bit | 95 | 65 | 0 | 452 s | 477 s |
+| always 4-bit | 128 | 32 | 0 | 980 s | 496 s |
+| 2-bit, abstain on a failed check | 95 | 19 | 46 | 452 s | 477 s |
+| rules: failed check, regenerate at 4-bit | 129 | 23 | 8 | 756 s | 628 s |
+| **selective** | **129** | **23** | **8** | **628 s** | 593 s |
+| random escalation at selective's time, with checks (mean of 1,000 draws) | 100.7 | 18.3 | 41.0 | 626 s | 592 s |
+| per-step on uncertainty, T = 0.9 (Precision on Demand), with checks | 109 | 21 | 30 | 515 s | 507 s |
+| per-step on uncertainty, T = 0.5, with checks | 94 | 18 | 48 | 459 s | 475 s |
+
+- The checks caught 46 of the 65 wrong 2-bit calls. The 19 they miss are values that are in the
+  request but wrong: "in 2 hours" sent as 2 minutes, or the distractor amount.
+- Selective escalation matches always-4-bit on correct calls (129 vs 128, paired bootstrap 95%
+  interval of the difference -7 to +9) and sends 9 fewer wrong calls (interval -19 to 0), for 64%
+  of always-4-bit's time when 4-bit planes come from the SSD. Against rules escalation it gives
+  the same answers 17% faster, because the teacher-forced pass is a batched read and the agreeing
+  prefix is not decoded again. The "can it change" gate abstained without regenerating on only 1
+  of 46 escalations here; 4-bit nearly always disagreed somewhere before the failing field ends.
+- Random escalation with the same time and the same checks gets 101 correct: what to escalate
+  matters more than how much.
+- With every plane in RAM, always-4-bit is the best policy (128 correct in 496 s): escalation pays
+  only where 4-bit costs more, which is Tidal's case on a laptop. Escalation added 4 wrong calls
+  that pass the checks (19 at 2-bit with checks, 23 after).
+- Energy is not measured: this VM has no power counters. The PC kit's `-Step tasks` reads the
+  laptop battery before and after 40 tasks.
 
 ## Three techniques from the December 22 paper sweep (tried, dropped)
 
@@ -535,6 +572,75 @@ about 1% at the deepest skipping. The best row (gate only, 0.95) skips 14% of ex
 higher perplexity and a speed gain that is within this VM's run-to-run spread (9.2-9.8 tok/s for
 the same setting). Not kept; it may be worth a speed check on a laptop where expert compute, not
 the SSD, sets the token rate.
+
+## Six techniques: audit follow-up (December 22)
+
+Test criteria from the Tidal feature audit, on the PagedMoE defaults, same VM and pack. One run
+per row unless a count is given. Raw: `docs/results/six_au_*.jsonl`.
+
+**Starvation cap for agent priority** (`--priority-floor`, batched, `--force-text`, 192 tokens per
+agent; the first two rows are from the recheck above):
+
+| Setting | SSD MB/token | Top-2 refined, agents 0/1/2/3 | Perplexity, agents 0/1/2/3 | Mean |
+|---|---:|---|---|---:|
+| shared budget | 22.1 | 83 / 79 / 78 / 80 | 16.3 / 27.9 / 19.6 / 23.4 | 21.36 |
+| priority, no floor | 16.0 | 88 / 60 / 65 / 74 | 15.5 / 28.9 / 20.1 / 23.5 | 21.44 |
+| priority, floor 0.5 | 17.5 | 88 / 65 / 67 / 76 | 15.8 / 29.2 / 19.5 / 23.4 | 21.42 |
+| priority, floor 0.8 | 20.0 | 87 / 74 / 73 / 78 | 15.6 / 28.6 / 19.4 / 23.8 | **21.33** |
+
+A floor of 0.8 keeps every background agent at 73% or more, gives the best mean perplexity and
+still reads 10% less than the shared budget. The total budget is the same in every row, so
+device-wide SSD load never exceeds the shared-budget case.
+
+**Early, late and overlapping tool returns** (4 agents, 96 tokens, 64-token tool results, pauses of
+12 steps that end up to 6 steps early or late, means of 2 or 3 runs; "together" is `--pause-sync
+on`). "Resume wait" is the time from the tool's return until the agent can decode, before the
+tool-result prefill (about 3.7 s here):
+
+| Returns | Setting | Resume wait | Top-2 refined | SSD MB/token | Average cache |
+|---|---|---:|---:|---:|---:|
+| staggered | no lending | 0 | 71.9% | 125.3 | 366 MB |
+| staggered | lending, fixed guard (default) | 6.8 ms | 79.4% | 120.6 | 520 MB |
+| staggered | + KV restored 2 steps early | 1.2 ms | 77.3% | 121.2 | 481 MB |
+| staggered | + KV early + working-set restore | 1.3 ms | **80.9%** | **112.0** | 481 MB |
+| together | no lending | 0 | 70.9% | 115.4 | 366 MB |
+| together | lending, fixed guard | 6.2 ms | 79.3% | 110.2 | 533 MB |
+| together | + KV restored 2 steps early | 0.65 ms | 77.9% | 111.4 | 496 MB |
+| together | + KV early + working-set restore | 0.71 ms | **81.7%** | **103.7** | 496 MB |
+
+Restoring the KV ahead of the expected return cuts the resume wait by 80–90% for the returns that
+were not early (24 of 31 staggered, 22 of 28 together; early returns still wait), at the cost of
+about 2 points of refined share because lending ends sooner. Adding the working-set restore wins
+the share back and cuts SSD reads 7%. The waits are milliseconds here because the KV snapshots
+(about 30 MB) are read from a fast cloud disk and the page cache; on a laptop SSD with long
+contexts they are larger. Decode speed did not change (12.7–13.9 tok/s, within run-to-run noise).
+
+**Prefill forecast against LRU, gate mass and lookahead** (tool output, 48 tokens, same RAM):
+
+| Setting | Top-2 refined | SSD MB/token (decode only) |
+|---|---:|---:|
+| LRU, no lookahead | 61.0% | 115.2 (16.9) |
+| forecast 96, no lookahead | 67.0% | 104.8 (16.2) |
+| LRU + lookahead (default) | 77.5% | 116.4 (18.8) |
+| forecast 96 + lookahead | 82.4% | 107.5 (18.5) |
+| gate mass + lookahead | 77.6% | **92.3** (22.1) |
+| LRU + lookahead, 35 MB/token budget | **84.7%** | 119.4 (21.1) |
+
+Forecast adds about 5–6 points of refined share over its baseline, with or without lookahead,
+and reads less in total. Lookahead does more than forecast. Gate mass matches LRU's share here and
+reads 21% less, though on perplexity it was worse than LRU (APRO section above). A higher budget
+buys more share for more reads. Per-session isolation: forecasts are tracked per session
+(`Session::mass`), but protection is per expert record, so a record two agents forecast is kept
+once; there is no per-session RAM quota.
+
+**Crash fix found along the way:** exact prefill sorted experts by whether their planes were in
+RAM while reads were still landing, so a key could change mid-sort and Rust's sort panicked
+(two bench runs died this way). The key is now read once per expert (`sort_by_cached_key`).
+
+**Power budget:** hysteresis (`--ssd-temp-hysteresis`, default 2 °C) is covered by a unit test
+(readings hovering within 2 °C of the peak change the scale 0 times with it, 5 times without).
+Joules per token comes from Linux RAPL counters when they exist; the VM has none, so energy per
+task is still unmeasured.
 
 ## Not measured yet
 
