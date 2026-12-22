@@ -21,6 +21,10 @@ jobs:
     permissions:
       contents: read
       id-token: write # Codecov sign-in
+    env:
+      # counts are written while tidal runs, because the server tests stop it by killing it
+      RUSTFLAGS: -C llvm-args=-runtime-counter-relocation
+      LLVM_PROFILE_FILE_NAME: tidal-%p-%m%c.profraw
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

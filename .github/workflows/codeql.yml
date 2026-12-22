@@ -34,3 +34,8 @@ jobs:
           build-mode: none
           config-file: ./.github/codeql/codeql-config.yml
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        id: analyze
+      - name: Number of findings (details only in the Security tab)
+        run: jq -s '"\(map(.runs[].results | length) | add) findings"' "$SARIF"/*.sarif | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          SARIF: ${{ steps.analyze.outputs.sarif-output }}

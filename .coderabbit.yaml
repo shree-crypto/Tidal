@@ -29,8 +29,6 @@ reviews:
         both the AVX2 and the portable kernel change together, and that a slow SSD read never
         blocks a token.
   pre_merge_checks:
-    docstrings:
-      mode: "off"
     title:
       mode: "off"
     description:
