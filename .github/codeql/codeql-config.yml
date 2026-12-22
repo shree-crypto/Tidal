@@ -1,0 +1,4 @@
+name: tidal
+# upstream code with its own maintainers: ggml (llama.cpp), magnitude, 3FS and PJRT headers
+paths-ignore:
+  - vendor

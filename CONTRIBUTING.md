@@ -24,6 +24,10 @@ CI skips three vendored seismic-io tests that depend on the disk of the machine 
 (the list is in `.github/workflows/ci.yml`); if they fail locally on a cloud or virtual disk, that
 is expected.
 
+After a merge, `main` also gets a CodeQL security scan, a test coverage report and an OpenSSF
+Scorecard check of the workflows; CodeQL and Scorecard run weekly too. None of them blocks a pull
+request, and all three leave `vendor/` out where they can.
+
 ## Changes to kernels, the pack format or the forward pass
 
 Keep parity with the reference and report the `compare.py` line before and after:

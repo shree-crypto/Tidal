@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# One quiet review per pull request. Ask for another with "@coderabbitai review".
+reviews:
+  profile: quiet
+  high_level_summary: false
+  changed_files_summary: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+  related_issues: false
+  auto_review:
+    auto_incremental_review: false
+    drafts: false
+  path_filters:
+    - "!vendor/**"
+    - "!Cargo.lock"
+    - "!docs/results/**"
+    - "!assets/**"
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Comment only on bugs, memory safety, security and data loss.
+        Ignore style and formatting: cargo fmt and clippy cover them.
+    - path: "crates/tidal-core/**"
+      instructions: |
+        Check that unsafe blocks, raw pointers and the C interfaces in csrc/ stay in bounds, that
+        both the AVX2 and the portable kernel change together, and that a slow SSD read never
+        blocks a token.
+  pre_merge_checks:
+    title:
+      mode: "off"
+    description:
+      mode: "off"
