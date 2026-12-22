@@ -1,4 +1,5 @@
 <powershell>
+# SPDX-License-Identifier: AGPL-3.0-only
 # Tidal AWS test, Windows Server (c6id.2xlarge). Filled in by launch.py.
 # Runs the laptop kit, uploads its results, then shuts down (the instance terminates). Hard stop after 3 h.
 shutdown /s /t 10800

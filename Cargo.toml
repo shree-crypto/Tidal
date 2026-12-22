@@ -7,6 +7,10 @@ version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/shree-crypto/Tidal"
+homepage = "https://github.com/shree-crypto/Tidal"
+readme = "README.md"
+authors = ["The Tidal authors"]
+keywords = ["llm", "inference", "moe", "quantization", "offloading"]
 rust-version = "1.89"
 
 [workspace.dependencies]

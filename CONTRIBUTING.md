@@ -14,15 +14,20 @@ licensed the same way.
 - A speed claim comes with the command, the machine and alternating runs against the baseline
   (`docs/RESULTS.md` shows the format). Label simulated numbers as simulated.
 - Code under `vendor/` is upstream code. Change it only to fix a build or a bug, list the change in
-  `vendor/magnitude/README.md`, and keep its license header.
+  the README of that vendor directory, and keep its license header and LICENSE file.
 
 ## Layout
 
 - `crates/tidal-core`: the library (formats, kernels, SSD store, KV cache, forward pass, scheduler).
 - `crates/tidal-cli`: the `tidal` command.
-- `vendor/magnitude`: magnitude's SSD read engine (Apache-2.0).
+- `vendor/`: third-party code, each directory with its LICENSE and a README naming the upstream
+  source (see `NOTICE`).
 - `tools/`: parity scripts, the Windows PC kit, the optional AWS runner.
 - `docs/`: design and results.
+
+## Reporting a security problem
+
+See [SECURITY.md](SECURITY.md). Don't open a public issue for it.
 
 ## Reporting a bug
 
