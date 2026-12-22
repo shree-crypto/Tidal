@@ -104,6 +104,17 @@ pub struct RunOpts {
     /// `prefill_tail` tokens under the decode rule (never waits) and the tail at exact 4-bit.
     /// 0: off. Only applies when `prefill_full` is set.
     pub prefill_tail: usize,
+    /// Rate control (`--rate-reservoir`): unspent decode budget carries over into a reservoir of
+    /// at most this many tokens' budget, and a refinement read is queued only if its value
+    /// (gate^2 x error score) reaches a price lambda shared by all layers, adjusted after every
+    /// decode pass so the average spend tracks `budget_bytes`. Borrowed from video encoders'
+    /// lambda-domain rate control with a bit reservoir, JPEG2000's rate-distortion truncation
+    /// and dual-price budget pacing; see [`RateState`]. 0: off (first-come spending, as before).
+    /// Applies to the pooled budget only, not with `priority`.
+    pub rate_reservoir: f32,
+    /// Step size of the price update, as a share of the mean candidate value per unit of
+    /// relative overspend.
+    pub rate_eta: f32,
 }
 
 impl Default for RunOpts {
@@ -121,6 +132,8 @@ impl Default for RunOpts {
             forecast_slots: 0,
             forecast_tokens: 64,
             prefill_tail: 0,
+            rate_reservoir: 0.0,
+            rate_eta: 0.2,
         }
     }
 }
@@ -148,6 +161,8 @@ pub struct ModelStats {
     pub hot_issued: AtomicU64,
     /// Refinement reads issued by the prefill forecast (technique 5).
     pub forecast_issued: AtomicU64,
+    /// Per layer: decode candidate uses, and those that ran refined.
+    pub layer_cand: parking_lot::Mutex<Vec<(u64, u64)>>,
 }
 
 impl ModelStats {
@@ -167,6 +182,7 @@ impl ModelStats {
         ] {
             a.store(0, Relaxed);
         }
+        self.layer_cand.lock().clear();
     }
 }
 
@@ -209,6 +225,11 @@ struct PassCtx {
     usage: Vec<HashMap<u32, f32>>,
     /// (candidate uses, refined candidate uses) per session in this pass
     cand: Vec<(u64, u64)>,
+    /// rate control: the value a read must reach to be queued (0 when off)
+    price: f64,
+    /// rate control: sum and count of candidate values in this pass
+    vsum: f64,
+    vcnt: u64,
 }
 
 /// One token's use of an expert: (token index in the batch, gate weight, rank among that
@@ -237,6 +258,8 @@ pub struct Model {
     pub offload: Option<Box<dyn DenseOffload>>,
     /// per-expert error scores from `profile.bin`, if the pack has one
     pub profile: Option<Profile>,
+    /// rate-control state carried between decode passes (`RunOpts::rate_reservoir`)
+    pub rate: parking_lot::Mutex<RateState>,
     /// experts on the GPU (see gpu/mod.rs)
     #[cfg(feature = "gpu-any")]
     pub gpu: Option<Box<dyn crate::experts_gpu::ExpertGpu>>,
@@ -244,6 +267,58 @@ pub struct Model {
     /// CPU at the same time
     #[cfg(feature = "gpu-any")]
     pub gpu_share: f32,
+}
+
+/// Rate control state, carried from one decode pass to the next (`RunOpts::rate_reservoir`).
+///
+/// Tidal's per-token budget used to be spent first-come in layer order, and bytes a token did
+/// not spend were lost. Early layers took most of it: on OLMoE (top-2, 300 MB cache, 25 MB per
+/// token) layer 5 ran 91% of its candidates refined and layer 15 only 47%. Video encoders solve
+/// the same problem (a bit budget over frames of uneven difficulty) with a bit reservoir and a
+/// Lagrangian price (lambda-domain rate control, Li et al., IEEE TIP 2014; JPEG2000's PCRD-opt,
+/// Taubman 2000), and ad budget pacing with one dual price over many auctions (Balseiro, Lu and
+/// Mirrokni, ICML 2020). Here: a pass may spend its own budget plus the reservoir; a read is
+/// queued only if its value is at least `lambda`; afterwards `lambda` moves by a dual step
+/// against the overspend and whatever was left (capped) becomes the next reservoir.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RateState {
+    /// Price per read: the least value (gate^2 x error score) a read must have to be queued.
+    pub lambda: f64,
+    /// Unspent bytes carried into the next decode pass.
+    pub reservoir: usize,
+    /// Running mean of candidate values, the scale of `lambda`'s steps.
+    pub vscale: f64,
+}
+
+impl RateState {
+    /// Bytes a pass whose own budget is `base` may queue.
+    pub fn allowance(&self, base: usize) -> usize {
+        base + self.reservoir
+    }
+
+    /// Fold in a finished pass: it was allowed `allowed` bytes (from [`Self::allowance`]) and
+    /// left `left` unspent; `mean_value` is the mean value of its refinement candidates.
+    pub fn update(
+        &mut self,
+        base: usize,
+        allowed: usize,
+        left: usize,
+        mean_value: Option<f64>,
+        eta: f64,
+        reservoir_tokens: f64,
+    ) {
+        if let Some(m) = mean_value {
+            self.vscale = if self.vscale == 0.0 {
+                m
+            } else {
+                0.95 * self.vscale + 0.05 * m
+            };
+        }
+        let b = base.max(1) as f64;
+        let over = (allowed.saturating_sub(left) as f64 - b) / b;
+        self.lambda = (self.lambda + eta * self.vscale * over).max(0.0);
+        self.reservoir = left.min((reservoir_tokens * b) as usize);
+    }
 }
 
 /// One expert's feed-forward, `down(silu(gate x) * up x)`, for `m` token vectors `x` (`[m,
@@ -337,6 +412,7 @@ impl Model {
             store,
             inv_freq,
             stats: ModelStats::default(),
+            rate: parking_lot::Mutex::new(RateState::default()),
             names,
             prefix: None,
             offload: None,
@@ -667,13 +743,23 @@ impl Model {
             v
         };
 
+        // value of refining expert e at gate w; rate control prices reads by it
+        let value = |l: usize, e: usize, w: f32| -> f64 {
+            let s = match (&self.profile, by_profile) {
+                (Some(p), true) => p.score(l, e),
+                _ => 1.0,
+            };
+            (w * w * s) as f64
+        };
+
         // lookahead: queue refinements for the predicted top-R experts of the next layer
         if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {
             let pred = self.route(l + 1, x, n);
             for (t, p) in pred.iter().enumerate() {
                 let b = pc.bucket[t];
-                for &(e, _) in order(l + 1, p).iter().take(opts.refine_top) {
+                for &(e, w) in order(l + 1, p).iter().take(opts.refine_top) {
                     if pc.budget[b] >= rec
+                        && value(l + 1, e, w) >= pc.price
                         && self.store.state(l + 1, e) == 0
                         && self.store.request(l + 1, e)
                     {
@@ -713,6 +799,13 @@ impl Model {
                 // either; use what is cached, queue the rest within the budget)
                 let best_rank = uses.iter().map(|u| u.2).min().unwrap();
                 if best_rank < opts.refine_top {
+                    let v = uses
+                        .iter()
+                        .filter(|u| u.2 < opts.refine_top)
+                        .map(|u| value(l, e, u.1))
+                        .fold(0.0, f64::max);
+                    pc.vsum += v;
+                    pc.vcnt += 1;
                     match self.store.try_low(l, e) {
                         Some(b) => Some(b),
                         None => {
@@ -724,7 +817,8 @@ impl Model {
                                 .map(|u| pc.bucket[u.0])
                                 .max_by_key(|&b| pc.budget[b]);
                             if let Some(b) = b {
-                                if pc.budget[b] >= rec && self.store.request(l, e) {
+                                if pc.budget[b] >= rec && v >= pc.price && self.store.request(l, e)
+                                {
                                     pc.budget[b] -= rec;
                                     self.stats.issued.fetch_add(1, Relaxed);
                                 }
@@ -747,6 +841,16 @@ impl Model {
                     self.stats.all_refined.fetch_add(k, Relaxed);
                 }
                 let c = uses.iter().filter(|u| u.2 < opts.refine_top).count() as u64;
+                if c > 0 {
+                    let mut lc = self.stats.layer_cand.lock();
+                    if lc.len() < cfg.layers {
+                        lc.resize(cfg.layers, (0, 0));
+                    }
+                    lc[l].0 += c;
+                    if low.is_some() {
+                        lc[l].1 += c;
+                    }
+                }
                 self.stats.cand_uses.fetch_add(c, Relaxed);
                 if low.is_some() {
                     self.stats.cand_refined.fetch_add(c, Relaxed);
@@ -1030,6 +1134,17 @@ impl Model {
             opts.budget_bytes
         };
         let sess_of: Vec<usize> = toks.iter().map(|t| t.0).collect();
+        // rate control: the pooled decode budget plus the reservoir, and this pass's price
+        let rate_on = decode
+            && opts.decode == Precision::Tidal
+            && opts.rate_reservoir > 0.0
+            && opts.priority.len() < ns;
+        let (total, price) = if rate_on {
+            let r = self.rate.lock();
+            (r.allowance(total), r.lambda)
+        } else {
+            (total, 0.0)
+        };
         let mut pc = if opts.priority.len() >= ns && decode {
             // technique 6: split the batch's budget by the weights of the sessions in it
             let w: Vec<f64> = (0..ns)
@@ -1051,6 +1166,9 @@ impl Model {
                 sess: sess_of,
                 usage: vec![HashMap::new(); ns],
                 cand: vec![(0, 0); ns],
+                price: 0.0,
+                vsum: 0.0,
+                vcnt: 0,
             }
         } else {
             PassCtx {
@@ -1059,6 +1177,9 @@ impl Model {
                 sess: sess_of,
                 usage: vec![HashMap::new(); ns],
                 cand: vec![(0, 0); ns],
+                price,
+                vsum: 0.0,
+                vcnt: 0,
             }
         };
         if decode {
@@ -1177,7 +1298,20 @@ impl Model {
                 }
             }
         }
-        let left: usize = pc.budget.iter().sum();
+        let mut left: usize = pc.budget.iter().sum();
+        if rate_on {
+            let mean = (pc.vcnt > 0).then(|| pc.vsum / pc.vcnt as f64);
+            self.rate.lock().update(
+                opts.budget_bytes * n,
+                total,
+                left,
+                mean,
+                opts.rate_eta as f64,
+                opts.rate_reservoir as f64,
+            );
+            // the leftover is carried in the reservoir, so it is not spent on hot experts too
+            left = 0;
+        }
         if opts.decode == Precision::Tidal && opts.prefetch_hot {
             for (l, e) in self.store.hot_missing(left / self.store.low_rec.max(1)) {
                 if self.store.request_if_heavier(l, e) {
@@ -1281,6 +1415,28 @@ mod tests {
         assert!(logprob(&l, 3).abs() < 1e-9);
         let u = [0.5f32; 8];
         assert!((logprob(&u, 2) + (8f64).ln()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rate_state_tracks_the_budget() {
+        let mut r = RateState::default();
+        assert_eq!(r.allowance(100), 100);
+        // a pass that left 40 of 100: price stays at 0, 40 carried
+        r.update(100, 100, 40, Some(2.0), 0.5, 3.0);
+        assert_eq!((r.lambda, r.reservoir, r.vscale), (0.0, 40, 2.0));
+        assert_eq!(r.allowance(100), 140);
+        // spending 140 of a 100 budget raises the price by eta * vscale * 0.4
+        r.update(100, 140, 0, Some(2.0), 0.5, 3.0);
+        assert!((r.lambda - 0.4).abs() < 1e-9, "{}", r.lambda);
+        assert_eq!(r.reservoir, 0);
+        // the reservoir is capped at reservoir_tokens budgets
+        r.update(100, 100, 100, None, 0.5, 0.5);
+        assert_eq!(r.reservoir, 50);
+        // underspending lowers the price, never below 0
+        for _ in 0..10 {
+            r.update(100, 100, 100, None, 0.5, 0.5);
+        }
+        assert_eq!(r.lambda, 0.0);
     }
 
     #[test]

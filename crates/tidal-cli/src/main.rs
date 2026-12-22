@@ -41,6 +41,10 @@
 //!   --lookahead on|off         queue next-layer refinements early (default on)
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
+//!   --rate-reservoir R         rate control: unspent decode budget carries over (up to R tokens'
+//!                              worth) and a read is queued only if its value reaches a price that
+//!                              keeps the average spend at --budget-mb (0 = off; 3 measured best)
+//!   --rate-eta E               step size of that price (default 0.2)
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
 //!   --cache-policy lru|mass|freq  keep refinements by recency (default), decayed gate mass, or
 //!                              decayed use frequency with an admission screen (no read for an
@@ -161,6 +165,8 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         forecast_slots: a.n("forecast-slots", 0usize)?,
         forecast_tokens: a.n("forecast-tokens", 64usize)?,
         prefill_tail,
+        rate_reservoir: a.n("rate-reservoir", 0.0f32)?,
+        rate_eta: a.n("rate-eta", 0.2f32)?,
     })
 }
 
@@ -523,6 +529,10 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
         "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
         "forecast_slots": opts.forecast_slots,
+        "rate_reservoir": opts.rate_reservoir, "rate_eta": opts.rate_eta,
+        "rate_lambda_end": m.rate.lock().lambda,
+        "layer_cand_refined_pct": st.layer_cand.lock().iter()
+            .map(|&(c, r)| (1000.0 * r as f64 / c.max(1) as f64).round() / 10.0).collect::<Vec<_>>(),
     });
     println!("{}", res);
     Ok(())

@@ -305,6 +305,42 @@ fn tidal_queues_refinements_within_budget() {
 }
 
 #[test]
+fn rate_control_carries_budget_and_never_overspends() {
+    let t = Tiny::new(Family::Qwen3Moe);
+    let root = temp_dir("tidal-rate");
+    let out = packed(&root, &t, DType::Bf16);
+    let m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let rec = m.store.low_rec;
+    let opts = RunOpts {
+        decode: Precision::Tidal,
+        prefill_full: false,
+        refine_top: 2,
+        budget_bytes: rec,
+        prefetch_hot: false,
+        use_resident: false,
+        rate_reservoir: 3.0,
+        ..Default::default()
+    };
+    let mut s = m.new_session(KvMode::Q4);
+    for &x in &toks() {
+        m.forward(&mut s, &[x], &opts, false);
+    }
+    m.store.drain();
+    // the reservoir only holds bytes earlier tokens did not spend, so the total stays within
+    // one record per token
+    let issued = m.stats.issued.load(Relaxed);
+    assert!(issued > 0, "nothing queued");
+    assert!(
+        issued <= toks().len() as u64,
+        "{issued} reads for {} tokens with a one-record budget",
+        toks().len()
+    );
+    let r = *m.rate.lock();
+    assert!(r.lambda >= 0.0 && r.reservoir <= 3 * rec, "{r:?}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn exact_mode_without_cache_reads_privately() {
     let t = Tiny::new(Family::Qwen3Moe);
     let root = temp_dir("no-cache");
