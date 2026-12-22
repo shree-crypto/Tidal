@@ -34,6 +34,9 @@ pub struct StoreStats {
     pub evictions: AtomicU64,
     /// reads that finished after their entry was evicted or that failed
     pub dropped_loads: AtomicU64,
+    /// Refinement reads not issued because the expert scored no higher than the weakest cached
+    /// one (frequency policy's admission screen).
+    pub refused: AtomicU64,
 }
 
 /// Where low-plane reads go: magnitude's read engine (seismic-io: io_uring on Linux, overlapped
@@ -96,14 +99,23 @@ enum Entry {
 /// A queued read: (record key, urgent). Urgent reads are blocking fetches someone waits on.
 type ReadReq = (u32, bool);
 
-/// Decayed gate-mass history per expert, after APRO-MoE (arXiv 2612.16084, section 3.3):
-/// `D = gamma^dt * D + g`, `gamma = 2^(-1/half_life)`, time counted in tokens. Every token adds
-/// a total gate weight of 1 per layer, so values compare across layers.
+/// Decayed history per expert. Gate-mass form, after APRO-MoE (arXiv 2612.16084, section 3.3):
+/// `D = gamma^dt * D + g`, `gamma = 2^(-1/half_life)`, time counted in tokens; every token adds
+/// a total gate weight of 1 per layer, so values compare across layers. Frequency form, after
+/// the TierKV prototype's adaptive expert cache: one vote per expert per forward pass however many
+/// tokens chose it (one cached copy saves one read), time counted in passes, and every demand
+/// read is screened, so a cold expert that would only displace a hotter one is not read at all.
 struct Mass {
     d: Vec<f32>,
     stamp: Vec<u64>,
     t: u64,
     ln_gamma: f64,
+    /// one vote per (expert, pass) instead of the gate weight
+    unit: bool,
+    /// screen demand reads too, not only speculative ones
+    screen: bool,
+    /// votes go only to each token's first `vote_top` routed experts (the refinement candidates)
+    vote_top: usize,
 }
 
 impl Mass {
@@ -443,8 +455,15 @@ impl ExpertStore {
         if c.map.contains_key(&k) {
             return false;
         }
-        let incoming = if admission { Some(k) } else { None };
-        if c.cap_slots == 0 || !c.make_room(1, &self.stats, incoming) {
+        let screened = admission || c.mass.as_ref().is_some_and(|m| m.screen);
+        let incoming = if screened { Some(k) } else { None };
+        if c.cap_slots == 0 {
+            return false;
+        }
+        if !c.make_room(1, &self.stats, incoming) {
+            if screened && !admission {
+                self.stats.refused.fetch_add(1, Relaxed);
+            }
             return false;
         }
         c.map.insert(k, Entry::Loading);
@@ -528,12 +547,37 @@ impl ExpertStore {
     /// expert for one with less mass (APRO-MoE's importance signal, arXiv 2612.16084).
     /// `half_life` is in tokens.
     pub fn track_mass(&self, half_life: f64) {
+        self.track(half_life, None);
+    }
+
+    /// Rank cached refinements by decayed use frequency (one vote per expert per forward pass,
+    /// history kept after eviction) and admit a missing refinement only if it outscores the
+    /// weakest evictable one; otherwise no read is queued and the expert runs on its base plane.
+    /// From the TierKV prototype's adaptive expert cache. `half_life` is in forward passes;
+    /// `vote_top` limits votes to each token's top routed experts (pass `--refine-top`: experts
+    /// that are never refined would only compete with candidates for the cache).
+    pub fn track_freq(&self, half_life: f64, vote_top: usize) {
+        self.track(half_life, Some(vote_top.max(1)));
+    }
+
+    /// How many of each token's routed experts (in gate order) `observe` should be given.
+    pub fn vote_top(&self) -> usize {
+        match &self.cache.0.lock().mass {
+            Some(m) => m.vote_top,
+            None => 0,
+        }
+    }
+
+    fn track(&self, half_life: f64, freq: Option<usize>) {
         let n = self.layers * self.experts;
         self.cache.0.lock().mass = Some(Mass {
             d: vec![0.0; n],
             stamp: vec![0; n],
             t: 0,
             ln_gamma: -std::f64::consts::LN_2 / half_life.max(1.0),
+            unit: freq.is_some(),
+            screen: freq.is_some(),
+            vote_top: freq.unwrap_or(usize::MAX),
         });
     }
 
@@ -548,16 +592,20 @@ impl ExpertStore {
         if let Some(m) = &mut c.mass {
             for (e, w) in uses {
                 let k = l * self.experts + e;
-                m.d[k] = m.at(k) + w;
+                if m.unit && m.stamp[k] == m.t && m.d[k] > 0.0 {
+                    continue; // already voted in this pass
+                }
+                m.d[k] = m.at(k) + if m.unit { 1.0 } else { w };
                 m.stamp[k] = m.t;
             }
         }
     }
 
-    /// Advance the mass clock by `tokens` (call once per forward pass, after `observe`).
+    /// Advance the mass clock by `tokens` (call once per forward pass, after `observe`); the
+    /// frequency policy counts passes instead.
     pub fn tick(&self, tokens: usize) {
         if let Some(m) = &mut self.cache.0.lock().mass {
-            m.t += tokens as u64;
+            m.t += if m.unit { 1 } else { tokens as u64 };
         }
     }
 

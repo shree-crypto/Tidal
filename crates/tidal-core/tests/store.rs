@@ -294,3 +294,51 @@ fn open_with_rejects_overflowing_record_sizes() {
     assert!(ExpertStore::open_with(&dir, &meta, 0, 1, false, false).is_err());
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn freq_policy_counts_passes_not_tokens_and_screens_demand_reads() {
+    let (root, dir) = tiny_pack("store-freq");
+    let s = open(&dir, 3, false);
+    s.track_freq(1000.0, 8);
+    assert_eq!(s.vote_top(), 8);
+    // expert 0 is chosen by four tokens in one pass: one vote (one copy saves one read), so a
+    // later single vote for expert 9 already ranks above it
+    s.observe(0, [(0, 0.9f32), (0, 0.9), (0, 0.9), (0, 0.9)].into_iter());
+    s.tick(4);
+    s.observe(0, [(9, 0.01f32)].into_iter());
+    s.tick(1);
+    assert_eq!(s.hot_missing(2), vec![(0, 9), (0, 0)]);
+    // two votes each for experts 0, 1 and 2
+    s.observe(0, [(1, 0.01f32), (2, 0.01)].into_iter());
+    s.tick(1);
+    s.observe(0, [(1, 0.01f32), (2, 0.01), (0, 0.5)].into_iter());
+    s.tick(1);
+    // with free slots every demand read is admitted
+    for e in 0..3 {
+        assert!(s.request(0, e));
+        s.drain();
+    }
+    // a cold expert (one vote, fewer than every cached one) is not read at all
+    s.observe(0, [(5, 1.0f32)].into_iter());
+    s.tick(1);
+    let reads = s.stats.reads.load(Relaxed);
+    assert!(
+        !s.request(0, 5),
+        "a colder expert must not displace a hotter one"
+    );
+    s.drain();
+    assert_eq!(s.state(0, 5), 0);
+    assert_eq!(s.stats.reads.load(Relaxed), reads);
+    assert_eq!(s.stats.refused.load(Relaxed), 1);
+    // its history survives the refusal: with two more votes it outranks the weakest cached
+    // expert and gets in
+    for _ in 0..2 {
+        s.observe(0, [(5, 0.01f32)].into_iter());
+        s.tick(1);
+    }
+    assert!(s.request(0, 5));
+    s.drain();
+    assert_eq!(s.state(0, 5), 2);
+    assert_eq!(s.resident(), 3);
+    std::fs::remove_dir_all(&root).ok();
+}

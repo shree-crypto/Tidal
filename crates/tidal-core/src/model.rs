@@ -450,8 +450,10 @@ impl Model {
         let cfg = &self.cfg;
         let (h, inter) = (cfg.hidden, cfg.inter);
         let routes = self.route(l, x, n);
+        // routes are sorted by gate weight; the frequency policy votes only for the top few
+        let vote = self.store.vote_top();
         self.store
-            .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
+            .observe(l, routes.iter().flat_map(|r| r.iter().take(vote).copied()));
 
         // lookahead: queue refinements for the predicted top-R experts of the next layer
         if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {

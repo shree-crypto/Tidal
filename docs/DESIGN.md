@@ -51,6 +51,35 @@ Not taken: APRO's 4-bit base with 8-bit upgrades (Tidal's planes are 2 + 2 bits;
 changes every pack), CPU/GPU placement by invocation share (the GPU backend runs every expert for now), and whole-set
 swaps at checkpoints with a coverage-gain threshold.
 
+### What came from TierKV and the Tidal lab
+
+TierKV is the user's own Python research prototype of the same project (file-backed attention,
+layer-wise weight paging, cacheless replay, scheduling); the Tidal lab is a separate team workspace
+that studied quality, kernels, lending and deployment for Tidal. Their engine fixes (tiled
+attention, retryable resume, spare-buffer release) arrived as PR #13. Built on top of that here:
+
+- **Frequency cache policy (`--cache-policy freq`, off by default).** From TierKV's adaptive
+  expert cache: each expert gets one vote per forward pass however many tokens chose it (one
+  cached copy saves one read), votes decay with `--half-life` passes (default 16), history
+  survives eviction, and a missing refinement is read only if it outscores the weakest cached one;
+  otherwise it runs on its base plane and nothing is read. Changed for Tidal: only each token's
+  top `--refine-top` experts vote (the ones Tidal would refine; voting for all eight routed
+  experts lost 3 points of hit rate in replay), and the screen also applies to lookahead reads.
+  On real OLMoE it is a low-read mode, not a better default: at the full 25 MB/token budget it
+  reads 33% less but perplexity rises 3.7% against recency; at a matched 2 MB/token it beats a
+  budget-capped LRU (10.63 vs 11.44). See [RESULTS.md](RESULTS.md#tierkv-and-tidal-lab-december-22).
+- **Q4 values accumulated from their codes.** The tiled attention dequantized every value row into
+  a scratch vector before the weighted sum; `w * (min + code * scale)` is now added as
+  `w*min + (w*scale)*code` straight from the packed bytes. 24% less time per call at 4K context
+  and 41% less at 32K (median of three, OLMoE head shape).
+
+Not taken (measured or argued against in their notes, or out of scope here): value-page skipping
+with resident keys (Tidal's KV is in RAM, so it saves bandwidth only, and TierKV found its 1%
+bound violated at 1.8% under cancellation); partial-prefix snapshots under a write cap (replaying
+a 4K suffix costs far more than writing 160 MB on OLMoE); full-prefix replay verification (3.8x to
+5.5x slower than cached decoding in TierKV's own runs); the lab's separate `tidal-native` engine
+(a smaller reimplementation of this one; its HTTP `/completion` server is a candidate follow-up).
+
 ## SSD reads
 
 Reads go through magnitude's `seismic-io` engine (vendored): io_uring + O_DIRECT on Linux,
