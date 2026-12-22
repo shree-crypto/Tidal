@@ -38,9 +38,11 @@ Keep parity with the reference and report the `compare.py` line before and after
   ```
 
   For the base planes use `--mode base` in both, plus `--prefill base` for `tidal logits`.
-- Tiny random Qwen3-MoE (no download): `tools/parity/qwen3_tiny_make.py` writes the checkpoint,
-  `qwen3_tiny_ref.py full|base` (run inside that folder) writes the reference logits, then pack it
-  and compare as above.
+- Tiny random Qwen3-MoE (no download, needs PyTorch and transformers): one command runs the whole
+  check and fails if the results drift:
+  `cargo test --release -p tidal-cli --test parity -- --ignored`.
+
+[tools/parity/README.md](tools/parity/README.md) has the details.
 
 Current results are in [docs/results/parity.txt](docs/results/parity.txt).
 
