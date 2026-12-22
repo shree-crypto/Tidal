@@ -746,3 +746,52 @@ fn prefill_forecast_keeps_its_heaviest_refinements() {
     }
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn expert_skipping_drops_weak_experts_only_in_decode() {
+    let mut t = Tiny::new(Family::Qwen3Moe);
+    t.top_k = 4;
+    let root = temp_dir("skip");
+    let out = packed(&root, &t, DType::Bf16);
+    let m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let toks = toks();
+    let base = RunOpts {
+        decode: Precision::Base,
+        prefill_full: false,
+        ..Default::default()
+    };
+    let run = |opts: &RunOpts| {
+        m.stats.reset();
+        let mut s = m.new_session(KvMode::F32);
+        let pre = m.forward(&mut s, &toks[..4], opts, false);
+        let mut l = pre.clone();
+        for &x in &toks[4..] {
+            l = m.forward(&mut s, &[x], opts, false);
+        }
+        (pre, l, m.stats.skipped.load(Relaxed))
+    };
+    let (pre_off, off, _) = run(&base);
+    for gain in [true, false] {
+        let (pre_on, on, skipped) = run(&RunOpts {
+            skip_share: 0.5,
+            skip_min: 1,
+            skip_gain: gain,
+            ..base.clone()
+        });
+        assert_eq!(pre_off, pre_on, "prefill must not skip");
+        assert!(skipped > 0, "gain={gain}: nothing skipped");
+        assert_ne!(off, on);
+        // at most top_k - skip_min experts go per token and layer
+        let steps = (toks.len() - 4) as u64;
+        assert!(skipped <= steps * t.layers as u64 * (t.top_k as u64 - 1));
+    }
+    // skip_min = top_k keeps everything
+    let (_, same, skipped) = run(&RunOpts {
+        skip_share: 0.5,
+        skip_min: t.top_k,
+        ..base.clone()
+    });
+    assert_eq!(skipped, 0);
+    assert_eq!(same, off);
+    std::fs::remove_dir_all(&root).ok();
+}

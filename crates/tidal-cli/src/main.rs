@@ -34,6 +34,11 @@
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
+//!   --skip-share S             decode: keep each token's experts by gate x gain until they hold
+//!                              share S of the squared scores, drop the rest (after CASE); 0 = off
+//!   --skip-min K               keep at least K experts per token (default 4)
+//!   --skip-score gain|gate     score by gate x base-plane gain (default) or by gate alone
+//!   --skip-scale A             scale kept experts by (full/kept energy)^A (after RScale); 0 = off
 //!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
 //!   --half-life 1024           gate-mass half-life in tokens (mass policy)
 //!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
@@ -145,6 +150,14 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         forecast_slots: a.n("forecast-slots", 0usize)?,
         forecast_tokens: a.n("forecast-tokens", 64usize)?,
         prefill_tail,
+        skip_share: a.n("skip-share", 0.0f32)?,
+        skip_min: a.n("skip-min", 4usize)?,
+        skip_gain: match a.s("skip-score", "gain").as_str() {
+            "gain" => true,
+            "gate" => false,
+            o => bail!("--skip-score {o}: use gain or gate"),
+        },
+        skip_scale: a.n("skip-scale", 0.0f32)?,
     })
 }
 
@@ -490,6 +503,9 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
         "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
         "forecast_slots": opts.forecast_slots,
+        "skip_share": opts.skip_share, "skip_min": opts.skip_min, "skip_gain": opts.skip_gain,
+        "skip_scale": opts.skip_scale,
+        "skipped_per_token": st.skipped.load(Relaxed) as f64 / dec_tokens.max(1) as f64,
     });
     println!("{}", res);
     Ok(())

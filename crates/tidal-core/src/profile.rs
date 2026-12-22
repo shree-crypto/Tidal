@@ -124,6 +124,21 @@ pub fn error_score(cfg: &ModelConfig, base: &[u8], low: &[u8], samples: usize, s
 }
 
 /// Standard normal sample (xorshift64 + Box-Muller); deterministic for a seed.
+/// Mean output gain `||y|| / ||z||` of an expert on its base planes for `samples` Gaussian
+/// inputs: how strongly the expert answers, used to weigh gate scores when skipping experts
+/// (`RunOpts::skip_share`, after CASE's contribution-aware skipping, arXiv 2612.18209).
+pub fn base_gain(cfg: &ModelConfig, base: &[u8], samples: usize, seed: u64) -> f32 {
+    let h = cfg.hidden;
+    let mut rng = seed | 1;
+    let z: Vec<f32> = (0..samples * h).map(|_| gauss(&mut rng)).collect();
+    let y = crate::model::expert_ffn(cfg, base, None, &z, samples);
+    let norm = |v: &[f32]| v.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+    let acc: f64 = (0..samples)
+        .map(|t| norm(&y[t * h..(t + 1) * h]) / norm(&z[t * h..(t + 1) * h]).max(1e-12))
+        .sum();
+    (acc / samples as f64) as f32
+}
+
 fn gauss(s: &mut u64) -> f32 {
     let mut next = || {
         *s ^= *s << 13;

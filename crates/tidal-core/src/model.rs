@@ -104,6 +104,17 @@ pub struct RunOpts {
     /// `prefill_tail` tokens under the decode rule (never waits) and the tail at exact 4-bit.
     /// 0: off. Only applies when `prefill_full` is set.
     pub prefill_tail: usize,
+    /// Expert skipping in decode (after CASE, arXiv 2612.18209): per token, keep the routed
+    /// experts with the highest contribution score `gate x gain` until they hold this share of
+    /// the summed squared scores; drop the rest without renormalizing. 0 or >= 1: off.
+    pub skip_share: f32,
+    /// Never keep fewer than this many experts per token when skipping.
+    pub skip_min: usize,
+    /// Weigh the skip score by each expert's base-plane output gain (otherwise gate only).
+    pub skip_gain: bool,
+    /// Scale the kept experts' sum by `(full / kept score energy)^skip_scale` (after RScale,
+    /// arXiv 2611.36514, whose fitted log-log slope is about -0.5). 0: no scaling.
+    pub skip_scale: f32,
 }
 
 impl Default for RunOpts {
@@ -121,6 +132,10 @@ impl Default for RunOpts {
             forecast_slots: 0,
             forecast_tokens: 64,
             prefill_tail: 0,
+            skip_share: 0.0,
+            skip_min: 4,
+            skip_gain: true,
+            skip_scale: 0.0,
         }
     }
 }
@@ -148,6 +163,8 @@ pub struct ModelStats {
     pub hot_issued: AtomicU64,
     /// Refinement reads issued by the prefill forecast (technique 5).
     pub forecast_issued: AtomicU64,
+    /// Decode expert uses dropped by expert skipping.
+    pub skipped: AtomicU64,
 }
 
 impl ModelStats {
@@ -164,6 +181,7 @@ impl ModelStats {
             &self.lookahead_issued,
             &self.hot_issued,
             &self.forecast_issued,
+            &self.skipped,
         ] {
             a.store(0, Relaxed);
         }
@@ -237,6 +255,8 @@ pub struct Model {
     pub offload: Option<Box<dyn DenseOffload>>,
     /// per-expert error scores from `profile.bin`, if the pack has one
     pub profile: Option<Profile>,
+    /// per-expert base-plane output gain, computed on first use by expert skipping
+    gain: std::sync::OnceLock<Vec<f32>>,
     /// experts on the GPU (see gpu/mod.rs)
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuExperts>,
@@ -331,6 +351,7 @@ impl Model {
             prefix: None,
             offload: None,
             profile,
+            gain: std::sync::OnceLock::new(),
             #[cfg(feature = "gpu")]
             gpu: None,
             #[cfg(feature = "gpu")]
@@ -584,6 +605,54 @@ impl Model {
             .collect()
     }
 
+    /// Per-expert base-plane output gains (computed once, from 4 Gaussian inputs per expert).
+    fn gains(&self) -> &[f32] {
+        self.gain.get_or_init(|| {
+            let c = &self.cfg;
+            (0..c.layers * c.experts)
+                .into_par_iter()
+                .map(|k| {
+                    let (l, e) = (k / c.experts, k % c.experts);
+                    crate::profile::base_gain(c, self.store.base(l, e), 4, 0x5EED ^ k as u64)
+                })
+                .collect()
+        })
+    }
+
+    /// Drop each token's weakest routed experts (see [`RunOpts::skip_share`]). Gate weights of
+    /// the kept experts are not renormalized: OLMoE and Qwen3-MoE ship without top-k
+    /// renormalization, and a skipped expert should simply be missing from the sum (Chen and Yao,
+    /// arXiv 2609.04575). With `skip_scale` the kept weights are scaled up instead (RScale).
+    fn skip_experts(&self, l: usize, routes: &mut [Vec<(usize, f32)>], opts: &RunOpts) {
+        let ne = self.cfg.experts;
+        let gains = opts.skip_gain.then(|| self.gains());
+        for r in routes.iter_mut() {
+            let score = |&(e, w): &(usize, f32)| w * gains.map_or(1.0, |g| g[l * ne + e]);
+            let total: f32 = r.iter().map(|u| score(u).powi(2)).sum();
+            let mut v = r.clone();
+            v.sort_by(|a, b| score(b).total_cmp(&score(a)));
+            let (mut kept, mut acc) = (0usize, 0f32);
+            for u in &v {
+                if kept >= opts.skip_min && acc >= opts.skip_share * total {
+                    break;
+                }
+                acc += score(u).powi(2);
+                kept += 1;
+            }
+            if kept < r.len() {
+                self.stats
+                    .skipped
+                    .fetch_add((r.len() - kept) as u64, Relaxed);
+                v.truncate(kept);
+                if opts.skip_scale > 0.0 && acc > 0.0 {
+                    let c = (total / acc).powf(opts.skip_scale).min(2.0);
+                    v.iter_mut().for_each(|u| u.1 *= c);
+                }
+                *r = v;
+            }
+        }
+    }
+
     /// The mixture-of-experts block for layer `l`. `budget` is the SSD bytes still allowed to be
     /// queued in this pass (Tidal mode); queued reads are subtracted from it.
     fn moe(
@@ -597,7 +666,10 @@ impl Model {
     ) -> Vec<f32> {
         let cfg = &self.cfg;
         let h = cfg.hidden;
-        let routes = self.route(l, x, n);
+        let mut routes = self.route(l, x, n);
+        if decode && opts.skip_share > 0.0 && opts.skip_share < 1.0 {
+            self.skip_experts(l, &mut routes, opts);
+        }
         self.store
             .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
         for (t, r) in routes.iter().enumerate() {
