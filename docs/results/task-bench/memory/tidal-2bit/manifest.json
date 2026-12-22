@@ -1,0 +1,43 @@
+{
+ "engine": "tidal",
+ "commands": [
+  [
+   "/home/claude/bin/tidal-bench",
+   "gen",
+   "--pack",
+   "/home/claude/models/olmoe-q4k-s.tidal",
+   "--prompts",
+   "/home/claude/bench/memtasks/retrieval.jsonl",
+   "--out",
+   "/home/claude/bench/mem/tidal-2bit/retrieval.jsonl",
+   "--threads",
+   "4",
+   "--mode",
+   "base",
+   "--prefill",
+   "decode",
+   "--cache-mb",
+   "0"
+  ]
+ ],
+ "bin_rev": null,
+ "pack": "/home/claude/models/olmoe-q4k-s.tidal",
+ "pack_files": {
+  "tidal.json": "1ea168f8e13353bb3c6cb06fd3a0e908c36f95aa295d201a13f0282c02f0ab03",
+  "dense.bin": "99c2cc9e334cde01660cec04f2a0d4b8a38529361b2938af0f5792bc6777952b",
+  "base.bin": "a8b973e4d7f54e8fc2569e67aa79671dd636f67253e2be3416eeb06936a93004",
+  "low.bin": "c160887a974ac1b587af7a47a019a41382ce61ea59393630fa1d1ae7a23bbaf4"
+ },
+ "name": "tidal-2bit",
+ "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+ "peak_rss_gb": 2.554908,
+ "families": [
+  "retrieval"
+ ],
+ "threads": 4,
+ "seconds": 42.34503364562988,
+ "date": "2026-12-22T13:19:25Z",
+ "tasks": {
+  "retrieval": "de1d08d379c64b23c84f5f07dcb404eebacdb7ec1433533e631787a92286f74f"
+ }
+}

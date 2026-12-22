@@ -1,0 +1,9 @@
+tools/bench/weight_error.py (llama.cpp 2335c5a, olmoe-pure-q4_k.gguf from llama-quantize --pure ... Q4_K):
+Q4_K mean relative squared error 0.005201 (36 matrices: layers 0, 7, 15; experts 0-3; gate, up, down)
+
+cargo run --release --example qerr -p tidal-core (main 8d1ac08 + #38):
+min/max                            mean relative squared error 0.008280
+search, alpha 0.5 (pack default)   mean relative squared error 0.008398
+search, alpha 1.0                  mean relative squared error 0.006977
+
+64- vs 32-weight groups, plain min/max rounding (numpy): 0.008280 vs 0.006239

@@ -1,0 +1,30 @@
+{"id":"code-add_one","text":"    return [x + 1 for x in xs]","prompt_tokens":95,"reused_tokens":0,"gen_tokens":13,"prefill_secs":2.160721924,"decode_secs":0.71535572,"ssd_bytes":1536688128}
+{"id":"code-is_even","text":"    return n % 2 == 0","prompt_tokens":92,"reused_tokens":64,"gen_tokens":9,"prefill_secs":1.005447056,"decode_secs":0.468611054,"ssd_bytes":1267728384}
+{"id":"code-reverse","text":"    return s[::-1]","prompt_tokens":88,"reused_tokens":64,"gen_tokens":10,"prefill_secs":0.927359306,"decode_secs":0.522799703,"ssd_bytes":1247281152}
+{"id":"code-max_of","text":"    return max(xs)","prompt_tokens":96,"reused_tokens":64,"gen_tokens":8,"prefill_secs":1.009428678,"decode_secs":0.408169127,"ssd_bytes":1277165568}
+{"id":"code-count_vowels","text":"    return sum(1 for c in s if c in 'aeiou')","prompt_tokens":108,"reused_tokens":64,"gen_tokens":19,"prefill_secs":1.218734672,"decode_secs":0.908415005,"ssd_bytes":1475346432}
+{"id":"code-factorial","text":"    return n * (n - 1) * (n - 2) * ... * 2 * 1","prompt_tokens":93,"reused_tokens":64,"gen_tokens":23,"prefill_secs":0.929207393,"decode_secs":1.0854761019999999,"ssd_bytes":1281884160}
+{"id":"code-fib","text":"    return sum(fib(n - 1) for n in range(2, n))","prompt_tokens":107,"reused_tokens":64,"gen_tokens":21,"prefill_secs":1.237882124,"decode_secs":1.094136083,"ssd_bytes":1459617792}
+{"id":"code-is_palindrome","text":"    return s == s[::-1]","prompt_tokens":97,"reused_tokens":64,"gen_tokens":12,"prefill_secs":1.046038996,"decode_secs":0.580494338,"ssd_bytes":1414004736}
+{"id":"code-sum_squares","text":"    return sum(x * x for x in xs)","prompt_tokens":98,"reused_tokens":64,"gen_tokens":14,"prefill_secs":0.99045036,"decode_secs":0.652761186,"ssd_bytes":1313341440}
+{"id":"code-unique","text":"    return sorted(set(xs))","prompt_tokens":93,"reused_tokens":64,"gen_tokens":10,"prefill_secs":0.945621974,"decode_secs":0.492253556,"ssd_bytes":1264582656}
+{"id":"code-celsius","text":"    return (f - 32) * 5 / 9","prompt_tokens":94,"reused_tokens":64,"gen_tokens":13,"prefill_secs":0.95277728,"decode_secs":0.70021497,"ssd_bytes":1251999744}
+{"id":"code-word_count","text":"    return len(s.split())","prompt_tokens":97,"reused_tokens":64,"gen_tokens":10,"prefill_secs":0.997756656,"decode_secs":0.470286915,"ssd_bytes":1289748480}
+{"id":"code-clamp","text":"    return max(min(x, hi), lo)","prompt_tokens":99,"reused_tokens":64,"gen_tokens":14,"prefill_secs":1.093721847,"decode_secs":0.730191688,"ssd_bytes":1314914304}
+{"id":"code-first_upper","text":"    return s.capitalize()","prompt_tokens":96,"reused_tokens":64,"gen_tokens":9,"prefill_secs":1.020900408,"decode_secs":0.484904083,"ssd_bytes":1291321344}
+{"id":"code-evens","text":"    return [x for x in xs if x % 2 == 0]","prompt_tokens":96,"reused_tokens":64,"gen_tokens":17,"prefill_secs":1.032151604,"decode_secs":0.913242074,"ssd_bytes":1429733376}
+{"id":"code-gcd","text":"    if a == b:\n        return a\n    while a > b:\n        a, b = b, a % b\n    return b","prompt_tokens":96,"reused_tokens":64,"gen_tokens":34,"prefill_secs":1.087085836,"decode_secs":1.8872638670000002,"ssd_bytes":1580728320}
+{"id":"code-flatten","text":"    return [item for sublist in xss for item in sublist]","prompt_tokens":95,"reused_tokens":64,"gen_tokens":18,"prefill_secs":1.052091032,"decode_secs":1.024831495,"ssd_bytes":1325924352}
+{"id":"code-digits_sum","text":"    return sum(n % 10 for n in range(1, 10))","prompt_tokens":99,"reused_tokens":64,"gen_tokens":18,"prefill_secs":1.106606829,"decode_secs":0.982928876,"ssd_bytes":1384120320}
+{"id":"code-count_char","text":"    return s.count(c)","prompt_tokens":97,"reused_tokens":64,"gen_tokens":10,"prefill_secs":1.191570206,"decode_secs":0.554593587,"ssd_bytes":1319632896}
+{"id":"code-mean","text":"    return sum(xs) / len(xs)","prompt_tokens":94,"reused_tokens":64,"gen_tokens":13,"prefill_secs":1.125960568,"decode_secs":0.737722121,"ssd_bytes":1302331392}
+{"id":"code-is_prime","text":"    return n > 2 and all(n % i for i in range(2, n))","prompt_tokens":94,"reused_tokens":64,"gen_tokens":22,"prefill_secs":1.088781543,"decode_secs":1.157509384,"ssd_bytes":1450180608}
+{"id":"code-swap_case","text":"    return s.swapcase()","prompt_tokens":93,"reused_tokens":64,"gen_tokens":9,"prefill_secs":0.899512562,"decode_secs":0.415831237,"ssd_bytes":1248854016}
+{"id":"code-last","text":"    return xs[-1]","prompt_tokens":94,"reused_tokens":64,"gen_tokens":8,"prefill_secs":0.959970209,"decode_secs":0.38025064,"ssd_bytes":1259864064}
+{"id":"code-repeat","text":"    return s * n","prompt_tokens":93,"reused_tokens":64,"gen_tokens":7,"prefill_secs":0.958417573,"decode_secs":0.329048788,"ssd_bytes":1204813824}
+{"id":"code-min_index","text":"    return min(xs)","prompt_tokens":100,"reused_tokens":64,"gen_tokens":8,"prefill_secs":1.134100513,"decode_secs":0.380912101,"ssd_bytes":1275592704}
+{"id":"code-to_binary","text":"    return str(bin(n)[2:])","prompt_tokens":101,"reused_tokens":64,"gen_tokens":13,"prefill_secs":1.119087875,"decode_secs":0.70083378,"ssd_bytes":1349517312}
+{"id":"code-capitalize_words","text":"    return s.capitalize()","prompt_tokens":96,"reused_tokens":64,"gen_tokens":9,"prefill_secs":1.092866642,"decode_secs":0.44989241,"ssd_bytes":1283457024}
+{"id":"code-dedupe_sorted","text":"    return sorted(set(xs))","prompt_tokens":96,"reused_tokens":64,"gen_tokens":10,"prefill_secs":1.04788629,"decode_secs":0.492836447,"ssd_bytes":1286602752}
+{"id":"code-product","text":"    return reduce(lambda x, y: x * y, xs)","prompt_tokens":99,"reused_tokens":64,"gen_tokens":17,"prefill_secs":1.11150995,"decode_secs":0.852422113,"ssd_bytes":1349517312}
+{"id":"code-starts_with_vowel","text":"    return w[0] in 'aeiou'","prompt_tokens":100,"reused_tokens":64,"gen_tokens":14,"prefill_secs":1.065989729,"decode_secs":0.683572505,"ssd_bytes":1439170560}

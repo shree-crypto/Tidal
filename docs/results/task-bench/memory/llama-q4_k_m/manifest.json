@@ -1,0 +1,34 @@
+{
+ "engine": "llama.cpp",
+ "commands": [
+  [
+   "/home/claude/llama.cpp/build/bin/llama-server",
+   "-m",
+   "/home/claude/models/gguf/olmoe-1b-7b-0924-q4_k_m.gguf",
+   "-t",
+   "4",
+   "-c",
+   "4096",
+   "--port",
+   "8089",
+   "-np",
+   "1",
+   "--no-warmup"
+  ]
+ ],
+ "llama_rev": "2335c5adfb85b206ee86e72d1f9a94ebae9241e7",
+ "gguf": "olmoe-1b-7b-0924-q4_k_m.gguf",
+ "gguf_sha256": "f3ae25f6c7e83efb0e3632ef068b321f4d4a644bcfb6c0e01dd8c00e94e53f14",
+ "name": "llama-q4_k_m",
+ "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+ "peak_rss_gb": 8.00438,
+ "families": [
+  "retrieval"
+ ],
+ "threads": 4,
+ "seconds": 46.371134757995605,
+ "date": "2026-12-22T13:20:54Z",
+ "tasks": {
+  "retrieval": "de1d08d379c64b23c84f5f07dcb404eebacdb7ec1433533e631787a92286f74f"
+ }
+}

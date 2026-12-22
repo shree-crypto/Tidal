@@ -1,0 +1,1 @@
+{"engine":"tidal","commands":[["/home/claude/bin/tidal-main38","gen","--pack","/home/claude/models/olmoe-q4k-s38.tidal","--prompts","tasks/retrieval.jsonl","--threads","4","--mode","full","--cache-mb","4000","--kv","f32"]],"note":"main 8d1ac08 + #38"}

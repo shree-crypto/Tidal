@@ -1,0 +1,33 @@
+
+tool
+  llama-q2_k              51/80   63.7%  [52.8, 73.4]  valid 68/80  prefill   50.7 tok/s  decode  21.1 tok/s
+  llama-q4_k_m            65/80   81.2%  [71.3, 88.3]  valid 80/80  prefill   47.7 tok/s  decode  17.7 tok/s
+  tidal-200mb             70/80   87.5%  [78.5, 93.1]  valid 80/80  prefill   20.0 tok/s  decode  13.6 tok/s
+  tidal-2bit              49/80   61.3%  [50.3, 71.2]  valid 80/80  prefill   31.4 tok/s  decode  15.2 tok/s
+  tidal-4bit              63/80   78.8%  [68.6, 86.3]  valid 79/80  prefill   28.0 tok/s  decode  13.1 tok/s
+    llama-q2_k minus tidal-4bit: -15.0 points [-25.0, -6.2]
+    llama-q4_k_m minus tidal-4bit: +2.5 points [-3.8, +10.0]
+    tidal-200mb minus tidal-4bit: +8.8 points [+1.2, +17.5]
+    tidal-2bit minus tidal-4bit: -17.5 points [-28.7, -6.2]
+
+retrieval
+  llama-q2_k              15/24   62.5%  [42.7, 78.8]  prefill   84.8 tok/s  decode  19.2 tok/s
+  llama-q4_k_m            22/24   91.7%  [74.2, 97.7]  prefill   78.7 tok/s  decode  17.0 tok/s
+  tidal-200mb             20/24   83.3%  [64.1, 93.3]  prefill   29.5 tok/s  decode  11.7 tok/s
+  tidal-2bit               9/24   37.5%  [21.2, 57.3]  prefill   29.9 tok/s  decode  12.6 tok/s
+  tidal-4bit              20/24   83.3%  [64.1, 93.3]  prefill   30.6 tok/s  decode  13.2 tok/s
+    llama-q2_k minus tidal-4bit: -20.8 points [-41.7, +0.0]
+    llama-q4_k_m minus tidal-4bit: +8.3 points [+0.0, +20.8]
+    tidal-200mb minus tidal-4bit: +0.0 points [+0.0, +0.0]
+    tidal-2bit minus tidal-4bit: -45.8 points [-70.8, -20.8]
+
+code
+  llama-q2_k              20/30   66.7%  [48.8, 80.8]  prefill   59.9 tok/s  decode  24.7 tok/s
+  llama-q4_k_m            29/30   96.7%  [83.3, 99.4]  prefill   58.4 tok/s  decode  20.9 tok/s
+  tidal-200mb             25/30   83.3%  [66.4, 92.7]  prefill   23.1 tok/s  decode  12.6 tok/s
+  tidal-2bit               9/30   30.0%  [16.7, 47.9]  prefill   45.8 tok/s  decode  19.5 tok/s
+  tidal-4bit              26/30   86.7%  [70.3, 94.7]  prefill   36.3 tok/s  decode  15.6 tok/s
+    llama-q2_k minus tidal-4bit: -20.0 points [-40.0, +0.0]
+    llama-q4_k_m minus tidal-4bit: +10.0 points [+0.0, +23.3]
+    tidal-200mb minus tidal-4bit: -3.3 points [-13.3, +6.7]
+    tidal-2bit minus tidal-4bit: -56.7 points [-73.3, -40.0]
