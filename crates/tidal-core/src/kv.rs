@@ -150,6 +150,20 @@ mod avx2 {
         ]
     }
 
+    /// Positions the packed keys and values are fetched ahead of use. One head's values are a few
+    /// cache lines in each position's record, a stride the hardware prefetcher does not follow:
+    /// at 450 tokens of context, fetching ahead halved attention time.
+    const AHEAD: usize = 8;
+
+    /// Fetch every cache line of `b`.
+    #[inline(always)]
+    fn ahead(b: &[u8]) {
+        for o in (0..b.len()).step_by(64).chain(b.len().checked_sub(1)) {
+            // SAFETY: SSE is part of x86-64, and `o` is inside `b`.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(b.as_ptr().add(o) as *const i8) }
+        }
+    }
+
     /// The attention of one head, as the portable loop in `attend_head` computes it. `k(t)` and
     /// `v(t)` give the head's packed key and value at position `t`: `q.len()` values each.
     /// The query and the running output are kept with even and odd elements apart, the order
@@ -182,6 +196,9 @@ mod avx2 {
             let m = (n - start).min(ATTENTION_TILE);
             let mut next = peak;
             for (i, score) in scores[..m].iter_mut().enumerate() {
+                if start + i + AHEAD < n {
+                    ahead(k(start + i + AHEAD));
+                }
                 let p = k(start + i);
                 let mut dot = _mm256_setzero_ps();
                 let mut base = 0f32;
@@ -221,6 +238,9 @@ mod avx2 {
             acc.iter_mut().chain(&mut mins).for_each(|x| *x *= old);
             for (i, &score) in scores[..m].iter().enumerate() {
                 let w = score * inverse;
+                if start + i + AHEAD < n {
+                    ahead(v(start + i + AHEAD));
+                }
                 let p = v(start + i);
                 for g in 0..groups {
                     let p = p.as_ptr().add(g * KQ_GROUP);

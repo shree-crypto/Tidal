@@ -829,8 +829,13 @@ as four already did, and the router (512 KB of f32 per layer on OLMoE) is read b
 | TinyMixtral | Decode | 110 | 133 |
 | | Decode, 4 agents | 215 | 260 |
 
-Prompt speed stays the same within noise: its passes are limited by arithmetic, not memory. The
-results are bit for bit the same as before.
+Prompt speed stays the same within noise: its passes are limited by arithmetic, not memory.
+
+Attention fetches keys and values ahead as well. With 768 to 1,024 tokens of context (`ppl --ctx
+1024 --prefix 768 --mode full`, OLMoE, median of three alternating rounds,
+[raw](results/ram-speed/fetch-ctx1024.txt)), decode went from 25.9 to 29.7 tok/s with the weights
+and to 34.9 with attention too. Perplexity is identical to the last digit: only the order of
+memory reads changes.
 
 ### Limits
 

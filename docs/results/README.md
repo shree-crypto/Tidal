@@ -29,7 +29,7 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `missed/` | Three techniques from the December 22 paper sweep, tried and dropped (`ppl.jsonl`, `ppl.sh`) |
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
 | `cpu-kernels/` | CPU kernel options (December 22); see [cpu-kernels/README.md](cpu-kernels/README.md) |
-| `ram-speed/` | In-RAM speed against llama.cpp (December 22): `ab-*.txt` alternating runs (`ab.sh`), `before-now.txt` (`rambench`), `llama-amx.txt`, `fetch-ahead.txt` (`rb-new` before, `rb-fetch` with prefetching), `memory-read.txt`, `quality.jsonl`, `capped.txt` (`capped.sh`) |
+| `ram-speed/` | In-RAM speed against llama.cpp (December 22): `ab-*.txt` alternating runs (`ab.sh`), `before-now.txt` (`rambench`), `llama-amx.txt`, `fetch-ctx1024.txt` (`fetch` prefetches weights, `fetch2` also attention), `fetch-ahead.txt` (`rb-new` before, `rb-fetch` with prefetching), `memory-read.txt`, `quality.jsonl`, `capped.txt` (`capped.sh`) |
 | `escalation/` | Selective escalation (December 22): raw `tidal tasks` output, per-token costs, scores |
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3
