@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Attention microbenchmark: one decode query over n cached positions (OLMoE shape: 16 heads,
-//! head_dim 128, no grouping), F32 and Q4 KV. Prints time per call and the peak heap that a call
+//! head_dim 128, no grouping), F32, Q4 and K8V4 KV. Prints time per call and the peak heap that a call
 //! allocates on top of the cache (score buffers and scratch), counted by a wrapping allocator.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
@@ -34,7 +34,7 @@ fn main() {
     };
     let q: Vec<f32> = (0..heads * hd).map(|_| rnd()).collect();
     let mut out = vec![0f32; heads * hd];
-    for mode in [KvMode::F32, KvMode::Q4] {
+    for mode in [KvMode::F32, KvMode::Q4, KvMode::K8V4] {
         for n in [4096usize, 32768] {
             let mut c = KvCache::new(mode, 1, kvd, hd);
             let (mut k, mut v) = (vec![0f32; kvd], vec![0f32; kvd]);

@@ -923,6 +923,46 @@ Attention fetches keys and values ahead as well. With 768 to 1,024 tokens of con
 and to 34.9 with attention too. Perplexity is identical to the last digit: only the order of
 memory reads changes.
 
+### Long prompts
+
+Every token of a prompt attends to all tokens before it. Tidal used to unpack the packed KV cache
+again for each of them; now up to 72 consecutive tokens share one unpacking and go over it as a
+matrix product. One prompt in one pass, everything in RAM, tok/s. OLMoE: medians of three
+alternating rounds ([raw](results/ram-speed/long-prompts.txt), `old` before, `new` now). Marco-Nano:
+two rounds, one for "Before" ([raw](results/ram-speed/kv-formats.txt)). llama.cpp runs Q4_K_M with
+`llama-bench`.
+
+| Model | Prompt | Before | Now | llama.cpp |
+|---|---:|---:|---:|---:|
+| OLMoE | 512 | 220 | 234 | 80 |
+| | 1,024 | 168 | 210 | 65 |
+| | 4,096 | 78 | 153 | 67 |
+| Marco-Nano-Instruct (Qwen3 mixture, 8B) | 256 | 222 | 252, 351 | 160 |
+| | 4,096 | 59 | 171, 185 | 100 |
+
+Writing is unchanged at these lengths: with one token at a time there is nothing to share.
+
+### 8-bit keys, 4-bit values
+
+The 4-bit KV cache broke Qwen3 mixtures. They normalise each head's keys, and a few key dimensions
+end up about 40 times larger than the rest: in Huihui-MoE-0.8B's first layer the largest `k_norm`
+weight is 96 and the median 2.3. Fifteen steps across that range leave nothing for the other
+dimensions. Keys now take 8 bits and values stay at 4 (`--kv k8v4`, the default). Perplexity with
+each format, 512 scored tokens on each of two WikiText-2 excerpts
+([raw](results/ram-speed/kv-formats.txt)):
+
+| Model | `q4` | `k8v4` | `f32` |
+|---|---:|---:|---:|
+| Marco-Nano-Instruct 8B, 4-bit | 246, 233 | 12.0, 13.6 | 11.8, 13.6 |
+| Huihui-MoE-0.8B, 4-bit | 411, 524 | 22.1, 30.1 | 22.1, 29.6 |
+| OLMoE, 2-bit | 10.13, 9.95 | 10.03, 9.77 | 9.98, 9.73 |
+
+It writes as fast as `q4` and up to 60% faster than `f32`. The cost is 40% more KV memory than
+`q4`: 57 KB per token instead of 41 KB on OLMoE, or 235 MB instead of 168 MB for 4,096 tokens
+(`f32`: 1,074 MB). Dividing keys by the `k_norm` weights before storing them in 4 bits (and
+multiplying queries by the same) recovered most of the loss but not all: 29.6 on Huihui-MoE, and
+OLMoE got 1.5% worse. Tables above this section used `q4`.
+
 ### Limits
 
 Decode cannot go faster than RAM delivers the weights it reads. Four threads read 35 to 50 GB/s
