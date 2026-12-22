@@ -163,6 +163,61 @@ names what it builds on. Measurements are in [RESULTS.md](RESULTS.md#six-techniq
   the rest share the cache. The floor is 2 or 4 bits per expert; a 3-bit floor would need the
   low plane split into two 1-bit planes and a new kernel, and is not built.
 
+## Weight repair overlays (`overlay.bin`, December 22)
+
+From section 4 of the Tidal lab's feature-gap audit (their pilot: sparse gate corrections on a
+174M Mixtral, Q2 perplexity 95.34 -> 94.13). An overlay holds small corrections that run only when
+an expert runs on its base plane, and are skipped when its refinement plane is in RAM, so it
+repairs exactly the cases the cache misses and never changes an exact 4-bit result. Measurements
+are in [RESULTS.md](RESULTS.md#weight-repair-overlays-december-22). In short: on base-plane runs a
+64 MB overlay lowers OLMoE perplexity 3%, but at the same RAM refinement planes (cache or floor) do
+as well or better, so nothing changes unless someone builds an `overlay.bin`.
+
+- **Format.** `TIDALOV1`, a format version, a JSON header, then 8-byte aligned sections (layout
+  in `overlay.rs`). The header binds the overlay to one pack: FNV-1a hashes of `tidal.json` and of
+  64 samples of `base.bin`, its length and the model shape. A repacked or different pack does not
+  match. It also records provenance: tool version, calibration file name, hash and token count,
+  creation time, and the method and parameters. Unknown sections are an error: an overlay is
+  applied whole or not at all.
+- **Loading (`--overlay auto|off|FILE`).** `auto` (default) uses `PACK/overlay.bin` if it exists
+  and matches; a mismatch warns and runs without it. A named file must match or the run stops.
+  `off` runs the plain pack, bit for bit the same as a pack without an overlay
+  (`tests/overlay.rs`). Overlays run on the CPU only; `--gpu on` with an overlay is refused.
+- **Sparse corrections (`tidal overlay --sparse-mb M --sparse-mats gate,up,down`).** For chosen
+  weights, the difference between the exact 4-bit weight and the base reconstruction, stored as an
+  f16 and a u32 index (6 bytes). A calibration pass runs the model exact over a text and sums, per
+  expert and input column, `gate^2 x input^2`. Weights are ranked by `delta^2 x` that sum across
+  every expert at once (activation-aware saliency as in AWQ; sparse full-precision weights as in
+  SpQR and SqueezeLLM). The closest offloading work is the low-rank compensation of Liu et al.
+  (arXiv 2512.17073), which stores 2-bit experts with low-rank error terms and fetches the terms
+  for the top-n routed experts. New here: the corrections are sparse, resident and used only for
+  base-plane runs of a nested 2+2-bit expert, bypassed on cache hits, and they compete with the
+  refinement cache for the same RAM. `--select magnitude` (rank by `delta^2` only) and `--select random` (same count per expert,
+  random positions) are the controls.
+- **Miss-trace weighting (`--miss-cache-mb C`).** From the lab's December 22 report: a Tidal-mode
+  decode over the calibration text with a `C` MB cache records, per expert, the share of its gate^2
+  mass that ran on the base plane; scores are multiplied by it, so corrections go to experts the
+  cache usually misses.
+- **Output gains (`--gain on`).** One least-squares scale per expert, `a = <y_base, y_exact> /
+  <y_base, y_base>` (gate^2-weighted), fitted after the corrections. Off by default: base-plane
+  noise makes the fitted scale shrink outputs (regression dilution; mean 0.98 on OLMoE) and
+  perplexity got worse, the same failure as PagedMoE's base tables above.
+
+Compared offline and not built: per-group constant offsets (remove 3-10% of the activation-weighted
+error at 10% of a matrix's base-plane bytes, against 10-19% for sparse corrections), per-expert
+low-rank residuals (about the same as sparse) and a low-rank input basis shared by the experts of
+a layer (slightly better than per-expert low-rank for gate, worse for down, never better than
+sparse). Vector quantisation of the residual was not tried. Gate-weight deletion was not built: at
+6 bytes per correction, setting a weight to its exact value is never worse than setting it to zero.
+
+Not built, plan only: **cross-model diagnosis and self-directed editing.** Use a second model (or
+the same model at exact 4-bit) to find where the base planes fail: run both on held-out prompts,
+rank (layer, expert, token) by the change in the next-token distribution, and turn the worst cases
+into candidate corrections drawn from a fixed, reversible menu (sparse corrections, a row's offset,
+skipping a refinement). Each candidate is accepted only if it improves a blinded held-out split it
+was not chosen on, and every accepted edit is written as an overlay section with its provenance, so
+the off switch and the pack binding above apply. No model writes weights directly.
+
 ## Tried and dropped from the December 22 paper sweep
 
 Measurements are in [RESULTS.md](RESULTS.md#three-techniques-from-the-december-22-paper-sweep-tried-dropped);

@@ -1,0 +1,8 @@
+('gate', 0, 0.05, 5, np.float64(0.064), 14, np.float64(0.086))
+('gate', 0, 0.1, 10, np.float64(0.091), 28, np.float64(0.116))
+('gate', 10, 0.05, 5, np.float64(0.133), 14, np.float64(0.145))
+('gate', 10, 0.1, 10, np.float64(0.163), 28, np.float64(0.183))
+('down', 0, 0.05, 5, np.float64(0.14), 7, np.float64(0.074))
+('down', 0, 0.1, 10, np.float64(0.181), 15, np.float64(0.106))
+('down', 10, 0.05, 5, np.float64(0.135), 7, np.float64(0.064))
+('down', 10, 0.1, 10, np.float64(0.178), 15, np.float64(0.093))

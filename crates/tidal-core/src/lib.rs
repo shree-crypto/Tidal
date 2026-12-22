@@ -18,6 +18,7 @@
 //! - [`dio`], [`store`]: unbuffered SSD reads and the refinement-plane cache ([`store::ExpertStore`]).
 //! - [`kv`]: the f32 or 4-bit KV cache and shared prompt-prefix blocks.
 //! - [`profile`]: per-expert base tables and error scores (`profile.bin`, from PagedMoE).
+//! - [`overlay`]: weight repair overlays (`overlay.bin`) applied to experts that run on base planes.
 //! - [`model`]: the forward pass and the per-token refinement policy ([`model::Model`]).
 //! - [`sched`]: several agents on one model, with KV spill and memory lending on pause.
 //! - `pjrt`, `hf3fs` (Linux, behind the `pjrt` and `hf3fs` features): accelerator plugins and the
@@ -39,6 +40,7 @@ pub mod gpu;
 pub mod hf3fs;
 pub mod kv;
 pub mod model;
+pub mod overlay;
 pub mod pack;
 #[cfg(all(feature = "pjrt", target_os = "linux"))]
 pub mod pjrt;

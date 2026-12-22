@@ -24,6 +24,12 @@
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
+//!   tidal overlay --pack DIR --calib FILE [--calib-tokens 8192] [--sparse-mb 8] [--sparse-mats gate]
+//!                [--gain on] [--select activation|magnitude|random] [--out DIR/overlay.bin]
+//!                [--miss-cache-mb M [--miss-tokens 2048] [run options]]  (weight corrections by how
+//!                often a Tidal-mode run with an M MB cache leaves each expert on its base plane)
+//!                (fit weight repairs for experts that run on their base plane; see overlay.rs)
+//!   tidal overlay-info --pack DIR [--overlay FILE]   (shape, provenance, sizes; checks the pack)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
 //!   tidal devices --gpu              (GPUs that --gpu on can use; builds with a GPU feature)
 //!   tidal version                    (also --version; which build this is)
@@ -48,6 +54,9 @@
 //!                              expert colder than every cached one)
 //!   --half-life H              mass: tokens (default 1024); freq: forward passes (default 16)
 //!   --prefetch-hot on|off      mass/freq policy: spend leftover budget on hot experts (default on)
+//!   --overlay auto|off|FILE    weight repairs for base-plane runs: auto uses DIR/overlay.bin if it
+//!                              exists and matches the pack (a mismatch warns and runs without);
+//!                              FILE must match; off runs the plain pack (default auto)
 //!   --kv q4|f32                KV cache format (default q4)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
@@ -70,7 +79,7 @@
 mod http;
 mod server;
 
-use tidal_core::{kv, model, pack, profile, quant, sched};
+use tidal_core::{kv, model, overlay, pack, profile, quant, sched};
 
 use anyhow::{bail, Context, Result};
 use kv::KvMode;
@@ -237,6 +246,33 @@ fn load_model(a: &Args) -> Result<Model> {
             }
         );
     }
+    match a.s("overlay", "auto").as_str() {
+        "off" => {}
+        "auto" => {
+            let p = dir.join(overlay::FILE);
+            if p.exists() {
+                match overlay::Overlay::load(&p, &dir, &m.cfg) {
+                    Ok(o) => m.overlay = Some(o),
+                    Err(e) => eprintln!("warning: {e:#}; running without the overlay"),
+                }
+            }
+        }
+        f => m.overlay = Some(overlay::Overlay::load(Path::new(f), &dir, &m.cfg)?),
+    }
+    if let Some(o) = &m.overlay {
+        let c = o.corrections();
+        eprintln!(
+            "overlay: {:.2} MB ({} gate, {} up, {} down corrections, gains {})",
+            o.bytes() as f64 / 1e6,
+            c[0],
+            c[1],
+            c[2],
+            if o.gain.is_some() { "on" } else { "off" }
+        );
+        if a.on("gpu", false) {
+            bail!("--overlay runs on the CPU only; use --overlay off with --gpu on");
+        }
+    }
     if a.on("gpu", false) {
         #[cfg(feature = "gpu-any")]
         {
@@ -324,6 +360,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         "profile" => cmd_profile(&a),
+        "overlay" => cmd_overlay(&a),
+        "overlay-info" => cmd_overlay_info(&a),
         "run" => cmd_run(&a),
         "ppl" => cmd_ppl(&a),
         "logits" => cmd_logits(&a),
@@ -466,6 +504,118 @@ fn cmd_profile(a: &Args) -> Result<()> {
     Ok(())
 }
 
+fn cmd_overlay(a: &Args) -> Result<()> {
+    let dir = PathBuf::from(a.req("pack")?);
+    let t0 = Instant::now();
+    let calib = a.req("calib")?;
+    let text = std::fs::read(&calib).with_context(|| format!("read {calib}"))?;
+    let tk = tokenizer(&dir)?;
+    let mut ids = encode(&tk, &String::from_utf8_lossy(&text))?;
+    ids.truncate(a.n("calib-tokens", 8192usize)?);
+    let mut mats = [false; 3];
+    for m in a.s("sparse-mats", "gate").split(',') {
+        match overlay::MATS.iter().position(|x| *x == m) {
+            Some(k) => mats[k] = true,
+            None => bail!("--sparse-mats {m}: use gate, up, down (comma-separated)"),
+        }
+    }
+    let select = match a.s("select", "activation").as_str() {
+        "activation" => overlay::Select::Activation,
+        "magnitude" => overlay::Select::Magnitude,
+        "random" => overlay::Select::Random,
+        o => bail!("--select {o}: use activation, magnitude or random"),
+    };
+    let opts = overlay::BuildOpts {
+        sparse_bytes: (a.n("sparse-mb", 8.0f64)? * 1e6) as usize,
+        mats,
+        gain: a.on("gain", true),
+        select,
+        ctx: a.n("ctx", 512usize)?,
+        seed: a.n("seed", 1u64)?,
+        miss_weight: None,
+    };
+    let mut opts = opts;
+    if let Some(mb) = a.get("miss-cache-mb") {
+        // trace which experts the cache misses in Tidal-mode decode at the cache size the overlay
+        // is for, with the run options given, and point the corrections at those experts
+        let mb: f64 = mb.parse().context("--miss-cache-mb")?;
+        let mut t = Model::load(&dir, (mb * 1e6) as usize, a.n("readers", 4usize)?, true)?;
+        let mut tids = ids.clone();
+        tids.truncate(a.n("miss-tokens", 2048usize)?);
+        let w = overlay::miss_trace(
+            &mut t,
+            &tids,
+            a.n("ctx", 512usize)?,
+            a.n("prefix", 256usize)?,
+            &run_opts(a)?,
+        );
+        let used: Vec<f32> = w.iter().copied().filter(|v| *v < 1.0).collect();
+        eprintln!(
+            "miss trace: mean base-plane share {:.3} over {} traced experts",
+            used.iter().sum::<f32>() / used.len().max(1) as f32,
+            used.len()
+        );
+        opts.miss_weight = Some(w);
+    }
+    // every refinement plane fits in the cache, so calibration reads each one once
+    let mut m = Model::load(
+        &dir,
+        a.n("cache-mb", 4096.0f64)? as usize * 1_000_000,
+        4,
+        true,
+    )?;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in &text {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    let prov = serde_json::json!({
+        "tool": format!("tidal {}", env!("CARGO_PKG_VERSION")),
+        "calib_file": Path::new(&calib).file_name().map(|f| f.to_string_lossy().to_string()),
+        "calib_fnv": format!("{h:016x}"),
+        "calib_tokens": ids.len(),
+        "created_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
+    });
+    let ov = overlay::build(&mut m, &dir, &ids, &opts, prov)?;
+    let out = a.get("out").map_or(dir.join(overlay::FILE), PathBuf::from);
+    std::fs::write(&out, ov.to_bytes()).with_context(|| format!("write {}", out.display()))?;
+    let g = ov.gain.as_deref().unwrap_or(&[]);
+    let (gmin, gmax) = g
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| {
+            (a.min(v), b.max(v))
+        });
+    println!(
+        "{}",
+        serde_json::json!({
+            "overlay": out.display().to_string(), "mb": ov.bytes() as f64 / 1e6,
+            "corrections": ov.corrections(), "gain_min": gmin, "gain_max": gmax,
+            "calib_tokens": ids.len(), "seconds": t0.elapsed().as_secs_f64(),
+        })
+    );
+    Ok(())
+}
+
+fn cmd_overlay_info(a: &Args) -> Result<()> {
+    let dir = PathBuf::from(a.req("pack")?);
+    let meta = pack::PackMeta::load(&dir)?;
+    let p = a
+        .get("overlay")
+        .map_or(dir.join(overlay::FILE), PathBuf::from);
+    let b = std::fs::read(&p).with_context(|| format!("read {}", p.display()))?;
+    let o = overlay::Overlay::from_bytes(&b, &meta.config)?;
+    let here = overlay::PackId::of(&dir)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "overlay": p.display().to_string(), "format_version": overlay::VERSION,
+            "mb": o.bytes() as f64 / 1e6, "corrections": o.corrections(),
+            "gains": o.gain.is_some(), "matches_pack": o.pack == here,
+            "pack": o.pack, "provenance": o.provenance,
+        }))?
+    );
+    Ok(())
+}
+
 fn cmd_ppl(a: &Args) -> Result<()> {
     let m = load_model(a)?;
     let opts = run_opts(a)?;
@@ -531,6 +681,8 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
         "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
         "forecast_slots": opts.forecast_slots,
+        "overlay_mb": m.overlay.as_ref().map_or(0.0, |o| o.bytes() as f64 / 1e6),
+        "patched_pct": 100.0 * st.patched.load(Relaxed) as f64 / st.all_uses.load(Relaxed).max(1) as f64,
     });
     println!("{}", res);
     Ok(())

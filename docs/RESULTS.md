@@ -468,6 +468,67 @@ part moves its weights at about 13–16 GB/s: for example q, k and v are 3 x 4 M
 with top-2 the experts are only a few ms of it. Fewer bytes per token help: Q4_K dense weights
 (0.28 GB instead of 0.50 GB, [round 3](#round-3-december-21-llamacpp-kernels-prefix-caching-searched-scales)) are the bigger lever.
 
+## Weight repair overlays (December 22)
+
+OLMoE-1B-7B, `--dense q4k --quant search` pack, this VM (4 threads). Overlays fitted on the first
+4,096 tokens of WikiText-2 train; perplexity on WikiText-2 test, context 512, prefix 256, 4-bit KV:
+the first 12,000 characters (1,280 scored tokens, as in the PagedMoE table) and, as a larger check,
+characters 12,000 to 80,000 (4,096 scored tokens). Raw: [results/overlay/](results/overlay/).
+"All three" splits the bytes evenly over gate, up and down.
+
+Base planes only (every expert runs on its base plane, so the overlay always applies; this is
+what it can do at best):
+
+| Overlay | 1,280 tokens | 4,096 tokens |
+|---|---:|---:|
+| none | 10.18 | 12.22 |
+| 8 MB gate, activation-ranked | 10.15 | |
+| 64 MB gate, activation-ranked | 10.11 | 12.06 |
+| 64 MB gate, ranked by weight error only | 10.16 | |
+| 64 MB gate, random positions (control) | 10.22 | 12.19 |
+| 64 MB down, activation-ranked | 10.09 | |
+| 16 MB all three | | 12.00 (-1.7%) |
+| 64 MB all three | 9.98 (-1.9%) | **11.83 (-3.1%)** |
+| gains only (4 KB) | 10.28 | |
+| 8 MB gate + gains | 10.06 | |
+
+Activation ranking is what makes the corrections work: by weight error alone they do almost
+nothing, at random positions nothing. Spreading the bytes over the three matrices beats putting them
+in one. Least-squares gains average 0.98 and make base runs worse on their own, so `--gain` is off
+by default (the 8 MB + gains row is one run and does not carry over to gains alone). Decode speed
+with a 64 MB overlay, base planes only, three alternating runs: 17.8 vs 17.8 tok/s (medians,
+[speed.txt](results/overlay/speed.txt)); the sparse gather costs nothing measurable.
+
+The same RAM spent on the overlay or on refinement planes (top-2, `--budget-mb 25` with SSD reads,
+`--budget-mb 0` without, as on battery or a hot drive):
+
+| RAM for refinements and repairs | SSD reads | Perplexity | Uses refined | Uses repaired |
+|---|---|---:|---:|---:|
+| 300 MB cache (2 runs) | on | **8.06, 8.03** | 45% | 0 |
+| 284 MB cache + 16 MB overlay (2 runs) | on | 8.07, 8.06 | 44% | 56% |
+| 236 MB cache + 64 MB overlay (2 runs) | on | 8.16, 8.22 | 40% | 60% |
+| 236 MB cache + 64 MB miss-weighted overlay (2 runs) | on | 8.14, 8.23 | 40% | 60% |
+| 300 MB cache, filled by prefill only | off | 9.13 | 19% | 0 |
+| 236 MB cache + 64 MB overlay | off | 9.18 | 16% | 84% |
+| 300 MB floor (gate mass x error) | off | 8.80 | 28% | 0 |
+| 284 MB floor + 16 MB overlay | off | **8.79** | 27% | 73% |
+| 236 MB floor + 64 MB overlay | off | 8.92 | 24% | 76% |
+
+At the same RAM the overlay does not beat refinement planes on OLMoE: 16 MB ties, 64 MB loses,
+with SSD reads and without. 64 MB of refinement planes is about 40 experts' low planes, which run
+exactly; 64 MB of corrections is about 3,500 weights per expert matrix out of two million. Aiming
+the corrections at the experts a 236 MB cache misses most (`--miss-cache-mb 236`, from the Tidal
+lab's December 22 report; the traced experts ran 57% of their gate mass on base planes) changed
+nothing measurable. The overlay is worth having only where RAM for planes is not the limit:
+a model whose low planes cannot be cached at all, or a fixed RAM floor that is already full.
+
+Offline, on 32 experts' gate, up and down matrices ([offline.py](results/overlay/offline.py),
+[shared.py](results/overlay/shared.py)), share of the activation-weighted base-plane error removed
+at a cost of 10% of the matrix's base-plane bytes: sparse corrections 10% (gate) to 19% (down),
+per-expert low-rank 9% to 20%, per-group offsets 3% to 10%, random sparse 0.5%. A low-rank input
+basis shared by 16 experts of a layer beats per-expert low-rank for gate (12% vs 9% in layer 0) and loses for
+down (11% vs 18%). None beats sparse corrections per byte, so none was built into the engine.
+
 ## Three techniques from the December 22 paper sweep (tried, dropped)
 
 A sweep of 2025-2026 papers for work Tidal had missed (gap list kept with the project's research
@@ -541,6 +602,7 @@ the SSD, sets the token rate.
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
   hardware. The GPU backend has run only on a software Vulkan driver (speed unknown on real
   GPUs). There is no NPU backend yet.
+- Weight repair overlays on a model whose low planes do not fit in RAM, and on task benchmarks.
 - Real laptop NVMe and Windows, including the power- and heat-aware budget's real readings.
 - A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
 - A task benchmark against the 88% quality bar, and energy per token.
