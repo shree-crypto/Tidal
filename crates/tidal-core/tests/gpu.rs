@@ -90,7 +90,7 @@ fn gpu_graph_matches_cpu() {
             std::fs::create_dir_all(&src).unwrap();
             let t = Tiny::new(fam);
             write_checkpoint(&src, &t, 7);
-            pack(&src, &out, DType::F32).unwrap();
+            pack(&src, &out, DType::GgQ8_0).unwrap(); // dense as real packs: ggml blocks
             let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
             let more: Vec<u32> = vec![5, 99, 200];
             for decode in [Precision::Full, Precision::Base] {
@@ -132,7 +132,10 @@ fn gpu_graph_matches_cpu() {
                 let same = (0..n)
                     .filter(|&i| argmax(&la[i * v..(i + 1) * v]) == argmax(&lb[i * v..(i + 1) * v]))
                     .count();
-                if d >= 0.05 || same + 1 < n {
+                // both sides quantise activations to 8 bits for the Q8_0 matmuls, each its own
+                // way, so the tolerance is wider than the experts-only test's; a wrong kernel
+                // shows up as 0.3 or more
+                if d >= 0.08 || same + 1 < n {
                     failed.push(format!(
                         "flash {fa} {fam:?} {decode:?}: differ by {d}, top-1 agreed on {same}/{n}"
                     ));

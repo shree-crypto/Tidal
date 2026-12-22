@@ -701,9 +701,7 @@ impl Model {
             let (d, rows, cols) = self.mat(name);
             let vector = rows == 1 || cols == 1;
             let (ty, data) = match d {
-                // norm vectors stay f32; f32 matrices go to the GPU as f16 like Tidal's own
-                // formats (suspected: ggml's cooperative-matrix f32 matmul gave wrong rows past
-                // the eighth token on a lavapipe that has cooperative matrices)
+                // norm vectors stay f32
                 Dense::F32(w) if vector => (
                     ty::F32,
                     Cow::Borrowed(unsafe {
@@ -719,14 +717,24 @@ impl Model {
                     },
                     Cow::Borrowed(w),
                 ),
-                // Tidal's own formats: f16 on the GPU
+                // Tidal's own formats and f32 matrices: ggml Q8_0 on the GPU, a kernel path real
+                // packs (Q4_K, Q6_K, Q8_0) use too (suspected: ggml's f16 and f32 matmuls with
+                // cooperative matrices gave wrong rows past the eighth token on CI's lavapipe)
                 _ => {
                     let (w, _, _) = self.dense_f32(name);
-                    let b: Vec<u8> = w
-                        .iter()
-                        .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
-                        .collect();
-                    (ty::F16, Cow::Owned(b))
+                    let q = if cols.is_multiple_of(32) {
+                        (
+                            ty::Q8_0,
+                            crate::ggml::quantize(crate::ggml::GgType::Q8_0, &w, rows, cols),
+                        )
+                    } else {
+                        let b: Vec<u8> = w
+                            .iter()
+                            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                            .collect();
+                        (ty::F16, b)
+                    };
+                    (q.0, Cow::Owned(q.1))
                 }
             };
             let vec1 = ty == ty::F32 && vector;
