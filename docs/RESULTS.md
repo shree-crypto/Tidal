@@ -1028,6 +1028,23 @@ share the dense weights and any expert they have in common, so their total can g
 with one DDR5-5600 module has a theoretical 44.8 GB/s, so OLMoE cannot pass about 60 tok/s there
 at exact 4-bit, one token at a time, in any engine.
 
+## Whole forward pass on the GPU (December 22)
+
+`--gpu-graph on` (one ggml graph per batch, see HARDWARE.md) against the CPU, OLMoE-1B-7B
+(`--dense q4k --quant search` pack), first 12,000 characters of WikiText-2, 512-token windows,
+last 256 tokens of 2 windows scored, exact 4-bit experts (`--mode full`), f32 KV on the CPU, f16 on
+the GPU:
+
+| Path | Perplexity | Top-1 |
+|---|---:|---:|
+| CPU | 7.746 | 58.0% |
+| GPU, whole forward pass (Mesa lavapipe) | 7.754 | 57.6% |
+
+In Tidal mode it generates the same kind of text and reached 80% of top-2 uses refined within 48
+tokens. lavapipe runs Vulkan on the CPU, so its speed (1.8 tok/s) says nothing about a GPU. Speed on
+the Radeon 820M is not measured; expected near llama.cpp's own Vulkan speed, since the graph and
+kernels are the same kind, but that is an estimate until the PC kit runs.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that

@@ -173,11 +173,19 @@ function Step-Gpu {
   Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0')) 'g4-tidal-25' | Out-Null
   Log 'GPU bench: 1 agent, Tidal, half the experts on the CPU at the same time (--gpu-share 0.5)'
   Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0','--gpu-share','0.5')) 'g5-tidal-25-share50' | Out-Null
+  Log 'GPU bench: whole forward pass on the GPU (--gpu-graph), 1 agent, exact 4-bit'
+  Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0','--gpu-graph','on','--gpu-ctx','2048')) 'g7-graph-full' | Out-Null
+  Log 'GPU bench: whole forward pass on the GPU, 1 agent, Tidal, cache 200 MB, SSD budget 25 MB/token'
+  Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0','--gpu-graph','on','--gpu-ctx','2048')) 'g8-graph-tidal-25' | Out-Null
   Log 'GPU bench: 4 agents at once, exact 4-bit in RAM, batching on'
   Run-Tidal ($c + @('--agents','4','--mode','full','--cache-mb','1700','--pause-every','0','--batch','on')) 'g6-agents4-batch-on' | Out-Null
   Log 'GPU check: perplexity, mode tidal, cache 300 MB (several minutes)'
   $out = Join-Path $Res 'ppl-gpu-tidal-300-25.json'
   & $Tidal ppl --pack $Pack --threads $Threads --text $Text --ctx 512 --prefix 256 --max-tokens 1536 --mode tidal --cache-mb 300 --budget-mb 25 --gpu on 2> "$out.err" | Set-Content $out
+  Log "  $(Get-Content $out -Raw)"
+  Log 'GPU check: perplexity with the whole forward pass on the GPU, mode tidal'
+  $out = Join-Path $Res 'ppl-gpu-graph-tidal-300-25.json'
+  & $Tidal ppl --pack $Pack --threads $Threads --text $Text --ctx 512 --prefix 256 --max-tokens 1536 --mode tidal --cache-mb 300 --budget-mb 25 --gpu-graph on --gpu-ctx 1024 2> "$out.err" | Set-Content $out
   Log "  $(Get-Content $out -Raw)"
   Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; if($j.run -like 'g*'){ Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, peak RAM {3} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.peak_ram_GB) } }
 }
