@@ -269,6 +269,14 @@ Measured with perf on the same VM (the profiles were not saved). In order of lik
 What was already brought in: int8 activations and the sign trick, 4-row kernels, VNNI, 4-bit dense
 weights, batched decoding. Gap at one agent went from about 2.4x to about 1.5x.
 
+December 22, each measured ([RESULTS.md](RESULTS.md#cpu-kernel-options-december-22)): item 4 is
+built (`matmul_dense_multi` quantises the input once and runs q, k and v in one parallel region;
+`TIDAL_NO_FUSED_QKV=1` turns it off), and single-token steps skip the parallel RMSNorm and the
+dense tile transpose (part of item 2). Item 1 was built and measured slower on this VM, at top-8
+and top-2, so it is not on main (branch `row-split-experiment`). Item 3 was not needed. The VM's
+decode step is bound by memory bandwidth, so the rest of the gap is mostly bytes per token, not
+scheduling. A persistent spin-barrier pool (the rest of item 2) is not built.
+
 ## What applies from vLLM on a CPU laptop
 
 vLLM is built for GPUs: PagedAttention kernels, CUDA graphs and FlashAttention do not apply on a

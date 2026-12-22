@@ -28,3 +28,4 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3
 perplexities 7.85 and 8.32, and the per-change rows of the optimization table.
+| `cpu-kernels/` | CPU kernel options (December 22); see [cpu-kernels/README.md](cpu-kernels/README.md) |
