@@ -668,7 +668,18 @@ fn drive(
         };
         out.error(503, msg);
     } else {
-        relay(out, rx, &cancel, &mut f);
+        let unregister = || {
+            if let Some(id) = &session {
+                sh.running.lock().unwrap().remove(id);
+            }
+        };
+        relay(out, rx, &cancel, &mut |out: &mut http::Out, ev| {
+            // before the last event goes out, so the client's next turn is never refused as busy
+            if !matches!(ev, Event::Delta { .. }) {
+                unregister();
+            }
+            f(out, ev)
+        });
     }
     if let Some(id) = &session {
         sh.running.lock().unwrap().remove(id);

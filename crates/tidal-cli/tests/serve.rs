@@ -469,8 +469,8 @@ fn sessions_park_on_ssd_and_resume_exactly() {
         Some(&chat_body(Some("a"), &m1, 8)),
     );
     assert_eq!(code, 200, "{r1}");
-    let h = health(p);
-    assert_eq!(h["sessions_parked"], 1);
+    // the slot parks right after the reply goes out
+    let h = wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
     assert!(
         h["kv_spill_bytes"].as_u64().unwrap() > 0,
         "the KV went to SSD: {h}"
@@ -500,9 +500,10 @@ fn sessions_park_on_ssd_and_resume_exactly() {
         cached >= 3 && cached < prompt,
         "cached {cached} of {prompt}"
     );
-    let h = health(p);
+    let h = wait_for(p, "parked again after turn 2", |h| {
+        h["sessions_parked"] == 1 && h["slots_busy"] == 0
+    });
     assert_eq!(h["sessions_resumed"], 1);
-    assert_eq!(h["sessions_parked"], 1, "parked again after turn 2");
     assert!(h["kv_restore_bytes"].as_u64().unwrap() > 0, "{h}");
     // the same turn from scratch gives the same reply: the restored KV is exact
     let (_, cold) = call(
@@ -554,9 +555,8 @@ fn a_retry_after_a_dropped_connection_runs_the_job_once() {
         *actions.entry(rid).or_default() += 1;
     }
     assert_eq!(actions.len(), 1, "one reply, so one tool action");
-    let h = health(p);
+    let h = wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
     assert_eq!(h["completed"], 1, "the engine ran the job once: {h}");
-    assert_eq!(h["sessions_parked"], 1);
     // the same key on another request is refused
     let other = chat_body(
         Some("agent"),
@@ -619,7 +619,7 @@ fn cancel_delete_evict_and_busy_sessions() {
     let short =
         |id: &str| json!({"prompt": "w4 w5", "n_predict": 3, "ignore_eos": true, "session_id": id});
     call(p, "POST", "/completion", Some(&short("d")));
-    assert_eq!(health(p)["sessions_parked"], 1);
+    wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
     assert_eq!(call(p, "DELETE", "/v1/sessions/d", None).0, 200);
     let h = health(p);
     assert_eq!(h["sessions_parked"], 0);
@@ -627,6 +627,7 @@ fn cancel_delete_evict_and_busy_sessions() {
     assert_eq!(call(p, "DELETE", "/v1/sessions/d", None).0, 404);
     // with one slot, a new request takes a parked session's slot
     let (_, e1) = call(p, "POST", "/completion", Some(&short("e")));
+    wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
     call(
         p,
         "POST",
