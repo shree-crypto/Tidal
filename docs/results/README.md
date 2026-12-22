@@ -25,6 +25,7 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `six_power.jsonl` | Power- and heat-aware budget with faked readings |
 | `six_recheck.jsonl` | Six techniques: priority, forecast and restore rechecked on the PagedMoE defaults |
 | `cross-field/` | Rate control and the other cross-field techniques (December 22); see [cross-field/README.md](cross-field/README.md) |
+| `missed/` | Three techniques from the December 22 paper sweep, tried and dropped (`ppl.jsonl`, `ppl.sh`) |
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3

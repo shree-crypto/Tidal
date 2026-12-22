@@ -71,9 +71,21 @@ higher perplexity, and gives **18% lower perplexity than Q2_K** at about 70% of 
 (23.9 vs 16.1 tok/s for one agent; 37.8 vs 27.3 tok/s total for 4 batched agents). If your model
 fits, use llama.cpp. [docs/DESIGN.md](docs/DESIGN.md) explains where the gap comes from.
 
+## Download
+
+[Latest build](https://github.com/shree-crypto/Tidal/releases/tag/latest-build): Windows and Linux
+programs built by GitHub from every change to `main`, so you don't need Rust or a compiler.
+
+- `tidal-pc-kit-windows.zip`: `tidal.exe` with the [PC kit](tools/laptop-kit), a one-command benchmark.
+- `tidal-windows-x86_64.exe`, `tidal-linux-x86_64`: only the program. On Linux, run `chmod +x` on it
+  and install `libvulkan1`.
+
+`tidal --version` tells builds apart: `0.1.0-dev.80+1a2b3c4` is the 80th commit on `main`, `1a2b3c4`,
+on the way to 0.1.0. The programs are unsigned, so Windows may warn before running them.
+
 ## Quick start
 
-You need:
+To build it yourself, you need:
 
 - Rust 1.89 or newer ([rustup](https://rustup.rs)).
 - A C compiler, because the vendored ggml kernels are compiled at build time: gcc or clang on
@@ -125,8 +137,9 @@ TIDAL_NO_SIMD=1 cargo test --release --workspace   # same tests on the portable 
 cargo doc --no-deps -p tidal-core --open   # API docs for the library
 ```
 
-- **Linux and Windows (MSVC):** CI builds and tests both on every push. The release binaries are
-  built the same way. Nobody has measured Tidal on a Windows machine yet.
+- **Linux and Windows (MSVC):** CI builds and tests both on every push. The downloads
+  are built the same way, and tidal.exe is started on a clean Windows machine before it is
+  published. Nobody has measured Tidal on a Windows machine yet.
 - **Windows from Linux:** `.cargo/config.toml` sets the MinGW linker, so
   `cargo build --release --target x86_64-pc-windows-gnu` works once `x86_64-w64-mingw32-gcc` and
   that Rust target are installed.

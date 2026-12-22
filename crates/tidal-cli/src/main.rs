@@ -26,6 +26,7 @@
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
 //!   tidal devices --gpu              (GPUs that --gpu on can use; builds with a GPU feature)
+//!   tidal version                    (also --version; which build this is)
 //!
 //! run options:
 //!   --mode tidal|base|full     decode precision (default tidal)
@@ -336,6 +337,13 @@ fn main() -> Result<()> {
         "devices" => cmd_devices(&a),
         "power" => cmd_power(&a),
         "serve" => server::cmd_serve(&a),
+        "version" | "-V" | "--version" => {
+            // release.yml sets TIDAL_VERSION for the programs GitHub builds
+            let v = option_env!("TIDAL_VERSION")
+                .unwrap_or(concat!(env!("CARGO_PKG_VERSION"), " (built from source)"));
+            println!("tidal {v}");
+            Ok(())
+        }
         "help" | "-h" | "--help" => {
             println!("{}", usage());
             Ok(())
