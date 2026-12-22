@@ -1,0 +1,12 @@
+rb-new olmoe prompt 187.5 best;decode 35.6 best;prompt x4 221.7;decode x4 66.9;
+rb-new tiny prompt 683.5 best;decode 116.8 best;prompt x4 829.3;decode x4 225.8;
+rb-fetch olmoe prompt 207.4 best;decode 45.0 best;prompt x4 222.3;decode x4 80.8;
+rb-fetch tiny prompt 723.7 best;decode 131.5 best;prompt x4 815.2;decode x4 250.0;
+rb-new olmoe prompt 203.5 best;decode 34.6 best;prompt x4 214.5;decode x4 62.3;
+rb-new tiny prompt 761.5 best;decode 109.5 best;prompt x4 873.8;decode x4 214.7;
+rb-fetch olmoe prompt 201.1 best;decode 40.6 best;prompt x4 204.0;decode x4 74.9;
+rb-fetch tiny prompt 737.9 best;decode 138.4 best;prompt x4 846.8;decode x4 266.5;
+rb-new olmoe prompt 200.1 best;decode 37.3 best;prompt x4 238.2;decode x4 63.8;
+rb-new tiny prompt 701.7 best;decode 105.5 best;prompt x4 719.8;decode x4 207.3;
+rb-fetch olmoe prompt 196.9 best;decode 45.1 best;prompt x4 239.7;decode x4 84.6;
+rb-fetch tiny prompt 751.2 best;decode 132.9 best;prompt x4 857.5;decode x4 259.6;

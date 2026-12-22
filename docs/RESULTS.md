@@ -815,12 +815,29 @@ layer for them (`--wait-us`). Uncapped, 1,024 scored tokens, two runs each:
 Tried and dropped: predicting two or three layers ahead (+3 to +6 points refined at `--wait-us 0`),
 eight reader threads, and three compute threads.
 
+### Fetching weights ahead
+
+The kernels now ask for weights 1 KB before they use them, two or three vectors share one unpacking
+as four already did, and the router (512 KB of f32 per layer on OLMoE) is read by all threads.
+`rambench PACK 4 64 64 3`, three alternating rounds, medians, tok/s
+([raw](results/ram-speed/fetch-ahead.txt)):
+
+| Model | Work | Before | Now |
+|---|---|---:|---:|
+| OLMoE | Decode | 35.6 | 45.0 |
+| | Decode, 4 agents | 63.8 | 80.8 |
+| TinyMixtral | Decode | 110 | 133 |
+| | Decode, 4 agents | 215 | 260 |
+
+Prompt speed stays the same within noise: its passes are limited by arithmetic, not memory. The
+results are bit for bit the same as before.
+
 ### Limits
 
 Decode cannot go faster than RAM delivers the weights it reads. Four threads read 35 to 50 GB/s
 here (three runs, [raw](results/ram-speed/memory-read.txt)). An exact 4-bit OLMoE token reads
-about 0.75 GB, so the ceiling is roughly 47 to 67 tok/s, and Tidal is at 36. TinyMixtral reads about
-0.24 GB, a ceiling of roughly 150 to 210 tok/s, and Tidal is at 121. Several agents in one pass
+about 0.75 GB, so the ceiling is roughly 47 to 67 tok/s, and Tidal is at 45. TinyMixtral reads about
+0.24 GB, a ceiling of roughly 150 to 210 tok/s, and Tidal is at 133. Several agents in one pass
 share the dense weights and any expert they have in common, so their total can go higher. A laptop
 with one DDR5-5600 module has a theoretical 44.8 GB/s, so OLMoE cannot pass about 60 tok/s there
 at exact 4-bit, one token at a time, in any engine.

@@ -300,8 +300,9 @@ evicted), then the KV is read back.
   10 GB/s) and nothing takes more RAM. The pack on disk does not change. Dense Q4_K and Q6_K
   matrices are interleaved once at load, with the same weights (+3% and +1% bytes).
 * The panel kernels use AVX-512 VNNI (Zen 4 and later, Ice Lake and later servers), AVX-VNNI or
-  AVX2, whichever is best on the CPU. With several tokens per expert, four tokens share one
-  unpacking of the codes. `TIDAL_NO_AVX512=1` and `TIDAL_NO_VNNI=1` pick a lesser set;
+  AVX2, whichever is best on the CPU. With several tokens per expert, up to four tokens share one
+  unpacking of the codes. Weights are prefetched 1 KB ahead, because the hardware prefetcher stops
+  at every 4 KB page. `TIDAL_NO_AVX512=1` and `TIDAL_NO_VNNI=1` pick a lesser set;
   `TIDAL_NO_PANELS=1` goes back to the row kernels below.
 * CPUs without AVX2, the GPU backends and `--dense bf16|q8|q4` matrices use the row layout: 4 rows
   per pass, F16C for scales, `vpdpbusd` or `maddubs`, and a portable fallback (`TIDAL_NO_SIMD=1`).
