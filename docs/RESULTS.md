@@ -467,6 +467,43 @@ part moves its weights at about 13–16 GB/s: for example q, k and v are 3 x 4 M
 192 MB per token, in 12 ms. Splitting rows over threads cannot help a bandwidth-bound step, and
 with top-2 the experts are only a few ms of it. Fewer bytes per token help: Q4_K dense weights
 (0.28 GB instead of 0.50 GB, [round 3](#round-3-december-21-llamacpp-kernels-prefix-caching-searched-scales)) are the bigger lever.
+## Selective escalation (December 22)
+
+Same VM, OLMoE with Q8 dense weights, 160 mock tool-call tasks (`tools/tasks/tool_calls.jsonl`:
+book a table, send money, set a reminder, convert currency; half with a distractor value, some
+needing one step of arithmetic), 8-shot prompt, greedy, every run deterministic
+([raw](results/escalation/)). "Wrong calls sent" are answers that would reach the tool and are
+wrong; abstentions send nothing. "4-bit on SSD" models each policy's time from its token counts
+and per-token times measured with refinement planes streaming from the SSD (200 MB cache: 2-bit
+decode 75 ms/token, 4-bit 182 ms/token; prefill 37 and 53 ms/token); "in RAM" is the measured
+time with every plane in RAM, where 4-bit costs about what 2-bit does.
+
+| Policy | Correct | Wrong calls sent | Abstain | Time, 4-bit on SSD | Time, in RAM |
+|---|---:|---:|---:|---:|---:|
+| always 2-bit | 95 | 65 | 0 | 452 s | 477 s |
+| always 4-bit | 128 | 32 | 0 | 980 s | 496 s |
+| 2-bit, abstain on a failed check | 95 | 19 | 46 | 452 s | 477 s |
+| rules: failed check, regenerate at 4-bit | 129 | 23 | 8 | 756 s | 628 s |
+| **selective** | **129** | **23** | **8** | **628 s** | 593 s |
+| random escalation at selective's time, with checks (mean of 1,000 draws) | 100.7 | 18.3 | 41.0 | 626 s | 592 s |
+| per-step on uncertainty, T = 0.9 (Precision on Demand), with checks | 109 | 21 | 30 | 515 s | 507 s |
+| per-step on uncertainty, T = 0.5, with checks | 94 | 18 | 48 | 459 s | 475 s |
+
+- The checks caught 46 of the 65 wrong 2-bit calls. The 19 they miss are values that are in the
+  request but wrong: "in 2 hours" sent as 2 minutes, or the distractor amount.
+- Selective escalation matches always-4-bit on correct calls (129 vs 128, paired bootstrap 95%
+  interval of the difference -7 to +9) and sends 9 fewer wrong calls (interval -19 to 0), for 64%
+  of always-4-bit's time when 4-bit planes come from the SSD. Against rules escalation it gives
+  the same answers 17% faster, because the teacher-forced pass is a batched read and the agreeing
+  prefix is not decoded again. The "can it change" gate abstained without regenerating on only 1
+  of 46 escalations here; 4-bit nearly always disagreed somewhere before the failing field ends.
+- Random escalation with the same time and the same checks gets 101 correct: what to escalate
+  matters more than how much.
+- With every plane in RAM, always-4-bit is the best policy (128 correct in 496 s): escalation pays
+  only where 4-bit costs more, which is Tidal's case on a laptop. Escalation added 4 wrong calls
+  that pass the checks (19 at 2-bit with checks, 23 after).
+- Energy is not measured: this VM has no power counters. The PC kit's `-Step tasks` reads the
+  laptop battery before and after 40 tasks.
 
 ## Three techniques from the December 22 paper sweep (tried, dropped)
 

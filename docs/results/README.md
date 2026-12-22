@@ -27,7 +27,8 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `six_recheck.jsonl` | Six techniques: priority, forecast and restore rechecked on the PagedMoE defaults |
 | `missed/` | Three techniques from the December 22 paper sweep, tried and dropped (`ppl.jsonl`, `ppl.sh`) |
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
+| `cpu-kernels/` | CPU kernel options (December 22); see [cpu-kernels/README.md](cpu-kernels/README.md) |
+| `escalation/` | Selective escalation (December 22): raw `tidal tasks` output, per-token costs, scores |
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3
 perplexities 7.85 and 8.32, and the per-change rows of the optimization table.
-| `cpu-kernels/` | CPU kernel options (December 22); see [cpu-kernels/README.md](cpu-kernels/README.md) |

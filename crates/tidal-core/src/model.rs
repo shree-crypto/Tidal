@@ -174,7 +174,9 @@ impl ModelStats {
     }
 }
 
-/// One conversation: its KV cache and the tokens it has seen.
+/// One conversation: its KV cache and the tokens it has seen. Cloning copies its private KV and
+/// shares its prefix blocks (a cheap snapshot to branch from).
+#[derive(Clone)]
 pub struct Session {
     /// KV cache of this session.
     pub kv: KvCache,

@@ -121,6 +121,8 @@ Other commands:
 | `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
 | `tidal serve` | local HTTP server: llama.cpp-style `/completion` and OpenAI-style `/v1/chat/completions`, streaming; see [docs/SERVER.md](docs/SERVER.md) |
 | `tidal ppl` | perplexity on a text file through the real decode path |
+| `tidal tasks` | tool-call tasks: 2-bit, 4-bit and selective escalation on failed checks (`tools/tasks/score.py` scores them) |
+| `tidal gen` | greedy completions of a prompt file with timings, for task benchmarks |
 | `tidal logits` | dump logits for parity checks |
 | `tidal info`, `tidal devices` | pack details, accelerator plugins |
 | `tidal help` | every option |

@@ -22,6 +22,11 @@
 //!                [--chat-template FILE] [--alias NAME]
 //!                local HTTP server: GET /health, POST /completion (llama.cpp format),
 //!                POST /v1/chat/completions, GET /v1/models (OpenAI format); see docs/SERVER.md
+//!   tidal tasks  --pack DIR --tasks FILE.jsonl --prompt-file FILE --out FILE.jsonl [--max-tokens 64]
+//!                [--pod 0.5,0.8] [--limit N]  (tool-call tasks: 2-bit, 4-bit, selective escalation and
+//!                per-step escalation on uncertainty; score with tools/tasks/score.py)
+//!   tidal gen    --pack DIR --prompts FILE.jsonl --out FILE.jsonl [--prefix-cache on] [run options]
+//!                (greedy completions of {id, prompt, max_tokens, stop} lines, with timings)
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
@@ -72,6 +77,8 @@ mod http;
 mod server;
 
 use tidal_core::{kv, model, pack, profile, quant, sched};
+
+mod tasks;
 
 use anyhow::{bail, Context, Result};
 use kv::KvMode;
@@ -330,6 +337,8 @@ fn main() -> Result<()> {
         "ppl" => cmd_ppl(&a),
         "logits" => cmd_logits(&a),
         "bench" => cmd_bench(&a),
+        "tasks" => cmd_tasks(&a),
+        "gen" => cmd_gen(&a),
         "devices" => cmd_devices(&a),
         "power" => cmd_power(&a),
         "serve" => server::cmd_serve(&a),
@@ -360,6 +369,58 @@ fn usage() -> String {
         .map(|l| l.trim_start_matches("//!"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn cmd_tasks(a: &Args) -> Result<()> {
+    let m = load_model(a)?;
+    let tk = tokenizer(Path::new(&a.req("pack")?))?;
+    let prompt = std::fs::read_to_string(a.req("prompt-file")?)?;
+    let mut tasks: Vec<serde_json::Value> = std::fs::read_to_string(a.req("tasks")?)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    tasks.truncate(a.n("limit", usize::MAX)?);
+    let taus: Vec<f32> = match a.get("pod") {
+        Some(s) if !s.is_empty() => s
+            .split(',')
+            .map(|x| x.trim().parse())
+            .collect::<Result<_, _>>()?,
+        _ => Vec::new(),
+    };
+    let r = tasks::Runner {
+        m: &m,
+        tk: &tk,
+        kv: kv_mode(a)?,
+        max_tokens: a.n("max-tokens", 64usize)?,
+        base: run_opts(a)?,
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
+    tasks::run(&r, &prompt, &tasks, &taus, &mut out)
+}
+
+fn cmd_gen(a: &Args) -> Result<()> {
+    let mut m = load_model(a)?;
+    let kv = kv_mode(a)?;
+    if a.on("prefix-cache", true) {
+        m.enable_prefix_cache(kv, a.n("prefix-blocks", 4096usize)?);
+    }
+    let tk = tokenizer(Path::new(&a.req("pack")?))?;
+    let opts = run_opts(a)?;
+    let prompts: Vec<serde_json::Value> = std::fs::read_to_string(a.req("prompts")?)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let r = tasks::Runner {
+        m: &m,
+        tk: &tk,
+        kv,
+        max_tokens: 64,
+        base: opts,
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
+    tasks::gen(&r, &prompts, &mut out)
 }
 
 fn cmd_run(a: &Args) -> Result<()> {

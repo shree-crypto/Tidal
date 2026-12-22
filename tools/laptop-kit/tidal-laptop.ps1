@@ -6,15 +6,16 @@ the results folder.
 
 Run in PowerShell from the folder holding this file and tidal.exe:
   powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all
-Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | power | summary | all
+Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | power | tasks | summary | all
   all = check, setup, pack, bench, gpu, llama, summary
   gpu = the same benches with experts on the GPU (llama.cpp's Vulkan code, and Tidal's wgpu shaders once; release tidal.exe has both)   (quality is slower; run it after)
   glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
+  tasks = optional: tool-call tasks for selective escalation, then 40 of them on battery for energy
 Disk: about 25 GB free (14 GB checkpoint, 3.7 GB pack, 6.6 GB GGUF files, 0.2 GB llama.cpp),
 plus 11 GB for the optional glimmer step.
 #>
 param(
-  [ValidateSet('check','setup','pack','bench','gpu','quality','llama','glimmer','power','summary','all')][string]$Step = 'all',
+  [ValidateSet('check','setup','pack','bench','gpu','quality','llama','glimmer','power','tasks','summary','all')][string]$Step = 'all',
   [string]$Work = "$env:USERPROFILE\tidal-kit",
   [int]$Threads = 4,
   [int]$Tokens = 64
@@ -240,10 +241,35 @@ function Step-Glimmer {
   Step-Summary
 }
 
+# Selective escalation on mock tool-call tasks (tool_calls.jsonl and tool_prompt.txt from the
+# repository's tools/tasks, next to this script). Refinement planes stream from the SSD (200 MB
+# cache), so 4-bit costs what it costs on a laptop. Then 40 tasks on battery: the battery's
+# remaining energy before and after gives the average power, for joules per correct task.
+function Battery-mWh {
+  $b = Get-CimInstance -Namespace root\wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue | Select-Object -First 1
+  if($b){ [int64]$b.RemainingCapacity } else { $null }
+}
+function Step-Tasks {
+  $tasks = Join-Path $Here 'tool_calls.jsonl'; $prompt = Join-Path $Here 'tool_prompt.txt'
+  if(!(Test-Path $tasks) -or !(Test-Path $prompt)){ Log 'tasks: tool_calls.jsonl and tool_prompt.txt not next to the script, skipped'; return }
+  $c = @('tasks','--pack',$Pack,'--threads',"$Threads",'--tasks',$tasks,'--prompt-file',$prompt,'--cache-mb','200','--pod','0.5,0.9')
+  Log 'Tasks: 160 tool calls at 2-bit, 4-bit, selective escalation and per-step escalation, charger on (about an hour)'
+  & $Tidal @c --out (Join-Path $Res 'tasks-charger.jsonl') 2> (Join-Path $Res 'tasks-charger.err')
+  if($null -eq (Battery-mWh)){ Log 'tasks: no battery reading on this PC, energy skipped'; return }
+  Read-Host 'Unplug the charger now, then press Enter'
+  $e0 = Battery-mWh; $t0 = Get-Date
+  & $Tidal @c --limit 40 --out (Join-Path $Res 'tasks-battery.jsonl') 2> (Join-Path $Res 'tasks-battery.err')
+  $e1 = Battery-mWh; $t1 = Get-Date
+  $s = ($t1 - $t0).TotalSeconds
+  $j = @{ mWh_before = $e0; mWh_after = $e1; seconds = $s; avg_watts = (($e0 - $e1) * 3.6 / $s) } | ConvertTo-Json -Compress
+  $j | Set-Content (Join-Path $Res 'tasks-energy.json'); Log "  battery: $j"
+  Log 'Plug the charger back in.'
+}
+
 function Step-Summary {
   $out = Join-Path $Res 'tidal-results.txt'
   "Tidal laptop kit results $(Get-Date -Format s)" | Set-Content $out
-  foreach($f in 'hardware.json','gpu-devices.txt','tidal.jsonl','power-charger.json','power-battery.json','power-after.json'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
+  foreach($f in 'hardware.json','gpu-devices.txt','tidal.jsonl','power-charger.json','power-battery.json','power-after.json','tasks-energy.json','tasks-charger.jsonl','tasks-battery.jsonl'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
   foreach($f in Get-ChildItem $Res -Filter 'ppl-*.json'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
   foreach($f in Get-ChildItem $Res -Filter 'llama-bench-*.csv'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
   foreach($f in Get-ChildItem $Res -Filter 'llama-batched-*.txt'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Select-String '^\|' | ForEach-Object { $_.Line } | Add-Content $out }
@@ -255,6 +281,6 @@ function Step-Summary {
 switch($Step){
   'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench } 'gpu' { Step-Gpu; Step-Summary }
   'quality' { Step-Quality; Step-Summary } 'llama' { Step-Llama } 'summary' { Step-Summary }
-  'glimmer' { Step-Glimmer } 'power' { Step-Power; Step-Summary }
+  'glimmer' { Step-Glimmer } 'power' { Step-Power; Step-Summary } 'tasks' { Step-Tasks; Step-Summary }
   'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Gpu; Step-Llama; Step-Summary }
 }
