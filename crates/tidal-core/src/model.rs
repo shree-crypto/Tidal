@@ -742,8 +742,10 @@ impl Model {
             plan.push((e, uses, low));
         }
         if blocking {
-            // ready experts first, so the first threads compute while the rest load
-            plan.sort_by_key(|p| self.store.state(l, p.0) != 2);
+            // ready experts first, so the first threads compute while the rest load. Each key is
+            // read once: reads finish during the sort, and a key that changes mid-sort breaks
+            // the total order (the standard library then panics)
+            plan.sort_by_cached_key(|p| self.store.state(l, p.0) != 2);
         }
 
         // decode counters for blocking modes, once the planes are known
