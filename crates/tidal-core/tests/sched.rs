@@ -168,7 +168,10 @@ fn used_kv_accounting_gives_the_cache_unused_kv_and_applies_backpressure() {
     e.rebalance();
     let grown = e.cache_capacity();
     assert!(grown < empty, "the cache shrinks as a session grows");
-    assert_eq!(e.model.store.capacity() / e.model.store.low_rec, grown / e.model.store.low_rec);
+    assert_eq!(
+        e.model.store.capacity() / e.model.store.low_rec,
+        grown / e.model.store.low_rec
+    );
     // agent 0's KV is charged in whole pages: bytes() is exactly what is charged without headroom
     let held = e.agents[0].sess.kv.bytes();
     assert_eq!(held, e.agents[0].sess.kv.bytes_with(0));
