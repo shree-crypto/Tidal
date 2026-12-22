@@ -8,10 +8,8 @@
 //! parsed from the two common formats (Hermes/Qwen `<tool_call>{...}</tool_call>` and Mistral
 //! `[TOOL_CALLS] [...]`) into OpenAI `tool_calls`.
 
-use super::{
-    check_len, gen_params, new_job, num, parse_body, relay, submit, Event, Shared, Summary,
-};
-use crate::http::{self, Request};
+use super::{check_len, drive, gen_params, new_job, num, parse_body, Event, Shared, Summary};
+use crate::http::{self, Out, Request};
 use anyhow::{Context, Result};
 use minijinja::{Environment, Error, ErrorKind};
 use serde_json::{json, Map, Value};
@@ -392,6 +390,7 @@ fn usage(sm: &Summary) -> Value {
         "prompt_tokens": sm.prompt_tokens,
         "completion_tokens": sm.completion_tokens,
         "total_tokens": sm.prompt_tokens + sm.completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": sm.cached_tokens},
     })
 }
 
@@ -407,16 +406,16 @@ pub fn models(s: &TcpStream, sh: &Shared) -> std::io::Result<()> {
 }
 
 /// `POST /v1/chat/completions`
-pub fn chat(s: &TcpStream, sh: &Shared, req: &Request) -> std::io::Result<()> {
-    let Some(b) = parse_body(s, req) else {
-        return Ok(());
+pub fn chat(out: &mut Out, sh: &Shared, req: &Request) {
+    let Some(b) = parse_body(out, req) else {
+        return;
     };
     let Some(tpl) = &sh.chat else {
-        return http::error(
-            s,
+        out.error(
             400,
             "this pack has no chat template; start the server with --chat-template FILE",
         );
+        return;
     };
     let tools = b
         .get("tools")
@@ -447,16 +446,16 @@ pub fn chat(s: &TcpStream, sh: &Shared, req: &Request) -> std::io::Result<()> {
     })();
     let p = match built {
         Ok(p) => p,
-        Err(m) => return http::error(s, 400, &m),
+        Err(m) => {
+            out.error(400, &m);
+            return;
+        }
     };
     let stream = b.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let include_usage = b
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let Some((rx, cancel)) = submit(s, sh, p) else {
-        return Ok(());
-    };
     let id = fresh_id("chatcmpl-");
     let created = now_s();
     let model = sh.model_name.clone();
@@ -469,111 +468,93 @@ pub fn chat(s: &TcpStream, sh: &Shared, req: &Request) -> std::io::Result<()> {
     };
     let mut started = false;
     let mut gate = Gate::default();
-    relay(s, rx, &cancel, |ev| {
-        let r = match ev {
-            Event::Error { code, msg } => http::error(s, code, &msg),
-            Event::Done(sm) if !stream => {
-                let (content, calls) = if tools.is_some() {
-                    parse_tool_calls(&sm.text)
-                } else {
-                    (sm.text.clone(), vec![])
-                };
-                let mut msg = json!({"role": "assistant", "content": content});
-                if !calls.is_empty() {
-                    if content.is_empty() {
-                        msg["content"] = Value::Null;
-                    }
-                    msg["tool_calls"] = calls.clone().into();
+    drive(out, sh, p, |out, ev| match ev {
+        Event::Error { code, msg } => out.error(code, &msg),
+        Event::Done(sm) if !stream => {
+            let (content, calls) = if tools.is_some() {
+                parse_tool_calls(&sm.text)
+            } else {
+                (sm.text.clone(), vec![])
+            };
+            let mut msg = json!({"role": "assistant", "content": content});
+            if !calls.is_empty() {
+                if content.is_empty() {
+                    msg["content"] = Value::Null;
                 }
-                http::json(
-                    s,
-                    200,
-                    &json!({
-                        "id": id, "object": "chat.completion", "created": created,
-                        "model": model,
-                        "choices": [{"index": 0, "message": msg,
-                                     "finish_reason": finish_reason(&sm, !calls.is_empty())}],
-                        "usage": usage(&sm),
-                        "tidal_finish": sm.finish,
-                    }),
-                )
+                msg["tool_calls"] = calls.clone().into();
             }
-            _ if !stream => Ok(()),
-            ev => {
-                let head = if started {
-                    Ok(())
-                } else {
-                    started = true;
-                    http::start_events(s).and_then(|_| {
-                        http::event(
-                            s,
-                            &chunk(json!({"role": "assistant", "content": ""}), Value::Null),
-                        )
-                    })
-                };
-                head.and_then(|_| match ev {
-                    Event::Delta { text, .. } => {
-                        let out = if tools.is_some() {
-                            gate.push(&text)
-                        } else {
-                            text
-                        };
-                        if out.is_empty() {
-                            Ok(())
-                        } else {
-                            http::event(s, &chunk(json!({"content": out}), Value::Null))
+            out.json(
+                200,
+                &json!({
+                    "id": id, "object": "chat.completion", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "message": msg,
+                                 "finish_reason": finish_reason(&sm, !calls.is_empty())}],
+                    "usage": usage(&sm),
+                    "tidal_finish": sm.finish,
+                }),
+            )
+        }
+        _ if !stream => true,
+        ev => {
+            if !started {
+                started = true;
+                out.start_events();
+                out.event(&chunk(
+                    json!({"role": "assistant", "content": ""}),
+                    Value::Null,
+                ));
+            }
+            match ev {
+                Event::Delta { text, .. } => {
+                    let o = if tools.is_some() {
+                        gate.push(&text)
+                    } else {
+                        text
+                    };
+                    o.is_empty() || out.event(&chunk(json!({"content": o}), Value::Null))
+                }
+                Event::Done(sm) => {
+                    let calls = if tools.is_some() {
+                        parse_tool_calls(&sm.text).1
+                    } else {
+                        vec![]
+                    };
+                    if calls.is_empty() && tools.is_some() {
+                        // held-back text that was not a tool call after all
+                        let rest = sm.text.get(gate.sent..).unwrap_or("");
+                        if !rest.is_empty() {
+                            out.event(&chunk(json!({"content": rest}), Value::Null));
                         }
                     }
-                    Event::Done(sm) => {
-                        let (_, calls) = if tools.is_some() {
-                            parse_tool_calls(&sm.text)
-                        } else {
-                            (String::new(), vec![])
-                        };
-                        let mut r = Ok(());
-                        if calls.is_empty() && tools.is_some() {
-                            // held-back text that was not a tool call after all
-                            let rest = sm.text.get(gate.sent..).unwrap_or("").to_string();
-                            if !rest.is_empty() {
-                                r = http::event(s, &chunk(json!({"content": rest}), Value::Null));
-                            }
-                        }
-                        if !calls.is_empty() {
-                            let deltas: Vec<Value> = calls
-                                .iter()
-                                .enumerate()
-                                .map(|(i, c)| {
-                                    let mut c = c.clone();
-                                    c["index"] = i.into();
-                                    c
-                                })
-                                .collect();
-                            r = r.and_then(|_| {
-                                http::event(s, &chunk(json!({"tool_calls": deltas}), Value::Null))
-                            });
-                        }
-                        let fin = finish_reason(&sm, !calls.is_empty());
-                        r = r.and_then(|_| http::event(s, &chunk(json!({}), fin.into())));
-                        if include_usage {
-                            r = r.and_then(|_| {
-                                http::event(
-                                    s,
-                                    &json!({"id": id, "object": "chat.completion.chunk",
-                                            "created": created, "model": model, "choices": [],
-                                            "usage": usage(&sm)})
-                                    .to_string(),
-                                )
-                            });
-                        }
-                        r.and_then(|_| http::event(s, "[DONE]"))
+                    if !calls.is_empty() {
+                        let deltas: Vec<Value> = calls
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| {
+                                let mut c = c.clone();
+                                c["index"] = i.into();
+                                c
+                            })
+                            .collect();
+                        out.event(&chunk(json!({"tool_calls": deltas}), Value::Null));
                     }
-                    Event::Error { .. } => unreachable!(),
-                })
+                    let fin = finish_reason(&sm, !calls.is_empty());
+                    out.event(&chunk(json!({}), fin.into()));
+                    if include_usage {
+                        out.event(
+                            &json!({"id": id, "object": "chat.completion.chunk",
+                                    "created": created, "model": model, "choices": [],
+                                    "usage": usage(&sm)})
+                            .to_string(),
+                        );
+                    }
+                    out.event("[DONE]")
+                }
+                Event::Error { .. } => unreachable!(),
             }
-        };
-        r.is_ok()
+        }
     });
-    Ok(())
 }
 
 #[cfg(test)]
