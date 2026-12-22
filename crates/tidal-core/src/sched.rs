@@ -297,7 +297,9 @@ impl Engine {
         self.stats.kv_prefetches += 1;
         self.agents[i].spilled = false;
         self.agents[i].kv_ready = true;
-        std::fs::remove_file(&p).ok();
+        if !self.incremental_spill {
+            std::fs::remove_file(&p).ok();
+        }
         Ok(n)
     }
 
@@ -342,9 +344,8 @@ impl Engine {
         if !self.agents[i].paused {
             return;
         }
-        if self.agents[i].spilled {
-            std::fs::remove_file(self.spill_path(i)).ok();
-        }
+        // an incremental spill file can outlive the spill that wrote it: always delete it
+        std::fs::remove_file(self.spill_path(i)).ok();
         let a = &mut self.agents[i];
         a.paused = false;
         a.spilled = false;

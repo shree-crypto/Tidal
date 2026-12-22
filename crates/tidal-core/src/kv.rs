@@ -419,13 +419,23 @@ impl KvCache {
     pub fn spill(&mut self, path: &Path, incremental: bool) -> Result<usize> {
         let tb = self.tok_bytes();
         let private = self.len - self.shared_len();
-        let from = if incremental && self.saved > 0 && self.saved <= private {
+        let mut from = if incremental && self.saved > 0 && self.saved <= private {
             self.saved
         } else {
             0
         };
-        let file = open_snapshot(path, if from > 0 { Open::Append } else { Open::Create })
-            .with_context(|| format!("write KV snapshot {}", path.display()))?;
+        let file = match from {
+            0 => open_snapshot(path, Open::Create),
+            _ => match open_snapshot(path, Open::Append) {
+                // the file was deleted since (for example by a discard): write it whole
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    from = 0;
+                    open_snapshot(path, Open::Create)
+                }
+                r => r,
+            },
+        }
+        .with_context(|| format!("write KV snapshot {}", path.display()))?;
         // until this write is known to be whole, the next spill rewrites the file
         self.saved = 0;
         let mut f = std::io::BufWriter::new(file);
@@ -1005,6 +1015,11 @@ mod tests {
         assert_eq!(c.len, 10);
         // a full (non-incremental) spill always rewrites
         assert_eq!(c.spill(&path, false).unwrap(), 10 * bpt);
+        // a file deleted since (a discard) is rewritten whole, not appended to
+        c.len = 0;
+        c.restore(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(c.spill(&path, true).unwrap(), 10 * bpt);
         std::fs::remove_file(&path).ok();
     }
 

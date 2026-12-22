@@ -243,8 +243,10 @@ Spill files are incremental checkpoints (`bench --spill incremental`, the defaul
 after a resume, and the next pause appends only the positions added since, as one more segment
 (file layout: segments of `shared`, `start`, `count`, then K and V of every layer for those
 positions). A truncation below what the file holds, or a block moving into the prefix pool,
-makes the next pause rewrite it; `--spill full` always rewrites. The engine deletes the files
-when it is dropped. On Linux each spill is written through to the device and dropped from the OS
+makes the next pause rewrite it; `--spill full` always rewrites. An early KV restore
+(`--kv-lead`) keeps the file like a resume does; `Engine::discard` (a session `tidal serve`
+evicts) deletes it, and a spill that finds its file gone writes it whole. The engine deletes the
+files when it is dropped. On Linux each spill is written through to the device and dropped from the OS
 page cache (`fdatasync` + `POSIX_FADV_DONTNEED`), since its RAM was lent to the refinement cache;
 other systems keep or drop the pages as they like.
 
