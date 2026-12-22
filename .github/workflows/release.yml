@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --workspace
+      - run: cargo build --release --workspace --locked
       - shell: bash
         # same environment-dependent vendored tests that ci.yml skips
         run: cargo test --release --workspace -- --test-threads=2 --skip aligned_range_with_headroom_eliminates_bounce_copies --skip contiguous_aligned_multipart_piece_lands_direct_via_preadv --skip dynamic_dispatch_coalescing_scales_with_queued_demand

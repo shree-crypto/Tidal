@@ -132,7 +132,80 @@ impl PackMeta {
                 meta.format
             );
         }
+        meta.validate()
+            .with_context(|| format!("{}/tidal.json", dir.display()))?;
         Ok(meta)
+    }
+
+    /// Check every size, offset and record against the model config before anything is
+    /// allocated or read. A pack may come from anywhere, and the loader builds typed slices from
+    /// these numbers, so a bad value must be an error here and not undefined behaviour later.
+    pub fn validate(&self) -> Result<()> {
+        let c = &self.config;
+        let pos = [
+            ("vocab", c.vocab),
+            ("hidden", c.hidden),
+            ("layers", c.layers),
+            ("heads", c.heads),
+            ("kv_heads", c.kv_heads),
+            ("head_dim", c.head_dim),
+            ("experts", c.experts),
+            ("top_k", c.top_k),
+            ("inter", c.inter),
+        ];
+        for (k, v) in pos {
+            if v == 0 {
+                bail!("config: {k} is 0");
+            }
+        }
+        if c.top_k > c.experts {
+            bail!("config: top_k {} exceeds experts {}", c.top_k, c.experts);
+        }
+        if !c.hidden.is_multiple_of(quant::G) || !c.inter.is_multiple_of(quant::G) {
+            bail!("config: hidden and inter must be multiples of {}", quant::G);
+        }
+        if !c.heads.is_multiple_of(c.kv_heads) || !c.head_dim.is_multiple_of(crate::kv::KG) {
+            bail!(
+                "config: heads must be a multiple of kv_heads, head_dim of {}",
+                crate::kv::KG
+            );
+        }
+        // the expert records follow from the config; the packer writes exactly these sizes
+        let (h, i) = (c.hidden, c.inter);
+        let base_rec = 2 * quant::base_bytes(i, h) + quant::base_bytes(h, i);
+        let low_payload = 2 * quant::low_bytes(i, h) + quant::low_bytes(h, i);
+        if self.base_rec != base_rec
+            || self.low_payload != low_payload
+            || self.low_rec != align_up(low_payload)
+        {
+            bail!("expert record sizes do not match the model config");
+        }
+        c.layers
+            .checked_mul(c.experts)
+            .and_then(|n| n.checked_mul(base_rec.max(self.low_rec)))
+            .context("expert data size overflows")?;
+        if self.dense_bytes > isize::MAX as usize / 2 {
+            bail!("dense_bytes {} is too large", self.dense_bytes);
+        }
+        for (name, r) in &self.dense {
+            let bad = |why: &str| anyhow::anyhow!("dense tensor {name}: {why}");
+            if r.rows == 0 || r.cols == 0 {
+                return Err(bad("zero rows or columns"));
+            }
+            if !r.offset.is_multiple_of(64) {
+                return Err(bad("offset is not 64-byte aligned"));
+            }
+            match r.offset.checked_add(r.bytes) {
+                Some(end) if end <= self.dense_bytes => {}
+                _ => return Err(bad("extends past the end of dense.bin")),
+            }
+            let want = expected_bytes(r.dtype, r.rows, r.cols)
+                .ok_or_else(|| bad("columns do not fit the storage type's block size"))?;
+            if r.bytes != want {
+                return Err(bad(&format!("{} bytes, expected {want}", r.bytes)));
+            }
+        }
+        Ok(())
     }
     /// offsets of gate, up, down inside a base record and inside a low record
     pub fn expert_offsets(cfg: &ModelConfig) -> ([usize; 3], [usize; 3]) {
@@ -140,6 +213,27 @@ impl PackMeta {
         let bg = quant::base_bytes(i, h);
         let lg = quant::low_bytes(i, h);
         ([0, bg, 2 * bg], [0, lg, 2 * lg])
+    }
+}
+
+/// Bytes of a `[rows, cols]` dense tensor stored as `dt`, or None if `cols` doesn't fit the
+/// format's block size or the size overflows. Matches what [`put_matrix`] writes.
+fn expected_bytes(dt: DType, rows: usize, cols: usize) -> Option<usize> {
+    let blocks = |b: usize, per: usize| {
+        if !cols.is_multiple_of(b) {
+            return None;
+        }
+        rows.checked_mul(cols / b)?.checked_mul(per)
+    };
+    match dt {
+        DType::F32 => rows.checked_mul(cols)?.checked_mul(4),
+        DType::Bf16 => rows.checked_mul(cols)?.checked_mul(2),
+        DType::Q8 => blocks(quant::G, quant::Q8_GROUP),
+        DType::Q4 => blocks(quant::G, quant::BASE_GROUP + quant::LOW_GROUP),
+        // ggml block sizes: Q8_0 32 weights in 34 bytes, Q4_K 256 in 144, Q6_K 256 in 210
+        DType::GgQ8_0 => blocks(32, 34),
+        DType::GgQ4K => blocks(256, 144),
+        DType::GgQ6K => blocks(256, 210),
     }
 }
 

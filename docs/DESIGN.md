@@ -35,7 +35,7 @@ due now; a decode refinement is submitted as read-ahead, which the engine orders
 ## Memory lending (`sched.rs`)
 
 Each active agent holds a KV reservation (context length x bytes per token). When an agent pauses,
-its KV is written once to a file (in `--spill-dir`, default the system temp folder) and 75% of its
+its KV is written once to a file (in `--spill-dir`, default a per-user folder in the system temp folder; on Unix it must be a folder only you can write to) and 75% of its
 reservation (`tidal bench --guard 0.25` keeps the rest back) is added to the refinement cache. On resume, the cache shrinks first (least recently used entries are
 evicted), then the KV is read back.
 

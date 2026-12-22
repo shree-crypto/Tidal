@@ -2,6 +2,9 @@ name: ci
 on:
   push:
   pull_request:
+# the jobs only read the repository
+permissions:
+  contents: read
 jobs:
   test:
     strategy:
@@ -23,7 +26,7 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Build
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked
       - name: Build optional accelerator and 3FS backends (Linux)
         if: runner.os == 'Linux'
         run: cargo build --release -p tidal-cli --features pjrt,hf3fs

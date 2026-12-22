@@ -243,8 +243,9 @@ impl Model {
         let (off, bytes, rows, cols, dt) = self.rec(name);
         let s = &self.dense.as_slice()[off..off + bytes];
         let d = match dt {
-            // SAFETY: `s` is in bounds (sliced above); `dense` is 4096-aligned and the packer
-            // starts every tensor at a multiple of 64, so the pointer is aligned for u16 and
+            // SAFETY: `s` is in bounds (sliced above); `dense` is 4096-aligned and every tensor
+            // offset is a multiple of 64 (checked in `PackMeta::validate`), so the pointer is
+            // aligned for u16 and
             // f32; any bit pattern is a valid u16/f32. Values are little-endian, as written by
             // the packer (Tidal supports little-endian targets only).
             DType::Bf16 => Dense::Bf16(unsafe {
@@ -376,7 +377,8 @@ impl Model {
             .map(|t| {
                 let lg = &logits[t * cfg.experts..(t + 1) * cfg.experts];
                 let mut idx: Vec<usize> = (0..cfg.experts).collect();
-                idx.sort_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap().then(a.cmp(&b)));
+                // total_cmp: a NaN logit (bad weights) must not panic
+                idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then(a.cmp(&b)));
                 idx.truncate(cfg.top_k);
                 match cfg.routing {
                     Routing::SoftmaxTopK { renorm } => {
