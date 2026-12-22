@@ -988,7 +988,16 @@ impl Model {
             return out;
         }
         if self.store.panels() {
-            self.experts_panel(l, plan, x, n, blocking, &count_blocking, &mut out);
+            for uses in self.experts_panel(l, plan, x, n, blocking, &count_blocking, &mut out) {
+                // refined after all: the planes came while the layer's other experts ran
+                if decode {
+                    self.stats.all_refined.fetch_add(uses.len() as u64, Relaxed);
+                    for u in uses.iter().filter(|u| u.2 < opts.refine_top) {
+                        self.stats.cand_refined.fetch_add(1, Relaxed);
+                        pc.cand[pc.sess[u.0]].1 += 1;
+                    }
+                }
+            }
             return out;
         }
         let mut results: Vec<(usize, Vec<ExpertUse>, Vec<f32>)> = plan
@@ -1017,7 +1026,9 @@ impl Model {
 
     /// Run the planned experts on the panel kernels and add their outputs to `out`. All threads
     /// share the rows of all experts, so two chosen experts keep four threads busy. In blocking
-    /// modes the experts whose planes are in RAM run first, while the rest load.
+    /// modes the experts whose planes are in RAM run first, while the rest load. Otherwise the
+    /// experts whose planes are being read run last and use them if they have arrived by then;
+    /// nothing waits. Returns the uses of the experts refined that way.
     #[allow(clippy::too_many_arguments)]
     fn experts_panel(
         &self,
@@ -1028,7 +1039,7 @@ impl Model {
         blocking: bool,
         count_blocking: &dyn Fn(&[ExpertUse], bool),
         out: &mut [f32],
-    ) {
+    ) -> Vec<Vec<ExpertUse>> {
         let (h, inter) = (self.cfg.hidden, self.cfg.inter);
         // expert order, so sums do not depend on which reads finished first
         plan.sort_unstable_by_key(|p| p.0);
@@ -1050,7 +1061,10 @@ impl Model {
             .map(|p| p.1.iter().map(|u| u.0 as u32).collect())
             .collect();
         let mut todo: Vec<usize> = (0..plan.len()).collect();
+        let mut late = Vec::new();
+        let mut round = 0;
         while !todo.is_empty() {
+            round += 1;
             let mut now = std::mem::take(&mut todo);
             if blocking {
                 (now, todo) = now
@@ -1063,6 +1077,21 @@ impl Model {
                     let p = &mut plan[i];
                     p.2 = self.store.fetch_blocking(l, p.0);
                     count_blocking(&p.1, p.2.is_some());
+                }
+            } else if round == 1 {
+                (now, todo) = now
+                    .into_iter()
+                    .partition(|&i| plan[i].2.is_some() || self.store.state(l, plan[i].0) == 0);
+                if now.is_empty() {
+                    std::mem::swap(&mut now, &mut todo);
+                }
+            } else {
+                for &i in &now {
+                    let p = &mut plan[i];
+                    p.2 = self.store.try_low(l, p.0);
+                    if p.2.is_some() {
+                        late.push(p.1.clone());
+                    }
                 }
             }
             // the three products of expert `i`; `k` is 0 for gate, 1 for up, 2 for down
@@ -1139,6 +1168,7 @@ impl Model {
                 }
             }
         }
+        late
     }
 
     /// One expert (gate, up, SiLU, down) on the CPU for the tokens in `uses`; returns their rows.
