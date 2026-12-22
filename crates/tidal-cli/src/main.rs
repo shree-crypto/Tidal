@@ -23,7 +23,7 @@
 //!   --lookahead on|off         queue next-layer refinements early (default on)
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
-//!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default off)
+//!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
 //!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
 //!   --half-life 1024           gate-mass half-life in tokens (mass policy)
 //!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
@@ -123,7 +123,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         prefetch_hot: a.on("prefetch-hot", true),
         refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))
             .context("--refine-rank must be gate or profile")?,
-        use_resident: a.on("use-resident", false),
+        use_resident: a.on("use-resident", true),
     })
 }
 
