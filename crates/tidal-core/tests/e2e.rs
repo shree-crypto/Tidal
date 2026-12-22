@@ -106,6 +106,24 @@ fn tiny_model_end_to_end() {
         m.forward(&mut s, &[t], &opts, false);
     }
     assert_eq!(m.store.stats.bytes_read.load(Relaxed), before);
+    let m = Model::load(&out, 64 << 20, 2, true).unwrap();
+    // given time, a decode step uses the refinements it has just queued
+    let opts = RunOpts {
+        budget_bytes: usize::MAX / 2,
+        wait_us: 10_000_000,
+        ..opts
+    };
+    let mut s = m.new_session(KvMode::Q4);
+    if m.store.panels() {
+        for &t in &toks {
+            m.forward(&mut s, &[t], &opts, false);
+        }
+        assert!(m.store.stats.bytes_read.load(Relaxed) > 0);
+        assert_eq!(
+            m.stats.cand_refined.load(Relaxed),
+            m.stats.cand_uses.load(Relaxed)
+        );
+    }
     std::fs::remove_dir_all(&root).ok();
 }
 
