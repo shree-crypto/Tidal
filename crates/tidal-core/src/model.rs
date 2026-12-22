@@ -6,6 +6,7 @@
 use crate::config::{ModelConfig, QkNorm, Routing};
 use crate::dio::AlignedBuf;
 use crate::kv::{KvCache, KvMode};
+use crate::overlay::{ExpertCalib, Overlay, Patch};
 use crate::pack::{DType, PackMeta};
 use crate::profile::Profile;
 use crate::quant::{self, Dense, Xq};
@@ -148,6 +149,8 @@ pub struct ModelStats {
     pub hot_issued: AtomicU64,
     /// Refinement reads issued by the prefill forecast (technique 5).
     pub forecast_issued: AtomicU64,
+    /// Expert token-uses that ran on the base plane with an overlay repair.
+    pub patched: AtomicU64,
 }
 
 impl ModelStats {
@@ -164,6 +167,7 @@ impl ModelStats {
             &self.lookahead_issued,
             &self.hot_issued,
             &self.forecast_issued,
+            &self.patched,
         ] {
             a.store(0, Relaxed);
         }
@@ -237,6 +241,14 @@ pub struct Model {
     pub offload: Option<Box<dyn DenseOffload>>,
     /// per-expert error scores from `profile.bin`, if the pack has one
     pub profile: Option<Profile>,
+    /// weight repairs applied to experts that run on their base plane (see overlay.rs)
+    pub overlay: Option<Overlay>,
+    /// calibration sums per (layer, expert), filled by refined expert runs while set (used by
+    /// `tidal overlay build`)
+    pub calib: Option<Vec<parking_lot::Mutex<ExpertCalib>>>,
+    /// with `calib` set: record only which uses ran refined (a miss trace), not the calibration
+    /// sums
+    pub trace_only: bool,
     /// experts on the GPU (see gpu/mod.rs)
     #[cfg(feature = "gpu-any")]
     pub gpu: Option<Box<dyn crate::experts_gpu::ExpertGpu>>,
@@ -255,7 +267,22 @@ pub fn expert_ffn(
     x: &[f32],
     m: usize,
 ) -> Vec<f32> {
+    expert_ffn_patched(cfg, base, low, x, m, None).0
+}
+
+/// [`expert_ffn`] with an overlay repair. The patch is used only when `low` is None (the expert
+/// runs on its base plane); a refined run ignores it. Also returns the hidden activations
+/// `silu(gate x) * up x` (`[m, inter]`).
+pub fn expert_ffn_patched(
+    cfg: &ModelConfig,
+    base: &[u8],
+    low: Option<&[u8]>,
+    x: &[f32],
+    m: usize,
+    patch: Option<&Patch>,
+) -> (Vec<f32>, Vec<f32>) {
     let (h, inter) = (cfg.hidden, cfg.inter);
+    let patch = if low.is_none() { patch } else { None };
     let (bo, lo) = PackMeta::expert_offsets(cfg);
     let (bg, lg) = (quant::base_bytes(inter, h), quant::low_bytes(inter, h));
     let (bd, ld) = (quant::base_bytes(h, inter), quant::low_bytes(h, inter));
@@ -269,6 +296,10 @@ pub fn expert_ffn(
     quant::matmul_nested(b0, l0, inter, h, &xq, &mut g);
     let (b1, l1) = part(1, bg, lg);
     quant::matmul_nested(b1, l1, inter, h, &xq, &mut u);
+    if let Some(p) = patch {
+        p.apply(0, x, m, h, inter, &mut g);
+        p.apply(1, x, m, h, inter, &mut u);
+    }
     for i in 0..m * inter {
         g[i] = silu(g[i]) * u[i];
     }
@@ -276,7 +307,13 @@ pub fn expert_ffn(
     let mut y = vec![0f32; m * h];
     let (b2, l2) = part(2, bd, ld);
     quant::matmul_nested(b2, l2, h, inter, &aq, &mut y);
-    y
+    if let Some(p) = patch {
+        p.apply(2, &g, m, inter, h, &mut y);
+        if p.gain != 1.0 {
+            y.iter_mut().for_each(|v| *v *= p.gain);
+        }
+    }
+    (y, g)
 }
 
 /// A device that can run some dense matmuls. Returns false to fall back to the CPU.
@@ -331,6 +368,9 @@ impl Model {
             prefix: None,
             offload: None,
             profile,
+            overlay: None,
+            calib: None,
+            trace_only: false,
             #[cfg(feature = "gpu-any")]
             gpu: None,
             #[cfg(feature = "gpu-any")]
@@ -885,13 +925,33 @@ impl Model {
         for (i, u) in uses.iter().enumerate() {
             xe[i * h..(i + 1) * h].copy_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
         }
-        expert_ffn(
+        let base = self.store.base(l, e);
+        let patch = self.overlay.as_ref().map(|o| o.patch(l, e));
+        if low.is_none() && patch.is_some() {
+            self.stats.patched.fetch_add(m as u64, Relaxed);
+        }
+        let (y, a) = expert_ffn_patched(
             &self.cfg,
-            self.store.base(l, e),
+            base,
             low.map(|b| b.as_slice()),
             &xe,
             m,
-        )
+            patch.as_ref(),
+        );
+        if let (Some(c), true) = (&self.calib, self.trace_only) {
+            let gates: Vec<f32> = uses.iter().map(|u| u.1).collect();
+            c[l * self.cfg.experts + e]
+                .lock()
+                .add_trace(&gates, low.is_some());
+        } else if let (Some(c), Some(_)) = (&self.calib, low) {
+            // calibration: the same tokens on the (patched) base plane, for the gain fit
+            let (yb, _) = expert_ffn_patched(&self.cfg, base, None, &xe, m, patch.as_ref());
+            let gates: Vec<f32> = uses.iter().map(|u| u.1).collect();
+            c[l * self.cfg.experts + e]
+                .lock()
+                .add(&self.cfg, &xe, &a, &yb, &y, &gates);
+        }
+        y
     }
 
     /// Run `tokens` through the model, appending to the session's KV cache.
