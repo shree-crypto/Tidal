@@ -27,7 +27,12 @@ fn gpu_experts_match_cpu() {
     write_checkpoint(&src, &t, 42);
     pack(&src, &out, DType::F32).unwrap();
     let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
-    for decode in [Precision::Full, Precision::Base] {
+    for (decode, share) in [
+        (Precision::Full, 1.0),
+        (Precision::Base, 1.0),
+        (Precision::Full, 0.5),
+        (Precision::Full, 0.0),
+    ] {
         let opts = RunOpts {
             decode,
             prefill_full: decode == Precision::Full,
@@ -36,7 +41,8 @@ fn gpu_experts_match_cpu() {
         let cpu = Model::load(&out, 64 << 20, 1, false).unwrap();
         let mut gpu = Model::load(&out, 64 << 20, 1, false).unwrap();
         let info = gpu.enable_gpu(8).unwrap();
-        eprintln!("{decode:?} on {info}");
+        gpu.gpu_share = share;
+        eprintln!("{decode:?}, GPU share {share}, on {info}");
         let mut a = cpu.new_session(KvMode::F32);
         let mut b = gpu.new_session(KvMode::F32);
         let la = cpu.forward(&mut a, &toks, &opts, true);

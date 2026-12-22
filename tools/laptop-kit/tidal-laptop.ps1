@@ -151,6 +151,8 @@ function Step-Gpu {
   Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0')) 'g1-full-allram' | Out-Null
   Log 'GPU bench: 1 agent, Tidal, cache 200 MB, SSD budget 25 MB/token'
   Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0')) 'g4-tidal-25' | Out-Null
+  Log 'GPU bench: 1 agent, Tidal, half the experts on the CPU at the same time (--gpu-share 0.5)'
+  Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0','--gpu-share','0.5')) 'g5-tidal-25-share50' | Out-Null
   Log 'GPU bench: 4 agents at once, exact 4-bit in RAM, batching on'
   Run-Tidal ($c + @('--agents','4','--mode','full','--cache-mb','1700','--pause-every','0','--batch','on')) 'g6-agents4-batch-on' | Out-Null
   Log 'GPU check: perplexity, mode tidal, cache 300 MB (several minutes)'
