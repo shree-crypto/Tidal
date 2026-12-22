@@ -27,9 +27,13 @@ extern "C" {
     ) -> i32;
 }
 
+/// The shim's opaque context (ring, I/O buffer, file descriptor).
 struct Ctx(*mut c_void);
+// SAFETY: the context is not tied to a thread; every use goes through the Mutex in `Reader`,
+// which the shim requires ("not thread safe: callers hold a lock").
 unsafe impl Send for Ctx {}
 
+/// Reads byte ranges of one file on a 3FS mount. Reads are serialised by a lock.
 pub struct Reader {
     ctx: parking_lot::Mutex<Ctx>,
 }
@@ -40,7 +44,11 @@ fn msg(b: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+/// Size of the shared-memory I/O buffer registered with 3FS; longer reads are split.
+const IOV_BYTES: usize = 64 << 20;
+
 impl Reader {
+    /// Load the 3FS client library and register `path` for ring I/O.
     pub fn open(path: &Path) -> Result<Self> {
         let lib =
             std::env::var("TIDAL_3FS_LIB").unwrap_or_else(|_| "libhf3fs_api_shared.so".into());
@@ -48,27 +56,32 @@ impl Reader {
         let p = CString::new(path.to_string_lossy().as_bytes())?;
         let mut c = std::ptr::null_mut();
         let mut err = [0u8; 512];
+        // SAFETY: both strings are NUL-terminated and outlive the call; `c` and `err` are valid
+        // out-parameters and the shim writes at most `err.len()` bytes into `err`.
         let r = unsafe {
             tidal_hf3fs_open(
                 l.as_ptr(),
                 p.as_ptr(),
-                64 << 20,
+                IOV_BYTES,
                 &mut c,
                 err.as_mut_ptr() as *mut c_char,
                 err.len() as i32,
             )
         };
         if r != 0 {
-            bail!("3FS reader: {}", msg(&err));
+            bail!("3FS reader for {}: {}", path.display(), msg(&err));
         }
         Ok(Self {
             ctx: parking_lot::Mutex::new(Ctx(c)),
         })
     }
 
+    /// Read `buf.len()` bytes at `off`. Past end of file the rest of `buf` is left unchanged.
     pub fn read_at(&self, buf: &mut [u8], off: u64) -> Result<()> {
         let c = self.ctx.lock();
         let mut err = [0u8; 512];
+        // SAFETY: `c.0` is a live context from `tidal_hf3fs_open`, used under the lock; the shim
+        // writes at most `buf.len()` bytes into `buf` and `err.len()` bytes into `err`.
         let r = unsafe {
             tidal_hf3fs_read(
                 c.0,
@@ -80,7 +93,7 @@ impl Reader {
             )
         };
         if r != 0 {
-            bail!("{}", msg(&err));
+            bail!("3FS read of {} bytes at {off}: {}", buf.len(), msg(&err));
         }
         Ok(())
     }

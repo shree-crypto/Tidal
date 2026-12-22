@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+# Tidal reference logits for the tiny Qwen3-MoE checkpoint from qwen3_tiny_make.py, with the
+# expert weights fake-quantised like the packer. usage (in ./qwen3-tiny): python3 qwen3_tiny_ref.py full|base
 import torch, json, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from reference import fake_quant

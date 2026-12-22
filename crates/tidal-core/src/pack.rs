@@ -35,6 +35,7 @@ pub enum DType {
 }
 
 impl DType {
+    /// The ggml block type, for the `Gg*` variants.
     pub fn ggml(self) -> Option<crate::ggml::GgType> {
         use crate::ggml::GgType;
         match self {
@@ -54,6 +55,7 @@ impl DType {
     }
 }
 
+/// Where one dense tensor sits in `dense.bin`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TensorRec {
     pub offset: usize,
@@ -63,6 +65,7 @@ pub struct TensorRec {
     pub dtype: DType,
 }
 
+/// Contents of `tidal.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackMeta {
     pub format: String,
@@ -91,11 +94,25 @@ pub struct PackOpts {
     pub alpha: f32,
 }
 
+/// The only pack format this build reads and writes.
+pub const FORMAT: &str = "tidal-pack-v1";
+
 impl PackMeta {
+    /// Read `tidal.json` from a pack directory.
     pub fn load(dir: &Path) -> Result<Self> {
-        let s = std::fs::read_to_string(dir.join("tidal.json"))
-            .with_context(|| format!("read {}/tidal.json", dir.display()))?;
-        Ok(serde_json::from_str(&s)?)
+        let s = std::fs::read_to_string(dir.join("tidal.json")).with_context(|| {
+            format!("read {}/tidal.json (is this a Tidal pack?)", dir.display())
+        })?;
+        let meta: Self = serde_json::from_str(&s)
+            .with_context(|| format!("parse {}/tidal.json", dir.display()))?;
+        if meta.format != FORMAT {
+            bail!(
+                "{}: pack format {:?}, this build reads {FORMAT:?}; repack with `tidal pack`",
+                dir.display(),
+                meta.format
+            );
+        }
+        Ok(meta)
     }
     /// offsets of gate, up, down inside a base record and inside a low record
     pub fn expert_offsets(cfg: &ModelConfig) -> ([usize; 3], [usize; 3]) {
@@ -113,6 +130,7 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Memory-map every `.safetensors` file in `dir`.
     pub fn open(dir: &Path) -> Result<Self> {
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -125,8 +143,10 @@ impl Checkpoint {
         let mut maps = Vec::new();
         let mut index = HashMap::new();
         for (i, f) in files.iter().enumerate() {
-            let file = File::open(f)?;
-            let m = unsafe { Mmap::map(&file)? };
+            let file = File::open(f).with_context(|| format!("open {}", f.display()))?;
+            // SAFETY: the map is read-only; like every mmap user we assume the checkpoint is not
+            // modified or truncated while packing.
+            let m = unsafe { Mmap::map(&file).with_context(|| format!("map {}", f.display()))? };
             {
                 let st = SafeTensors::deserialize(&m)
                     .with_context(|| format!("parse {}", f.display()))?;
@@ -139,6 +159,7 @@ impl Checkpoint {
         Ok(Self { maps, index })
     }
 
+    /// True if any shard holds `name`.
     pub fn has(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
@@ -152,13 +173,10 @@ impl Checkpoint {
         let t = st.tensor(name)?;
         let shape = t.shape().to_vec();
         let dt = t.dtype();
-        // the data slice borrows from the mmap, which lives as long as self
-        let data = t.data();
-        let ptr = data.as_ptr();
-        let len = data.len();
-        Ok((dt, shape, unsafe { std::slice::from_raw_parts(ptr, len) }))
+        Ok((dt, shape, t.data()))
     }
 
+    /// A tensor widened to f32 (from f32, bf16 or f16), with its shape.
     pub fn f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         let (dt, shape, d) = self.view(name)?;
         let v: Vec<f32> = match dt {
@@ -179,6 +197,7 @@ impl Checkpoint {
         Ok((v, shape))
     }
 
+    /// A tensor as raw bf16 bits (converted if stored in another float type), with its shape.
     pub fn bf16_bits(&self, name: &str) -> Result<(Vec<u16>, Vec<usize>)> {
         let (dt, shape, d) = self.view(name)?;
         if dt == Dtype::BF16 {
@@ -232,6 +251,8 @@ impl DenseWriter {
         Ok(())
     }
 }
+/// Dense tensors start at 64-byte offsets so the loader can view them as u16/f32 slices and the
+/// SIMD loads stay within one cache line per group.
 fn align_up_64(n: usize) -> usize {
     n.div_ceil(64) * 64
 }
@@ -240,6 +261,15 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+/// Rows and columns of a 2-D tensor.
+fn dims2(name: &str, shape: &[usize]) -> Result<(usize, usize)> {
+    match shape {
+        [r, c] => Ok((*r, *c)),
+        _ => bail!("tensor {name}: expected a matrix, got shape {shape:?}"),
+    }
+}
+
+/// Copy checkpoint tensor `src` into `dense.bin` as `dst`, converted to `dtype`.
 fn put_matrix(
     dw: &mut DenseWriter,
     ck: &Checkpoint,
@@ -250,12 +280,13 @@ fn put_matrix(
     match dtype {
         DType::Bf16 => {
             let (b, shape) = ck.bf16_bits(src)?;
+            let (rows, cols) = dims2(src, &shape)?;
             let bytes: Vec<u8> = b.iter().flat_map(|x| x.to_le_bytes()).collect();
-            dw.put(dst, &bytes, shape[0], shape[1], DType::Bf16)
+            dw.put(dst, &bytes, rows, cols, DType::Bf16)
         }
         DType::Q8 => {
             let (v, shape) = ck.f32(src)?;
-            let (rows, cols) = (shape[0], shape[1]);
+            let (rows, cols) = dims2(src, &shape)?;
             let mut out = vec![0u8; quant::q8_bytes(rows, cols)];
             let bpr = (cols / quant::G) * quant::Q8_GROUP;
             out.par_chunks_mut(bpr)
@@ -265,15 +296,22 @@ fn put_matrix(
         }
         DType::Q4 => {
             let (v, shape) = ck.f32(src)?;
-            let (rows, cols) = (shape[0], shape[1]);
+            let (rows, cols) = dims2(src, &shape)?;
             let (mut b, l) = quant::quantize_matrix_nested(&v, rows, cols);
             b.extend_from_slice(&l);
             dw.put(dst, &b, rows, cols, DType::Q4)
         }
         DType::GgQ8_0 | DType::GgQ4K | DType::GgQ6K => {
             let (v, shape) = ck.f32(src)?;
-            let (rows, cols) = (shape[0], shape[1]);
-            let q = crate::ggml::quantize(dtype.ggml().unwrap(), &v, rows, cols);
+            let (rows, cols) = dims2(src, &shape)?;
+            let gt = dtype.ggml().expect("Gg* dtypes map to a ggml type");
+            if cols % gt.block() != 0 {
+                bail!(
+                    "tensor {src}: {cols} columns is not a multiple of {} (the ggml {gt:?} block size)",
+                    gt.block()
+                );
+            }
+            let q = crate::ggml::quantize(gt, &v, rows, cols);
             dw.put(dst, &q, rows, cols, dtype)
         }
         DType::F32 => {
@@ -285,6 +323,7 @@ fn put_matrix(
     }
 }
 
+/// Pack the Hugging Face checkpoint in `src` into `out` with default options (RTN experts).
 pub fn pack(src: &Path, out: &Path, dense_dtype: DType) -> Result<()> {
     pack_with(
         src,
@@ -297,16 +336,22 @@ pub fn pack(src: &Path, out: &Path, dense_dtype: DType) -> Result<()> {
     )
 }
 
+/// Pack the Hugging Face checkpoint in `src` into `out`.
 pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
     let dense_dtype = opts.dense;
-    let cfg_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(src.join("config.json"))?)?;
+    let cfg_path = src.join("config.json");
+    let cfg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&cfg_path)
+            .with_context(|| format!("read {}", cfg_path.display()))?,
+    )
+    .with_context(|| format!("parse {}", cfg_path.display()))?;
     let cfg = ModelConfig::from_hf(&cfg_json)?;
     if cfg.hidden % quant::G != 0 || cfg.inter % quant::G != 0 {
         bail!(
-            "hidden ({}) and expert intermediate size ({}) must be multiples of 64",
+            "hidden ({}) and expert intermediate size ({}) must be multiples of {}",
             cfg.hidden,
-            cfg.inter
+            cfg.inter,
+            quant::G
         );
     }
     std::fs::create_dir_all(out)?;
@@ -408,11 +453,10 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
             .map(|e| {
                 let names = cfg.expert_names(l, e);
                 let mut base = Vec::with_capacity(base_rec);
-                let mut low = vec![0u8; 0];
-                low.reserve(low_rec);
+                let mut low = Vec::with_capacity(low_rec);
                 for (k, n) in names.iter().enumerate() {
                     let (w, shape) = ck.f32(n)?;
-                    let (rows, cols) = (shape[0], shape[1]);
+                    let (rows, cols) = dims2(n, &shape)?;
                     let want = if k < 2 { (i, h) } else { (h, i) };
                     if (rows, cols) != want {
                         bail!("{n}: shape {:?}, expected {:?}", shape, want);
@@ -446,7 +490,7 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
         std::fs::copy(src.join("tokenizer.json"), out.join("tokenizer.json"))?;
     }
     let meta = PackMeta {
-        format: "tidal-pack-v1".into(),
+        format: FORMAT.into(),
         config: cfg.clone(),
         dense_dtype,
         dense: recs,

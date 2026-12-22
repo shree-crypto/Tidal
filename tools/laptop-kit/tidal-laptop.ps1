@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 <#
-Tidal PC kit. Runs the Tidal engine (tidal.exe, built from /engine) on this laptop and
+Tidal PC kit. Runs the Tidal engine (tidal.exe, from a release or `cargo build --release`) on this PC and
 compares it with llama.cpp on the same model (OLMoE-1B-7B). Nothing is uploaded; results stay in
 the results folder.
 
@@ -91,7 +91,7 @@ function Step-Setup {
     $zv = Join-Path $Work $vk.name
     Fetch $vk.browser_download_url $zv
     Expand-Archive $zv -DestinationPath $BinVk -Force
-    Log "  llama.cpp Vulkan build ready (to test the Radeon iGPU)"
+    Log "  llama.cpp Vulkan build ready (to test the integrated GPU)"
   } else { Log '  no Vulkan build in this release; the iGPU test is skipped' }
   Log 'Downloading the same model as GGUF for llama.cpp (Q4_K_M 4.2 GB, Q2_K 2.6 GB)'
   $gg = 'https://huggingface.co/allenai/OLMoE-1B-7B-0924-GGUF/resolve/main'
@@ -162,7 +162,7 @@ function Step-Llama {
     & (Exe 'llama-batched-bench') -m $m -c 4096 -npp 64 -ntg $Tokens -npl 1,4 -t $Threads -ngl 0 *> (Join-Path $Res "llama-batched-$q.txt")
     $vb = Get-ChildItem $BinVk -Recurse -Filter 'llama-bench.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     if($vb){
-      Log "llama-bench $q on the Radeon iGPU (Vulkan, all layers on the GPU)"
+      Log "llama-bench $q on the integrated GPU (Vulkan, all layers on the GPU)"
       & $vb.FullName -m $m -p 64 -n $Tokens -r 2 -ngl 99 -o csv 2> (Join-Path $Res "llama-bench-vk-$q.err") | Set-Content (Join-Path $Res "llama-bench-vk-$q.csv")
       Get-Content (Join-Path $Res "llama-bench-vk-$q.csv") | ForEach-Object { Log "  $_" }
     }
@@ -192,7 +192,7 @@ function Step-Glimmer {
 }
 
 function Step-Summary {
-  $out = Join-Path $Res 'SEND-ME-tidal-results.txt'
+  $out = Join-Path $Res 'tidal-results.txt'
   "Tidal laptop kit results $(Get-Date -Format s)" | Set-Content $out
   foreach($f in 'hardware.json','tidal.jsonl'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
   foreach($f in Get-ChildItem $Res -Filter 'ppl-*.json'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }

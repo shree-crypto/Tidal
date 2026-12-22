@@ -5,6 +5,7 @@
 //! Dense weights (attention, embeddings, lm_head) can instead be stored as ggml blocks
 //! (Q8_0, Q4_K, Q6_K) and multiplied with ggml's tuned kernels.
 
+#[cfg(feature = "ggml")]
 use std::sync::OnceLock;
 
 /// ggml block types Tidal can store. Values are the ids the C shim expects.
@@ -43,10 +44,15 @@ pub fn available() -> bool {
     cfg!(feature = "ggml")
 }
 
+/// Fill ggml's lookup tables once and pick the kernel flavour passed to the shim as `simd`:
+/// 1 calls ggml's named entry points (AVX2 on x86-64; on other targets `ggml_nosimd.c` routes
+/// them to the generic kernels), 0 calls the portable `_generic` kernels directly.
 #[cfg(feature = "ggml")]
 fn init() -> i32 {
     static S: OnceLock<i32> = OnceLock::new();
     *S.get_or_init(|| {
+        // SAFETY: only writes the shim's static lookup tables; OnceLock runs it once, before any
+        // other shim call reads them.
         unsafe { ffi::tidal_ggml_init() };
         #[cfg(all(target_arch = "x86_64", tidal_ggml_simd))]
         {
@@ -72,16 +78,19 @@ fn init() -> i32 {
     panic!("this build of Tidal has no ggml kernels; repack with --dense q8 or bf16")
 }
 
+/// Bytes of one quantised row of `cols` weights. Panics unless `cols` is a multiple of the
+/// block size.
 pub fn row_bytes(t: GgType, cols: usize) -> usize {
     assert!(
-        cols % t.block() == 0,
+        cols.is_multiple_of(t.block()),
         "{cols} columns is not a multiple of {}",
         t.block()
     );
     #[cfg(feature = "ggml")]
-    unsafe {
+    {
         init();
-        ffi::tidal_ggml_row_size(t as i32, cols as i64)
+        // SAFETY: pure size arithmetic in the shim; no memory is touched.
+        unsafe { ffi::tidal_ggml_row_size(t as i32, cols as i64) }
     }
     #[cfg(not(feature = "ggml"))]
     {
@@ -92,7 +101,13 @@ pub fn row_bytes(t: GgType, cols: usize) -> usize {
 
 /// Quantize a row-major f32 matrix to ggml blocks.
 pub fn quantize(t: GgType, w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    assert_eq!(
+        w.len(),
+        rows * cols,
+        "weight length does not match {rows}x{cols}"
+    );
     let rb = row_bytes(t, cols);
+    #[cfg_attr(not(feature = "ggml"), allow(unused_mut))]
     let mut out = vec![0u8; rb * rows];
     #[cfg(feature = "ggml")]
     {
@@ -100,6 +115,8 @@ pub fn quantize(t: GgType, w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
         out.par_chunks_mut(rb * 64).enumerate().for_each(|(c, o)| {
             let r0 = c * 64;
             let rn = o.len() / rb;
+            // SAFETY: `o` holds exactly `rn` rows of `rb` bytes and `w[r0 * cols..]` holds at
+            // least `rn * cols` floats (asserted above), which is all the quantizer touches.
             unsafe {
                 ffi::tidal_ggml_quantize(
                     t as i32,
@@ -114,11 +131,20 @@ pub fn quantize(t: GgType, w: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     out
 }
 
+/// Dequantize one row of ggml blocks into `out` (its length is the number of weights).
 pub fn dequant_row(t: GgType, row: &[u8], out: &mut [f32]) {
     #[cfg(feature = "ggml")]
-    unsafe {
-        init();
-        ffi::tidal_ggml_dequant_row(t as i32, row.as_ptr(), out.as_mut_ptr(), out.len() as i64)
+    {
+        assert!(
+            row.len() >= row_bytes(t, out.len()),
+            "row too short for {} weights",
+            out.len()
+        );
+        // SAFETY: `row` holds the blocks for `out.len()` weights (checked above) and `out` has
+        // room for them.
+        unsafe {
+            ffi::tidal_ggml_dequant_row(t as i32, row.as_ptr(), out.as_mut_ptr(), out.len() as i64)
+        }
     }
     #[cfg(not(feature = "ggml"))]
     {
@@ -134,9 +160,16 @@ pub fn matmul(t: GgType, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize
         use rayon::prelude::*;
         let simd = init();
         let rb = row_bytes(t, cols);
+        assert!(w.len() >= rb * rows, "weights too short for {rows}x{cols}");
+        assert!(x.len() >= n * cols && out.len() >= n * rows);
+        // SAFETY: pure size arithmetic in the shim.
         let ab = unsafe { ffi::tidal_ggml_act_row_size(t as i32, cols as i64) };
+        // activations are quantised once (Q8_0 for Q8_0 weights, Q8_K for the K-quants), as
+        // ggml's vec_dot kernels expect
         let mut xq = vec![0u8; ab * n];
         for b in 0..n {
+            // SAFETY: `x[b * cols..]` has `cols` floats and `xq[b * ab..]` has `ab` bytes, the
+            // size the shim reported for one quantised activation row.
             unsafe {
                 ffi::tidal_ggml_quantize_act(
                     t as i32,
@@ -154,6 +187,8 @@ pub fn matmul(t: GgType, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize
             for (i, oi) in o.chunks_mut(n).enumerate() {
                 let wr = w[(r0 + i) * rb..].as_ptr();
                 for (b, ob) in oi.iter_mut().enumerate() {
+                    // SAFETY: row `r0 + i` lies inside `w` (asserted above) and `xq[b * ab..]` is
+                    // one quantised activation row of `cols` values.
                     *ob = unsafe {
                         ffi::tidal_ggml_dot(t as i32, simd, cols as i32, wr, xq[b * ab..].as_ptr())
                     };
