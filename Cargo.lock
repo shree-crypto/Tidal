@@ -767,7 +767,9 @@ name = "tidal-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "half",
  "rayon",
+ "safetensors",
  "serde_json",
  "tidal-core",
  "tokenizers",
