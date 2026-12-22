@@ -136,8 +136,20 @@ fn nested_err(w: &[f32], imp: &[f32], s: f32, m: f32, c: &[u8; G], alpha: f32) -
 /// weighted least squares. `imp` holds per-weight importance (for example mean x^2 of the
 /// input column from a calibration run); `alpha` weighs the 4-bit error against the base error.
 pub fn quantize_group4_search(w: &[f32], imp: Option<&[f32]>, alpha: f32) -> (f16, f16, [u8; G]) {
-    const ONES: [f32; G] = [1.0; G];
-    let imp = imp.unwrap_or(&ONES);
+    // Without calibration data, weigh each weight as llama.cpp's k-quants do
+    // (make_qkx2_quants for Q4_K: rms of the group + |w|), so the clipping search does not
+    // trade away large weights, which matter most, for a lower plain squared error.
+    let mut own = [0f32; G];
+    let imp = match imp {
+        Some(v) => v,
+        None => {
+            let rms = (w.iter().map(|x| x * x).sum::<f32>() / G as f32).sqrt();
+            for (o, x) in own.iter_mut().zip(w) {
+                *o = rms + x.abs();
+            }
+            &own
+        }
+    };
     let mut mn = f32::INFINITY;
     let mut mx = f32::NEG_INFINITY;
     for &x in w {
@@ -1326,6 +1338,24 @@ mod tests {
         *seed ^= *seed >> 7;
         *seed ^= *seed << 17;
         ((*seed >> 11) as f64 / (1u64 << 53) as f64) as f32 * 2.0 - 1.0
+    }
+
+    /// With no calibration data the search weighs weights by size (as llama.cpp's k-quants do),
+    /// so a group's largest weight is not clipped to save error on the small ones.
+    #[test]
+    fn search_keeps_the_largest_weight() {
+        let mut w = [0f32; G];
+        for (i, x) in w.iter_mut().enumerate() {
+            *x = ((i * 37 % 64) as f32 - 32.0) * 0.001;
+        }
+        w[5] = 0.4;
+        let at = |s: f16, m: f16, c: &[u8; G]| m.to_f32() + c[5] as f32 * s.to_f32();
+        let (s, m, c) = quantize_group4(&w);
+        let rtn = (at(s, m, &c) - w[5]).abs();
+        let (s, m, c) = quantize_group4_search(&w, None, 0.5);
+        let srch = (at(s, m, &c) - w[5]).abs();
+        // unweighted search clipped it to about 0.02 off; weighted, it stays within 0.004
+        assert!(srch < 0.01, "largest weight off by {srch} (min/max: {rtn})");
     }
 
     #[test]

@@ -157,6 +157,8 @@ Shared-prefix KV caching (vLLM's design, raw: first three lines of
 84 MB → 29 MB plus 24 MB shared, identical output tokens. With 8 agents, 2,352 of 2,984 prompt
 tokens were reused.
 
+**Superseded by the December 22 rerun below: llama.cpp's 9.1 tok/s did not reproduce.**
+
 Bigger than RAM, process in a 3.2 GB memory cgroup, file pages evicted before each run
 (median of 2, raw: [cg2.txt](results/cg2.txt)):
 
@@ -728,6 +730,29 @@ default, ran four times: 8.12, 8.00, 8.12, 8.04 (mean 8.07).
   re-rotating packed 4-bit keys to a new position adds error. Cheaper restoration is covered
   instead by incremental spills and KV restore during the tool wait (below).
 
+## TinyMixtral perplexity gap (December 22)
+
+The first laptop run (Radeon 820M, TinyMixtral-4x248M-MoE, `--dense q4k --quant search` pack)
+scored perplexity 6948 on the iGPU against 2508 for llama.cpp Q4_K_M. Reproduced here on WikiText-2
+(first 60,000 characters, 512-token windows, last 256 tokens of 3 windows scored, as
+`llama-perplexity --chunks 3`):
+
+| Exact 4-bit experts | Perplexity |
+|---|---:|
+| llama.cpp f16 / Q4_K_M | 3515 / 3253 (each about +/- 400) |
+| Tidal, kit pack (q4k dense, searched scales), CPU | 6028 |
+| same pack, wgpu / ggml Vulkan on Mesa lavapipe (no BOS) | 4772 / 5010 (CPU 4771) |
+| Tidal, bf16 dense, min/max scales | 3773 |
+| Tidal, bf16 dense, searched scales, before / after this change | 5950 / 4599 |
+
+The GPU paths agree with the CPU, so no GPU bug showed up here (the Radeon driver itself is
+untested). Two causes, both fixed: `tidal ppl` did not start each window with BOS as
+llama-perplexity does (Llama and Mixtral expect it), and the scale search, with no calibration
+data, weighed every weight the same and so clipped a group's largest weights. It now weighs them as
+llama.cpp's k-quants do (group rms + |w|). On OLMoE the change also helps a little: base planes
+10.21 to 10.11, top-2 Tidal (300 MB, 25 MB/token) 8.18 to 8.11, WikiText first 12,000
+characters. On TinyMixtral, a weak model (top-1 about 3%), min/max scales still beat searched ones.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
@@ -737,3 +762,31 @@ default, ran four times: 8.12, 8.00, 8.12, 8.04 (mean 8.07).
 - A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
 - A task benchmark against the 88% quality bar, and energy per token.
 - magnitude itself as a baseline (it does not run OLMoE or Qwen3-MoE), and StrataFlux or RapidMoE.
+
+## Launch rerun, bigger than RAM (December 22)
+
+Commit d0b18f2, same kind of 4-core VM (Intel Xeon 2.30 GHz, AVX2, AVX-VNNI), 4 threads. Pack
+`--dense q4k --quant search` plus `tidal profile`. llama.cpp commit 927f2a2 built from source,
+allenai's Q4_K_M and Q2_K GGUFs. Each run in a 3.2 GB (3.2e9 bytes) cgroup v1 memory limit, the
+file's pages evicted (`posix_fadvise` DONTNEED) before each run, peak usage confirmed at the cap.
+Two alternating rounds. Text: first 12,000 characters of llama.cpp's `wiki.test.raw`, context 512,
+second half of each window scored (1,280 tokens). Raw: [results/launch-dec22/](results/launch-dec22/).
+
+| Run | Round 1 | Round 2 |
+|---|---:|---:|
+| Tidal `ppl`, top-4, 500 MB cache, 50 MB/token: perplexity | 7.278 | 7.352 |
+| same run: decode tok/s, SSD MB/token | 16.6, 37.3 | 17.9, 37.4 |
+| Tidal `run`, 256 tokens, same settings: tok/s | 19.29 | 18.39 |
+| llama.cpp Q4_K_M, `llama-bench -n 256 --repack 0 -lm mmap`: tok/s | 18.71 | 19.18 |
+| llama.cpp Q2_K, same: tok/s | 31.81 | 30.97 |
+
+llama.cpp perplexity, same text, in RAM: Q4_K_M 6.9145, Q2_K 8.7916. With `--repack 1` (the
+default), llama-bench was killed by the cgroup's OOM killer (3.1 GB anonymous memory).
+
+Tighter caps, one run each, 128 tokens: llama.cpp Q4_K_M 18.49 tok/s at 3.2 GB, 18.49 at 2.8 GB,
+15.93 at 2.5 GB; Tidal top-4 18.77 at 2.8 GB (300 MB cache), 20.29 at 2.6 GB (150 MB cache,
+perplexity not measured).
+
+Result: on this VM, under a memory cap, Tidal and llama.cpp Q4_K_M decode at about the same
+speed, and llama.cpp's perplexity is about 5% lower. The December 21 figure of 9.1 tok/s for
+llama.cpp under the cap did not reproduce.
