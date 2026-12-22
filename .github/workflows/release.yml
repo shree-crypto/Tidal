@@ -19,8 +19,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # the release binary carries the GPU backend (--gpu on); it stays off unless asked for
-      - run: cargo build --release --workspace --locked --features tidal-cli/gpu
+      - name: Install Vulkan (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libvulkan-dev
+      - name: Install Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        env:
+          VULKAN_VERSION: 1.4.357.0
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+      # the release binary carries both GPU backends (--gpu on: llama.cpp's Vulkan code first);
+      # they stay off unless asked for
+      - run: cargo build --release --workspace --locked --features tidal-cli/vulkan,tidal-cli/gpu
       - shell: bash
         # same environment-dependent vendored tests that ci.yml skips
         run: cargo test --release --workspace -- --test-threads=2 --skip aligned_range_with_headroom_eliminates_bounce_copies --skip contiguous_aligned_multipart_piece_lands_direct_via_preadv --skip dynamic_dispatch_coalescing_scales_with_queued_demand

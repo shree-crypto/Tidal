@@ -42,13 +42,15 @@ page cache dropped before each run):
 |---|---:|---:|
 | llama.cpp Q4_K_M (mmap, pages from the SSD) | 9.1 | 7.23 |
 | llama.cpp Q2_K (fits in RAM) | 23.2 | 9.33 |
-| **Tidal, top 4 experts refined, 500 MB cache** | **16.2** | **7.85**\* |
+| **Tidal, top 4 experts refined, 500 MB cache** | **16.2**\* | **7.67** |
 
-Speed and perplexity come from separate runs with the same settings. \*The raw output of the 7.85
-perplexity run was not saved; it will be re-run (see [docs/RESULTS.md](docs/RESULTS.md)).
+Speed and perplexity come from separate runs with the same settings. The perplexity is from
+December 22, with the techniques taken from PagedMoE; it was 7.83 before them. \*The speed is
+from the December 21 build; on this VM those techniques made Tidal-mode decode about 4% slower
+(details in [docs/RESULTS.md](docs/RESULTS.md#pagedmoe-techniques-december-22)).
 
-So when the model does not fit, Tidal runs about **1.8x faster than llama.cpp's Q4_K_M** at 9%
-higher perplexity, and gives **16% lower perplexity than Q2_K** at about 70% of its speed.
+So when the model does not fit, Tidal runs about **1.7-1.8x faster than llama.cpp's Q4_K_M** at 6%
+higher perplexity, and gives **18% lower perplexity than Q2_K** at about 70% of its speed.
 
 **Other measured effects**
 
@@ -84,6 +86,9 @@ hf download allenai/OLMoE-1B-7B-0924 --local-dir OLMoE-1B-7B-0924
 # pack it into Tidal's layout: 2-bit base planes, 2-bit refinement planes, 4-bit dense weights
 ./target/release/tidal pack --src OLMoE-1B-7B-0924 --out olmoe.tidal --dense q4k --quant search
 
+# score each expert's base-plane error (seconds; decode uses it to pick which experts to refine)
+./target/release/tidal profile --pack olmoe.tidal
+
 # generate
 ./target/release/tidal run --pack olmoe.tidal --prompt "The capital of France is" --n 32 \
     --mode tidal --refine-top 4 --budget-mb 50 --cache-mb 500
@@ -94,6 +99,7 @@ Other commands:
 | Command | What it does |
 |---|---|
 | `tidal pack` | convert a Hugging Face checkpoint into a pack (`--dense`, `--quant`) |
+| `tidal profile` | score every expert's base-plane error into `profile.bin` (after PagedMoE) |
 | `tidal run` | generate text for one prompt |
 | `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
 | `tidal ppl` | perplexity on a text file through the real decode path |
@@ -117,8 +123,10 @@ cargo doc --no-deps -p tidal-core --open   # API docs for the library
 - **Windows from Linux:** `.cargo/config.toml` sets the MinGW linker, so
   `cargo build --release --target x86_64-pc-windows-gnu` works once `x86_64-w64-mingw32-gcc` and
   that Rust target are installed.
-- **GPU (Windows and Linux; macOS untested):** `cargo build --release -p tidal-cli --features gpu`, then
-  `--gpu on`. Release binaries include it. Checked on a software Vulkan driver only.
+- **GPU:** `cargo build --release -p tidal-cli --features vulkan` (llama.cpp's ggml Vulkan code;
+  needs the Vulkan headers), `--features cuda` (CUDA toolkit), or `--features gpu` (Tidal's own
+  wgpu shaders, no SDK), then `--gpu on`. Release binaries include Vulkan and wgpu. Checked on a
+  software Vulkan driver only.
 - **Optional features (Linux only, untested on real hardware):** `--features pjrt` for TPU and
   Trainium/Inferentia through PJRT plugins, `--features hf3fs` for DeepSeek 3FS reads. Build them
   with `cargo build --release -p tidal-cli --features pjrt,hf3fs`.
@@ -158,11 +166,19 @@ Details: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## What is new and what is not
 
-Precision-tiered expert offloading is published work (StrataFlux, RapidMoE, APRO-MoE), and
+Precision-tiered expert offloading is published work (StrataFlux, RapidMoE, APRO-MoE, PagedMoE), and
 predicting the next layer's experts is known as pre-gating. Shared-prefix KV caching follows vLLM.
 Tidal implements these together in one engine. As far as we found, **lending paused agents' KV
 memory to the expert cache** is new. Tidal has not yet been benchmarked against StrataFlux or
 RapidMoE.
+
+Six more techniques that build on named prior work are in, behind flags and off by default:
+agent priority for the SSD budget (`bench --priority on`), tail prefill (`--prefill tail:N`),
+prefill forecast (`--forecast-slots`), resume-time restore (`bench --restore on`), a power- and
+heat-aware budget (`--power-aware on`, untested on a laptop) and a sensitivity floor
+(`--floor-mb`). Agent priority read 22–28% less from the SSD at the same mean perplexity;
+the others helped little or only in one setting. See
+[docs/RESULTS.md](docs/RESULTS.md#six-techniques-december-22).
 
 ## Status and limitations
 
@@ -173,9 +189,9 @@ Tidal is a research prototype (v0.1, December 2026). Be aware that:
 - Tested models: OLMoE-1B-7B, and a tiny random Qwen3-MoE (40 of 40 positions match
   transformers). Mixtral is implemented but untested. No model larger than 7B has been run yet.
 - Quality is measured as perplexity only, not yet on task benchmarks.
-- GPU (`--features gpu`, then `--gpu on`): experts run on any Vulkan, DirectX 12 or Metal GPU. It
-  matches the CPU on OLMoE but has only run on a software Vulkan driver, so its speed on a real GPU
-  is unknown. There is no NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has both. The TPU
+- GPU (`--features vulkan`, `cuda` or `gpu`, then `--gpu on`): experts run on llama.cpp's Vulkan
+  or CUDA code, or on Tidal's wgpu shaders. Both match the CPU on OLMoE but have only run on a
+  software Vulkan driver, so speed on a real GPU is unknown; CUDA has only been compiled. There is no NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has both. The TPU
   and Trainium/Inferentia path (`--features pjrt`) and the DeepSeek 3FS reader
   (`--features hf3fs`) build in CI on Linux but have never run on that hardware.
 - Model requirements: hidden size and expert size are multiples of 64, head size a multiple of 32,

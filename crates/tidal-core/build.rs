@@ -34,6 +34,8 @@ fn main() {
     }
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let v = std::path::Path::new("../../vendor/ggml");
+    let full = std::env::var_os("CARGO_FEATURE_GGML_GPU").is_some();
+
     let common = |b: &mut cc::Build| {
         b.include(v.join("include"))
             .include(v.join("src"))
@@ -45,10 +47,15 @@ fn main() {
             .flag_if_supported("-std=gnu11");
     };
     // portable part: reference quantizers + generic kernels + our shim
+    // (with a GPU backend, ggml-quants.c and the symbols the shim stubs come from libggml-base)
     let mut b = cc::Build::new();
     common(&mut b);
-    b.file(v.join("src/ggml-quants.c"))
-        .file(v.join("src/ggml-cpu/quants.c"))
+    if full {
+        b.define("TIDAL_FULL_GGML", None).file("csrc/ggml_gpu.c");
+    } else {
+        b.file(v.join("src/ggml-quants.c"));
+    }
+    b.file(v.join("src/ggml-cpu/quants.c"))
         .file("csrc/ggml_shim.c");
     b.compile("tidal_ggml_base");
     // SIMD part (x86-64 only for now)
@@ -69,4 +76,102 @@ fn main() {
     }
     s.compile("tidal_ggml_simd");
     println!("cargo:rustc-check-cfg=cfg(tidal_ggml_simd)");
+    // after our own archives, so the linker resolves their references into ggml-base
+    if full {
+        build_ggml_gpu(v);
+    }
+}
+
+/// Build ggml (core + Vulkan and/or CUDA backend) with CMake, as llama.cpp does, and link it.
+/// The CPU backend is left out: Tidal has its own CPU kernels and compiles ggml's quant kernels
+/// itself (above), so nothing is defined twice.
+fn build_ggml_gpu(v: &std::path::Path) {
+    let vulkan = std::env::var_os("CARGO_FEATURE_VULKAN").is_some();
+    let cuda = std::env::var_os("CARGO_FEATURE_CUDA").is_some();
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let windows = target.contains("windows");
+    let msvc = target.contains("msvc");
+    let dir = std::fs::canonicalize(v).expect("vendor/ggml");
+    // Windows canonical paths start with \\?\, which CMake's ExternalProject cannot use
+    let dir = match dir.to_str().and_then(|d| d.strip_prefix(r"\\?\")) {
+        Some(d) => std::path::PathBuf::from(d),
+        None => dir,
+    };
+    println!("cargo:rerun-if-changed=csrc/ggml_gpu.c");
+    println!("cargo:rerun-if-env-changed=GGML_VULKAN_SHADERC_SOURCE_DIR");
+    println!("cargo:rerun-if-env-changed=TIDAL_CUDA_ARCH");
+    let mut c = cmake::Config::new("csrc/ggml-gpu");
+    c.define("TIDAL_GGML_DIR", &dir)
+        .define("GGML_CPU", "OFF")
+        .define("GGML_NATIVE", "OFF")
+        .define("GGML_OPENMP", "OFF")
+        .define("GGML_BACKEND_DL", "OFF")
+        .define("GGML_CCACHE", "OFF")
+        .define("BUILD_SHARED_LIBS", "OFF")
+        .profile("Release")
+        .build_target("ggml");
+    if vulkan {
+        c.define("GGML_VULKAN", "ON");
+        // offline builds: a local Shaderc checkout (utils/git-sync-deps) instead of a download
+        if let Ok(d) = std::env::var("GGML_VULKAN_SHADERC_SOURCE_DIR") {
+            c.define("GGML_VULKAN_SHADERC_SOURCE_DIR", d);
+        }
+    }
+    println!("cargo:rerun-if-env-changed=GGML_CUDA_CCCL_VERSION");
+    if cuda {
+        // CUDA toolkits older than 13.5 need a newer CCCL, as in llama.cpp's own CI
+        if let Ok(v) = std::env::var("GGML_CUDA_CCCL_VERSION") {
+            c.define("GGML_CUDA_CCCL_VERSION", v);
+        }
+        // NCCL (multi-GPU collectives) would add a link dependency Tidal does not need
+        c.define("GGML_CUDA_NCCL", "OFF");
+        c.define("GGML_CUDA", "ON").define(
+            "CMAKE_CUDA_ARCHITECTURES",
+            std::env::var("TIDAL_CUDA_ARCH").unwrap_or_else(|_| "75;86;89".into()),
+        );
+    }
+    let out = c.build().join("build");
+    // single-config generators put libraries in the directory, multi-config (MSVC) in Release/
+    for sub in [
+        "ggml/src",
+        "ggml/src/ggml-vulkan",
+        "ggml/src/ggml-cuda",
+        "vk-shaderc/lib",
+    ] {
+        println!("cargo:rustc-link-search=native={}", out.join(sub).display());
+        println!(
+            "cargo:rustc-link-search=native={}",
+            out.join(sub).join("Release").display()
+        );
+    }
+    println!("cargo:rustc-link-lib=static=ggml");
+    if vulkan {
+        println!("cargo:rustc-link-lib=static=ggml-vulkan");
+        println!("cargo:rustc-link-lib=static=shaderc_combined");
+        if windows {
+            if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+                println!("cargo:rustc-link-search=native={sdk}/Lib");
+            }
+            println!("cargo:rustc-link-lib=vulkan-1");
+        } else {
+            println!("cargo:rustc-link-lib=vulkan");
+        }
+    }
+    if cuda {
+        println!("cargo:rustc-link-lib=static=ggml-cuda");
+        if let Ok(p) = std::env::var("CUDA_PATH") {
+            println!("cargo:rustc-link-search=native={p}/lib64");
+            println!("cargo:rustc-link-search=native={p}/lib/x64");
+        }
+        println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64");
+        // libcuda comes with the driver; the toolkit's stub lets machines without one link
+        println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64/stubs");
+        for l in ["cudart", "cublas", "cublasLt", "cuda"] {
+            println!("cargo:rustc-link-lib={l}");
+        }
+    }
+    println!("cargo:rustc-link-lib=static=ggml-base");
+    if !msvc {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
 }

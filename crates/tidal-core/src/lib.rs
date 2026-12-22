@@ -17,6 +17,7 @@
 //! - [`ggml`]: llama.cpp's ggml Q4_K / Q8_0 / Q6_K kernels for dense weights.
 //! - [`dio`], [`store`]: unbuffered SSD reads and the refinement-plane cache ([`store::ExpertStore`]).
 //! - [`kv`]: the f32 or 4-bit KV cache and shared prompt-prefix blocks.
+//! - [`profile`]: per-expert base tables and error scores (`profile.bin`, from PagedMoE).
 //! - [`model`]: the forward pass and the per-token refinement policy ([`model::Model`]).
 //! - [`sched`]: several agents on one model, with KV spill and memory lending on pause.
 //! - `pjrt`, `hf3fs` (Linux, behind the `pjrt` and `hf3fs` features): accelerator plugins and the
@@ -27,7 +28,11 @@
 
 pub mod config;
 pub mod dio;
+#[cfg(feature = "gpu-any")]
+pub mod experts_gpu;
 pub mod ggml;
+#[cfg(feature = "ggml-gpu")]
+pub mod ggml_gpu;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(all(feature = "hf3fs", target_os = "linux"))]
@@ -37,6 +42,8 @@ pub mod model;
 pub mod pack;
 #[cfg(all(feature = "pjrt", target_os = "linux"))]
 pub mod pjrt;
+pub mod power;
+pub mod profile;
 pub mod quant;
 pub mod sched;
 pub mod store;

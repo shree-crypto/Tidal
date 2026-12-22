@@ -3,14 +3,18 @@
 Runs Tidal and llama.cpp side by side on the same model (OLMoE-1B-7B) on your PC and writes one
 results file.
 
-1. Put `tidal.exe` (from a release, or built with `cargo build --release --features tidal-cli/gpu`) next to
+1. Put `tidal.exe` (from a release, or built with `cargo build --release --features tidal-cli/vulkan,tidal-cli/gpu`) next to
    `tidal-laptop.ps1`.
 2. Plug in the charger and close other apps.
 3. In PowerShell in that folder: `powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all`
 4. Optional, slower: `-Step quality` (perplexity in four modes, scored the same way as llama.cpp).
 5. Optional: `-Step glimmer` runs Muse-Glimmer 1.5 30B (Unsloth's 2-bit GGUF, 10.7 GB download) on
    llama.cpp's CPU and iGPU builds. It is a dense model, so Tidal cannot run it yet.
-6. The results are in `%USERPROFILE%\tidal-kit\results\tidal-results.txt`. Please attach
+6. Optional: `-Step power` tests the power- and heat-aware SSD budget: it reads the power source
+   and SSD temperature on the charger, asks you to unplug, then runs 4 agents on battery with
+   `--power-aware on`. Windows reports the power source; SSD temperature is not read on Windows
+   yet.
+7. The results are in `%USERPROFILE%\tidal-kit\results\tidal-results.txt`. Please attach
    that file to an issue in the repository.
 
 Single steps can be run on their own with `-Step check|setup|pack|bench|gpu|llama|summary`; `-Work`
