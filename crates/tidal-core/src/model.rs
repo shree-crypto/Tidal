@@ -233,6 +233,9 @@ pub struct Model {
     dense: AlignedBuf,
     /// Expert planes: base in RAM, low planes read from SSD into a bounded cache.
     pub store: ExpertStore,
+    /// Decoder layers this model holds: all of them, or one pipeline stage's contiguous shard
+    /// (see [`Model::load_layers`] and `stage.rs`).
+    pub layers: std::ops::Range<usize>,
     inv_freq: Vec<f32>,
     /// Refinement counters.
     pub stats: ModelStats,
@@ -318,29 +321,50 @@ impl Model {
     /// Load the pack in `dir`: read `dense.bin` and the base planes into RAM and start the
     /// refinement cache (`cache_bytes`) with `readers` SSD reader threads.
     pub fn load(dir: &Path, cache_bytes: usize, readers: usize, direct: bool) -> Result<Self> {
+        Self::load_layers(dir, None, cache_bytes, readers, direct)
+    }
+
+    /// Like [`Model::load`], but holding only decoder layers `layers` (a pipeline stage): only
+    /// their dense tensors and base planes are read, plus the embedding table on the first
+    /// stage and the final norm and head on the last. `None` loads every layer.
+    pub fn load_layers(
+        dir: &Path,
+        layers: Option<std::ops::Range<usize>>,
+        cache_bytes: usize,
+        readers: usize,
+        direct: bool,
+    ) -> Result<Self> {
         let meta = PackMeta::load(dir)?;
         let cfg = meta.config.clone();
-        let mut dense = AlignedBuf::new(meta.dense_bytes);
-        std::fs::File::open(dir.join("dense.bin"))
-            .context("open dense.bin")?
-            .read_exact(&mut dense.as_mut_slice()[..meta.dense_bytes])
-            .context("read dense.bin")?;
-        let store = ExpertStore::open(dir, &meta, cache_bytes, readers, direct)?;
+        let layers = layers.unwrap_or(0..cfg.layers);
+        let store =
+            ExpertStore::open_layers(dir, &meta, layers.clone(), cache_bytes, readers, direct)?;
+        let (dense, names) = if layers == (0..cfg.layers) {
+            let mut dense = AlignedBuf::new(meta.dense_bytes);
+            std::fs::File::open(dir.join("dense.bin"))
+                .context("open dense.bin")?
+                .read_exact(&mut dense.as_mut_slice()[..meta.dense_bytes])
+                .context("read dense.bin")?;
+            let names = meta
+                .dense
+                .iter()
+                .map(|(k, r)| (k.clone(), (r.offset, r.bytes, r.rows, r.cols, r.dtype)))
+                .collect();
+            (dense, names)
+        } else {
+            load_dense_shard(dir, &meta, &layers)?
+        };
         let profile = Profile::load(dir, &cfg)?;
         let hd = cfg.head_dim;
         let inv_freq = (0..hd / 2)
             .map(|i| 1.0 / cfg.rope_theta.powf(2.0 * i as f32 / hd as f32))
-            .collect();
-        let names = meta
-            .dense
-            .iter()
-            .map(|(k, r)| (k.clone(), (r.offset, r.bytes, r.rows, r.cols, r.dtype)))
             .collect();
         Ok(Self {
             cfg,
             meta,
             dense,
             store,
+            layers,
             inv_freq,
             stats: ModelStats::default(),
             names,
@@ -360,6 +384,10 @@ impl Model {
     /// Returns a description of the device.
     #[cfg(feature = "gpu-any")]
     pub fn enable_gpu(&mut self, backend: &str, slots: usize) -> Result<String> {
+        anyhow::ensure!(
+            self.layers == (0..self.cfg.layers),
+            "the GPU backend runs whole models only, not a pipeline stage"
+        );
         let c = &self.cfg;
         let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
         let shape = crate::experts_gpu::Shape {
@@ -440,7 +468,7 @@ impl Model {
 
     /// Bytes of dense weights held in RAM.
     pub fn dense_bytes(&self) -> usize {
-        self.meta.dense_bytes
+        self.dense.as_slice().len().min(self.meta.dense_bytes)
     }
 
     fn rec(&self, name: &str) -> DenseRec {
@@ -594,7 +622,7 @@ impl Model {
     /// An empty session with a KV cache in format `kv`.
     pub fn new_session(&self, kv: KvMode) -> Session {
         Session {
-            kv: KvCache::new(kv, self.cfg.layers, self.cfg.kv_dim(), self.cfg.head_dim),
+            kv: KvCache::new(kv, self.layers.len(), self.cfg.kv_dim(), self.cfg.head_dim),
             tokens: Vec::new(),
             cand_uses: 0,
             cand_refined: 0,
@@ -674,7 +702,7 @@ impl Model {
         };
 
         // lookahead: queue refinements for the predicted top-R experts of the next layer
-        if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {
+        if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < self.layers.end {
             let pred = self.route(l + 1, x, n);
             for (t, p) in pred.iter().enumerate() {
                 let b = pc.bucket[t];
@@ -1014,6 +1042,31 @@ impl Model {
         all_logits: bool,
         force_prefill: bool,
     ) -> Vec<Vec<f32>> {
+        match self.forward_stage(sessions, toks, None, opts, all_logits, force_prefill) {
+            StageOut::Logits(v) => v,
+            StageOut::Hidden(_) => panic!(
+                "this model holds layers {}..{} of {}; run it through forward_stage",
+                self.layers.start, self.layers.end, self.cfg.layers
+            ),
+        }
+    }
+
+    /// [`Model::forward_batch`] for one pipeline stage. `input` is the hidden state entering
+    /// this stage's first layer (`[toks.len(), hidden]`), or `None` on the first stage, which
+    /// embeds the tokens. A stage that ends before the last layer returns the hidden state
+    /// leaving it; the last stage returns logits. Each stage keeps the KV of its own layers in
+    /// its sessions, so only `hidden` floats per token cross a stage boundary. `force_prefill`
+    /// applies the prefill precision policy even to one token per session, as
+    /// [`Model::prefill_batch`] does.
+    pub fn forward_stage(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        input: Option<&[f32]>,
+        opts: &RunOpts,
+        all_logits: bool,
+        force_prefill: bool,
+    ) -> StageOut {
         let cfg = &self.cfg;
         let n = toks.len();
         let ns = sessions.len();
@@ -1062,11 +1115,26 @@ impl Model {
         } else {
             self.stats.prefill_tokens.fetch_add(n as u64, Relaxed);
         }
-        let mut hs = vec![0f32; n * hdim];
-        for (i, &(_, t)) in toks.iter().enumerate() {
-            self.embed(t, &mut hs[i * hdim..(i + 1) * hdim]);
-        }
-        for l in 0..cfg.layers {
+        let mut hs = match input {
+            Some(x) => {
+                assert_eq!(x.len(), n * hdim, "stage input must be [tokens, hidden]");
+                x.to_vec()
+            }
+            None => {
+                assert_eq!(
+                    self.layers.start, 0,
+                    "a later stage needs its input hidden state"
+                );
+                let mut hs = vec![0f32; n * hdim];
+                for (i, &(_, t)) in toks.iter().enumerate() {
+                    self.embed(t, &mut hs[i * hdim..(i + 1) * hdim]);
+                }
+                hs
+            }
+        };
+        let l0 = self.layers.start;
+        for l in self.layers.clone() {
+            let kl = l - l0;
             let mut x = hs.clone();
             let an = self.vecf(&format!("l{l}.attn_norm"));
             norm_rows(&mut x, hdim, an, cfg.rms_eps);
@@ -1110,13 +1178,13 @@ impl Model {
                 self.rope(&mut k[i * kvd..(i + 1) * kvd], cfg.kv_heads, pos[i]);
                 sessions[s]
                     .kv
-                    .push(l, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
+                    .push(kl, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
             }
             let mut att = vec![0f32; n * qd];
             for i in 0..n {
                 let s = toks[i].0;
                 sessions[s].kv.attend(
-                    l,
+                    kl,
                     &q[i * qd..(i + 1) * qd],
                     cfg.heads,
                     pos[i] + 1,
@@ -1195,6 +1263,9 @@ impl Model {
                 p.publish(kv, tokens);
             }
         }
+        if self.layers.end < cfg.layers {
+            return StageOut::Hidden(hs);
+        }
         let fin = self.vecf("norm");
         // rows to produce logits for, grouped by session
         let mut rows: Vec<(usize, usize)> = Vec::new();
@@ -1226,7 +1297,7 @@ impl Model {
         for (k, &(s, _)) in rows.iter().enumerate() {
             out[s].extend_from_slice(&lg[k * vsz..(k + 1) * vsz]);
         }
-        out
+        StageOut::Logits(out)
     }
 }
 
@@ -1277,6 +1348,58 @@ pub fn split_shares(w: &[f64], active: &[bool], floor: f64) -> Vec<f64> {
             return out;
         }
     }
+}
+
+/// What [`Model::forward_stage`] returns.
+pub enum StageOut {
+    /// The hidden state leaving a stage that is not the last, `[tokens, hidden]`.
+    Hidden(Vec<f32>),
+    /// The last stage's logits, per session, as [`Model::forward_batch`] returns them.
+    Logits(Vec<Vec<f32>>),
+}
+
+/// Read only the dense tensors a stage holding `layers` uses into a compact buffer, and
+/// return it with the tensor index rebased onto it.
+fn load_dense_shard(
+    dir: &Path,
+    meta: &PackMeta,
+    layers: &std::ops::Range<usize>,
+) -> Result<(AlignedBuf, BTreeMap<String, DenseRec>)> {
+    use std::io::{Seek, SeekFrom};
+    let last = layers.end == meta.config.layers;
+    let tied = !meta.dense.contains_key("lm_head");
+    let wanted = |name: &str| -> bool {
+        // per-layer tensors are named `l{layer}.{what}`
+        let layer = name
+            .strip_prefix('l')
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(d, _)| d.parse::<usize>().ok());
+        match (layer, name) {
+            (Some(l), _) => layers.contains(&l),
+            (None, "embed") => layers.start == 0 || (last && tied),
+            (None, "norm" | "lm_head") => last,
+            _ => false,
+        }
+    };
+    let keep: Vec<(&String, &crate::pack::TensorRec)> =
+        meta.dense.iter().filter(|(k, _)| wanted(k)).collect();
+    // offsets stay multiples of 64, as `mat` relies on
+    let mut at = 0usize;
+    let mut placed = Vec::with_capacity(keep.len());
+    for (_, r) in &keep {
+        placed.push(at);
+        at += r.bytes.div_ceil(64) * 64;
+    }
+    let mut dense = AlignedBuf::new(at.max(64));
+    let mut f = std::fs::File::open(dir.join("dense.bin")).context("open dense.bin")?;
+    let mut names = BTreeMap::new();
+    for ((k, r), &off) in keep.iter().zip(&placed) {
+        f.seek(SeekFrom::Start(r.offset as u64))?;
+        f.read_exact(&mut dense.as_mut_slice()[off..off + r.bytes])
+            .with_context(|| format!("read {k} from dense.bin"))?;
+        names.insert((*k).clone(), (off, r.bytes, r.rows, r.cols, r.dtype));
+    }
+    Ok((dense, names))
 }
 
 /// Index of the largest value (the first one on ties).

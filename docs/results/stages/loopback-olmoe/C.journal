@@ -1,0 +1,67 @@
+sid 18f3d9b85ac52e96
+epoch 1
+tok 0 510
+tok 1 2892
+tok 2 273
+tok 3 253
+tok 4 11128
+tok 5 5173
+tok 6 8855
+tok 7 49389
+tok 8 26782
+tok 9 23419
+tok 10 9513
+tok 11 275
+tok 12 1283
+tok 13 2787
+tok 14 13
+tok 15 672
+tok 16 253
+tok 17 4782
+tok 18 5791
+tok 19 5427
+act s18f3d9b85ac52e96-p20
+done s18f3d9b85ac52e96-p20
+tok 20 6487
+tok 21 4425
+tok 22 281
+tok 23 1973
+act s18f3d9b85ac52e96-p24
+done s18f3d9b85ac52e96-p24
+tok 24 247
+tok 25 18217
+epoch 2
+tok 26 1386
+tok 27 432
+act s18f3d9b85ac52e96-p28
+done s18f3d9b85ac52e96-p28
+tok 28 7949
+tok 29 304
+tok 30 11317
+tok 31 281
+act s18f3d9b85ac52e96-p32
+done s18f3d9b85ac52e96-p32
+tok 32 11128
+tok 33 5173
+tok 34 8855
+tok 35 15
+act s18f3d9b85ac52e96-p36
+done s18f3d9b85ac52e96-p36
+tok 36 380
+tok 37 1386
+tok 38 369
+tok 39 6312
+act s18f3d9b85ac52e96-p40
+done s18f3d9b85ac52e96-p40
+tok 40 275
+tok 41 49120
+tok 42 13
+tok 43 285
+act s18f3d9b85ac52e96-p44
+done s18f3d9b85ac52e96-p44
+tok 44 253
+tok 45 806
+tok 46 6194
+tok 47 6337
+act s18f3d9b85ac52e96-p48
+done s18f3d9b85ac52e96-p48

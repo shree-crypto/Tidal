@@ -28,6 +28,13 @@
 //!   tidal gen    --pack DIR --prompts FILE.jsonl --out FILE.jsonl [--prefix-cache on] [run options]
 //!                (greedy completions of {id, prompt, max_tokens, stop} lines, with timings)
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
+//!   tidal stage-serve --pack DIR --layers FIRST:END [--listen 127.0.0.1:7070] [--key-file FILE]
+//!                [--ckpt-dir DIR] [--fail-after N] [run options]   (one pipeline stage; a
+//!                non-loopback --listen needs --key-file; see docs/STAGES.md)
+//!   tidal stage-run --pack DIR --layers 0:K --stages HOST:PORT[|SPARE:PORT][,NEXT...] --prompt TEXT
+//!                | --ids 1,2,3 [--n 64] [--wire f32|f16] [--replay steps|batch] [--ckpt-every N]
+//!                [--journal FILE] [--tool-every N --tool-log FILE] [--recover-secs 30]
+//!                [--logits on] [--out FILE.json] [--key-file FILE] [run options]
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
@@ -75,6 +82,7 @@
 
 mod http;
 mod server;
+mod stage;
 
 use tidal_core::{kv, model, pack, profile, quant, sched};
 
@@ -349,6 +357,8 @@ fn main() -> Result<()> {
             println!("tidal {v}");
             Ok(())
         }
+        "stage-serve" => stage::cmd_serve(&a),
+        "stage-run" => stage::cmd_run(&a),
         "help" | "-h" | "--help" => {
             println!("{}", usage());
             Ok(())
