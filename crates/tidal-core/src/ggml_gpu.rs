@@ -33,6 +33,7 @@ extern "C" {
         n_used: i32,
         out: *mut f32,
     ) -> i32;
+    fn tg_sync(c: *mut c_void);
     fn tg_close(c: *mut c_void);
 }
 
@@ -175,7 +176,9 @@ impl GgmlExperts {
         })
     }
 
-    fn upload(&self, ctx: *mut c_void, slot: usize, job: &Job) -> Result<()> {
+    /// Queue one expert's copy to `slot`. The returned buffers back the queued copy: keep them
+    /// until the next `tg_moe` returns.
+    fn upload(&self, ctx: *mut c_void, slot: usize, job: &Job) -> Result<[Vec<u8>; 3]> {
         let sh = &self.shape;
         let (h, inter) = (sh.hidden, sh.inter);
         let conv = |k: usize, rows: usize, cols: usize| {
@@ -192,7 +195,7 @@ impl GgmlExperts {
         let rc = unsafe { tg_upload(ctx, slot as i32, g.as_ptr(), u.as_ptr(), d.as_ptr()) };
         ensure!(rc == 0, "GPU upload failed ({rc})");
         self.uploads.fetch_add(1, Relaxed);
-        Ok(())
+        Ok([g, u, d])
     }
 }
 
@@ -221,6 +224,7 @@ impl ExpertGpu for GgmlExperts {
         c.clock += 1;
         let now = c.clock;
         let mut ids = Vec::with_capacity(total);
+        let mut queued = Vec::new(); // host copies of queued uploads, read until tg_moe returns
         for j in jobs {
             let key = ((l * self.shape.experts + j.expert) as u32, j.low.is_some());
             let slot = match c.map.get_mut(&key) {
@@ -243,7 +247,13 @@ impl ExpertGpu for GgmlExperts {
                             s
                         }
                     };
-                    self.upload(*ctx, s, j)?;
+                    match self.upload(*ctx, s, j) {
+                        Ok(b) => queued.push(b),
+                        Err(e) => {
+                            unsafe { tg_sync(*ctx) }; // finish queued copies before their buffers go
+                            return Err(e);
+                        }
+                    }
                     c.map.insert(key, (s, now));
                     s
                 }
@@ -265,6 +275,7 @@ impl ExpertGpu for GgmlExperts {
                 y.as_mut_ptr(),
             )
         };
+        drop(queued);
         ensure!(rc == 0, "GPU compute failed ({rc})");
         Ok(y)
     }
