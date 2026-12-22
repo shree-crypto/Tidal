@@ -239,7 +239,7 @@ with the `tools/laptop-kit` output.
 | `crates/tidal-cli` | The `tidal` command |
 | `tools/parity` | Parity checks against Hugging Face transformers |
 | `tools/laptop-kit` | One-command Windows benchmark against llama.cpp |
-| `tools/stages` | Two-stage parity, latency and recovery drills over loopback ([docs/STAGES.md](docs/STAGES.md)) |
+| `tools/stages` | Two-stage parity, latency and recovery drills over loopback ([docs/STAGES.md](docs/STAGES.md)); fleet simulation ([docs/FLEET.md](docs/FLEET.md)) |
 | `docs/` | Design notes and full results; raw result files in `docs/results/` |
 | `vendor/` | Third-party code, see below |
 
