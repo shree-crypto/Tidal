@@ -75,7 +75,7 @@
 //!                              expert colder than every cached one)
 //!   --half-life H              mass: tokens (default 1024); freq: forward passes (default 16)
 //!   --prefetch-hot on|off      mass/freq policy: spend leftover budget on hot experts (default on)
-//!   --kv q4|f32                KV cache format (default q4)
+//!   --kv k8v4|q4|f32           KV cache format (default k8v4: 8-bit keys, 4-bit values)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
 //!   --readers 4                SSD reader threads
@@ -202,7 +202,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
 }
 
 fn kv_mode(a: &Args) -> Result<KvMode> {
-    KvMode::parse(&a.s("kv", "q4")).context("--kv must be q4 or f32")
+    KvMode::parse(&a.s("kv", "k8v4")).context("--kv must be k8v4, q4 or f32")
 }
 
 fn bytes_arg(a: &Args, key: &str, default: f64, unit: f64) -> Result<usize> {
@@ -671,7 +671,7 @@ fn cmd_ppl(a: &Args) -> Result<()> {
     let dec_bytes = (m.store.stats.bytes_read.load(Relaxed) - b0 - pre_bytes) as f64;
     let res = serde_json::json!({
         "mode": a.s("mode", "tidal"), "budget_mb": opts.budget_bytes as f64 / 1e6, "refine_top": opts.refine_top,
-        "kv": a.s("kv", "q4"), "lookahead": opts.lookahead, "cache_mb": a.n("cache-mb", 1024.0f64)?,
+        "kv": a.s("kv", "k8v4"), "lookahead": opts.lookahead, "cache_mb": a.n("cache-mb", 1024.0f64)?,
         "refine_rank": format!("{:?}", opts.refine_rank), "use_resident": opts.use_resident,
         "profile": m.profile.is_some(),
         "tokens_scored": cnt, "ppl": ppl, "top1_acc": agree_n as f64 / cnt.max(1) as f64,
@@ -1147,7 +1147,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let res = serde_json::json!({
         "family": eng.model.cfg.family, "agents": n_agents, "tokens_per_agent": tokens,
         "mode": a.s("mode", "tidal"), "budget_mb_per_token": opts.budget_bytes as f64 / 1e6, "refine_top": opts.refine_top,
-        "lookahead": opts.lookahead, "kv": a.s("kv", "q4"), "lending": lending, "batch": batch,
+        "lookahead": opts.lookahead, "kv": a.s("kv", "k8v4"), "lending": lending, "batch": batch,
         "mem_budget_gb": budget as f64 / 1e9, "cache_mb_all_active": cap0 as f64 / 1e6, "cache_mb_avg": cap_sum / cap_n.max(1.0) / 1e6,
         "prefill_tokens": ptoks, "prefill_reused_tokens": reused, "prefill_s": prefill_s, "prefill_ssd_mb": prefill_mb,
         "shared_prefix": shared_prefix, "prefix_cache": prefix_cache,

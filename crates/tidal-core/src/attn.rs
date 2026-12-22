@@ -5,23 +5,15 @@
 //! tokens unpacks `n * n / 2` positions. Here a tile of keys and values is unpacked once into
 //! panels of 16 lanes, and the queries go over it as a matrix product.
 
-use crate::kv::{ATTENTION_TILE as TILE, KG, KQ_GROUP};
+use crate::kv::{Fmt, ATTENTION_TILE as TILE, KG, KQ8_GROUP, KQ_GROUP};
 use std::arch::x86_64::*;
 
 /// Lanes of a panel.
 const W: usize = 16;
 
-/// A packed head vector: a key or value at one position.
-#[derive(Clone, Copy)]
-pub enum Packed<'a> {
-    /// Little-endian f32.
-    F32(&'a [u8]),
-    /// 4-bit groups, as `quantize_kv` writes them.
-    Q4(&'a [u8]),
-}
-
 /// Attention of `last.len()` queries `q` (each `hd` long) of one head. Query `i` sees positions
-/// `0..last[i]`, and `last` ascends. `k(t)` and `v(t)` give the head's key and value at `t`.
+/// `0..last[i]`, and `last` ascends. `k` and `v` hold the format and a
+/// function giving the head's key or value at a position.
 ///
 /// # Safety
 /// The CPU has AVX2, FMA and F16C, and also AVX-512F if `wide`.
@@ -30,8 +22,8 @@ pub unsafe fn attend<'a>(
     q: &[f32],
     last: &[usize],
     hd: usize,
-    k: impl Fn(usize) -> Packed<'a>,
-    v: impl Fn(usize) -> Packed<'a>,
+    k: (Fmt, impl Fn(usize) -> &'a [u8]),
+    v: (Fmt, impl Fn(usize) -> &'a [u8]),
     out: &mut [f32],
 ) {
     if wide {
@@ -46,8 +38,8 @@ unsafe fn attend_avx512<'a>(
     q: &[f32],
     last: &[usize],
     hd: usize,
-    k: impl Fn(usize) -> Packed<'a>,
-    v: impl Fn(usize) -> Packed<'a>,
+    k: (Fmt, impl Fn(usize) -> &'a [u8]),
+    v: (Fmt, impl Fn(usize) -> &'a [u8]),
     out: &mut [f32],
 ) {
     body::<true>(q, last, hd, k, v, out)
@@ -58,8 +50,8 @@ unsafe fn attend_avx2<'a>(
     q: &[f32],
     last: &[usize],
     hd: usize,
-    k: impl Fn(usize) -> Packed<'a>,
-    v: impl Fn(usize) -> Packed<'a>,
+    k: (Fmt, impl Fn(usize) -> &'a [u8]),
+    v: (Fmt, impl Fn(usize) -> &'a [u8]),
     out: &mut [f32],
 ) {
     body::<false>(q, last, hd, k, v, out)
@@ -72,8 +64,8 @@ unsafe fn body<'a, const WIDE: bool>(
     q: &[f32],
     last: &[usize],
     hd: usize,
-    k: impl Fn(usize) -> Packed<'a>,
-    v: impl Fn(usize) -> Packed<'a>,
+    k: (Fmt, impl Fn(usize) -> &'a [u8]),
+    v: (Fmt, impl Fn(usize) -> &'a [u8]),
     out: &mut [f32],
 ) {
     let nq = last.len();
@@ -94,13 +86,13 @@ unsafe fn body<'a, const WIDE: bool>(
             for (r, row) in rows.chunks_exact_mut(hd).enumerate() {
                 let t = p * W + r;
                 if t < len {
-                    unpack(k(start + t), row);
+                    unpack(k.0, k.1(start + t), row);
                 }
             }
             transpose(&rows, hd, &mut keys[p * W * hd..(p + 1) * W * hd]);
         }
         for t in 0..len {
-            unpack(v(start + t), &mut rows[..hd]);
+            unpack(v.0, v.1(start + t), &mut rows[..hd]);
             for (d, x) in rows[..hd].chunks_exact(W).enumerate() {
                 let at = d * W * TILE + t * W;
                 vals[at..at + W].copy_from_slice(x);
@@ -274,14 +266,23 @@ unsafe fn transpose(rows: &[f32], hd: usize, out: &mut [f32]) {
 /// One packed vector as f32.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn unpack(p: Packed, out: &mut [f32]) {
-    match p {
-        Packed::F32(b) => {
+unsafe fn unpack(f: Fmt, b: &[u8], out: &mut [f32]) {
+    match f {
+        Fmt::F32 => {
             for (o, b) in out.iter_mut().zip(b.as_chunks::<4>().0) {
                 *o = f32::from_le_bytes(*b);
             }
         }
-        Packed::Q4(b) => {
+        Fmt::Q8 => {
+            for (o, g) in out.chunks_exact_mut(KG).zip(b.as_chunks::<KQ8_GROUP>().0) {
+                let head = _mm_cvtph_ps(_mm_loadu_si32(g.as_ptr()));
+                let (s, min) = (_mm_cvtss_f32(head), _mm_cvtss_f32(_mm_movehdup_ps(head)));
+                for (o, c) in o.iter_mut().zip(&g[4..]) {
+                    *o = (*c as f32).mul_add(s, min);
+                }
+            }
+        }
+        Fmt::Q4 => {
             for (o, g) in out.chunks_exact_mut(KG).zip(b.as_chunks::<KQ_GROUP>().0) {
                 let head = _mm_cvtph_ps(_mm_loadu_si32(g.as_ptr()));
                 let s = _mm256_broadcastss_ps(head);

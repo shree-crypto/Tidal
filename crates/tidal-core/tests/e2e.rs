@@ -50,6 +50,8 @@ fn tiny_model_end_to_end() {
     let toks = toks();
     for (mode, kv) in [
         (Precision::Full, KvMode::F32),
+        (Precision::Base, KvMode::F32),
+        (Precision::Base, KvMode::K8V4),
         (Precision::Base, KvMode::Q4),
     ] {
         let opts = RunOpts {
@@ -65,9 +67,12 @@ fn tiny_model_end_to_end() {
         for &t in &toks {
             step.extend(m.forward(&mut s2, &[t], &opts, false));
         }
+        // the two sum in a different order; in a packed cache that last-bit difference can move
+        // a value to the next code
+        let tol = if kv == KvMode::F32 { 1e-3 } else { 0.1 };
         assert!(
-            close(&all, &step, 1e-3),
-            "{mode:?}: prefill and decode differ"
+            close(&all, &step, tol),
+            "{mode:?} {kv:?}: prefill and decode differ"
         );
         // batched decode of two sessions == sequential decode
         let mut a = m.new_session(kv);
