@@ -123,8 +123,10 @@ cargo doc --no-deps -p tidal-core --open   # API docs for the library
 - **Windows from Linux:** `.cargo/config.toml` sets the MinGW linker, so
   `cargo build --release --target x86_64-pc-windows-gnu` works once `x86_64-w64-mingw32-gcc` and
   that Rust target are installed.
-- **GPU (Windows and Linux; macOS untested):** `cargo build --release -p tidal-cli --features gpu`, then
-  `--gpu on`. Release binaries include it. Checked on a software Vulkan driver only.
+- **GPU:** `cargo build --release -p tidal-cli --features vulkan` (llama.cpp's ggml Vulkan code;
+  needs the Vulkan headers), `--features cuda` (CUDA toolkit), or `--features gpu` (Tidal's own
+  wgpu shaders, no SDK), then `--gpu on`. Release binaries include Vulkan and wgpu. Checked on a
+  software Vulkan driver only.
 - **Optional features (Linux only, untested on real hardware):** `--features pjrt` for TPU and
   Trainium/Inferentia through PJRT plugins, `--features hf3fs` for DeepSeek 3FS reads. Build them
   with `cargo build --release -p tidal-cli --features pjrt,hf3fs`.
@@ -187,9 +189,9 @@ Tidal is a research prototype (v0.1, December 2026). Be aware that:
 - Tested models: OLMoE-1B-7B, and a tiny random Qwen3-MoE (40 of 40 positions match
   transformers). Mixtral is implemented but untested. No model larger than 7B has been run yet.
 - Quality is measured as perplexity only, not yet on task benchmarks.
-- GPU (`--features gpu`, then `--gpu on`): experts run on any Vulkan, DirectX 12 or Metal GPU. It
-  matches the CPU on OLMoE but has only run on a software Vulkan driver, so its speed on a real GPU
-  is unknown. There is no NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has both. The TPU
+- GPU (`--features vulkan`, `cuda` or `gpu`, then `--gpu on`): experts run on llama.cpp's Vulkan
+  or CUDA code, or on Tidal's wgpu shaders. Both match the CPU on OLMoE but have only run on a
+  software Vulkan driver, so speed on a real GPU is unknown; CUDA has only been compiled. There is no NPU backend yet; [docs/HARDWARE.md](docs/HARDWARE.md) has both. The TPU
   and Trainium/Inferentia path (`--features pjrt`) and the DeepSeek 3FS reader
   (`--features hf3fs`) build in CI on Linux but have never run on that hardware.
 - Model requirements: hidden size and expert size are multiples of 64, head size a multiple of 32,

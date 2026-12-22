@@ -51,3 +51,53 @@ jobs:
       - name: Clippy (advisory)
         run: cargo clippy --release --workspace
         continue-on-error: true
+
+  # llama.cpp's own GPU code (vendor/ggml): Vulkan tested on Mesa's software driver, built on
+  # Windows; CUDA build only (no GPU on the runners)
+  ggml-vulkan:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      VULKAN_VERSION: 1.4.357.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Vulkan (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libvulkan-dev mesa-vulkan-drivers
+      - name: Install Vulkan SDK (Windows), as llama.cpp's CI does
+        if: runner.os == 'Windows'
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+      - name: Build tidal with ggml Vulkan
+        run: cargo build --release -p tidal-cli --features vulkan --locked
+      - name: Test GPU experts on ggml Vulkan (Mesa lavapipe)
+        if: runner.os == 'Linux'
+        run: cargo test --release -p tidal-core --features vulkan --no-fail-fast -- --test-threads=1 gpu q4_1
+        env:
+          TIDAL_REQUIRE_GPU: "1"
+          # ggml hides CPU-type Vulkan devices unless asked
+          GGML_VK_VISIBLE_DEVICES: "0"
+
+  ggml-cuda:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.6.2-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: apt-get update -q && apt-get install -y -q cmake build-essential git curl
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tidal with ggml CUDA (one architecture, build only)
+        run: cargo build --release -p tidal-cli --features cuda --locked
+        env:
+          TIDAL_CUDA_ARCH: 89-real
+          GGML_CUDA_CCCL_VERSION: v3.4.3

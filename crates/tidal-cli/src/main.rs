@@ -17,7 +17,7 @@
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
-//!   tidal devices --gpu              (GPUs that --gpu on can use; builds with --features gpu)
+//!   tidal devices --gpu              (GPUs that --gpu on can use; builds with a GPU feature)
 //!
 //! run options:
 //!   --mode tidal|base|full     decode precision (default tidal)
@@ -44,9 +44,12 @@
 //!   --direct on|off            unbuffered SSD reads (default on)
 //!   --threads N                compute threads (default: all cores)
 //!   --pjrt PLUGIN.so           run dense matmuls on a PJRT accelerator (builds with --features pjrt)
-//!   --gpu on|off               run experts on the GPU through Vulkan/DirectX 12/Metal (builds with
-//!                              --features gpu); base planes are copied to GPU memory
-//!   --gpu-slots 128            refinement planes kept on the GPU (OLMoE: about 1.5 MB each)
+//!   --gpu on|off               run experts on the GPU (builds with --features vulkan or cuda:
+//!                              llama.cpp's ggml GPU code; or --features gpu: Tidal's wgpu shaders)
+//!   --gpu-backend auto|ggml|wgpu  which GPU code to use when both are built (auto: ggml)
+//!   --gpu-slots 128            experts kept on the GPU. ggml: converted experts, at least one
+//!                              layer's worth (OLMoE: 3.9 MB each); wgpu: refinement planes
+//!                              (1.5 MB each), base planes always on the GPU
 //!   --gpu-share 1.0            share of expert work sent to the GPU; the CPU runs the rest at the
 //!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
 
@@ -208,13 +211,16 @@ fn load_model(a: &Args) -> Result<Model> {
         );
     }
     if a.on("gpu", false) {
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu-any")]
         {
-            eprintln!("gpu: {}", m.enable_gpu(a.n("gpu-slots", 128usize)?)?);
+            let b = a.s("gpu-backend", "auto");
+            eprintln!("gpu: {}", m.enable_gpu(&b, a.n("gpu-slots", 128usize)?)?);
             m.gpu_share = a.n("gpu-share", 1.0f32)?;
         }
-        #[cfg(not(feature = "gpu"))]
-        bail!("--gpu on: this build has no GPU support (build with --features gpu)");
+        #[cfg(not(feature = "gpu-any"))]
+        bail!(
+            "--gpu on: this build has no GPU support (build with --features vulkan, cuda or gpu)"
+        );
     }
     if let Some(p) = a.get("pjrt") {
         #[cfg(all(feature = "pjrt", target_os = "linux"))]
@@ -508,9 +514,9 @@ const PROMPTS: [&str; 8] = [
 
 fn cmd_devices(a: &Args) -> Result<()> {
     if a.on("gpu", false) {
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu-any")]
         {
-            let list = tidal_core::gpu::adapters();
+            let list = tidal_core::experts_gpu::adapters();
             if list.is_empty() {
                 bail!("no GPU found (a Vulkan, DirectX 12 or Metal driver is needed)");
             }
@@ -519,8 +525,8 @@ fn cmd_devices(a: &Args) -> Result<()> {
             }
             return Ok(());
         }
-        #[cfg(not(feature = "gpu"))]
-        bail!("this build has no GPU support (build with --features gpu)");
+        #[cfg(not(feature = "gpu-any"))]
+        bail!("this build has no GPU support (build with --features vulkan, cuda or gpu)");
     }
     cmd_devices_pjrt(a)
 }
@@ -846,7 +852,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
         "threads": rayon::current_num_threads(),
-        "gpu": gpu_info(&eng.model), "gpu_slot_misses": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
+        "gpu": gpu_info(&eng.model), "gpu_uploads": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
         "priority": priority, "fg_share": if priority { fg_share } else { 0.0 },
         "cand_refined_pct_per_agent": per_agent,
         "forced": forced.is_some(),
@@ -937,19 +943,19 @@ fn default_spill_dir() -> PathBuf {
     std::env::temp_dir().join(format!("tidal-spill-{}", user.unwrap_or_default()))
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu-any")]
 fn gpu_info(m: &Model) -> Option<String> {
-    m.gpu.as_ref().map(|g| g.info.clone())
+    m.gpu.as_ref().map(|g| g.info().to_owned())
 }
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(feature = "gpu-any"))]
 fn gpu_info(_m: &Model) -> Option<String> {
     None
 }
-#[cfg(feature = "gpu")]
+#[cfg(feature = "gpu-any")]
 fn gpu_misses(m: &Model) -> u64 {
-    m.gpu.as_ref().map_or(0, |g| g.slot_misses.load(Relaxed))
+    m.gpu.as_ref().map_or(0, |g| g.uploads())
 }
-#[cfg(not(feature = "gpu"))]
+#[cfg(not(feature = "gpu-any"))]
 fn gpu_misses(_m: &Model) -> u64 {
     0
 }

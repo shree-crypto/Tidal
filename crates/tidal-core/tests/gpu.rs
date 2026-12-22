@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The model with experts on the GPU gives the same answers as on the CPU (up to the CPU's int8
 //! activations). Needs `--features gpu` and a GPU or a software Vulkan driver; skips otherwise.
-#![cfg(feature = "gpu")]
+#![cfg(feature = "gpu-any")]
 
 mod common;
 
@@ -10,9 +10,14 @@ use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, Precision, RunOpts};
 use tidal_core::pack::{pack, DType};
 
+/// TIDAL_GPU_BACKEND picks ggml or wgpu when both are built (default: auto, ggml first)
+fn backend() -> String {
+    std::env::var("TIDAL_GPU_BACKEND").unwrap_or_else(|_| "auto".into())
+}
+
 #[test]
 fn gpu_experts_match_cpu() {
-    if tidal_core::gpu::adapters().is_empty() {
+    if tidal_core::experts_gpu::adapters().is_empty() {
         assert!(
             std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
             "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
@@ -40,7 +45,7 @@ fn gpu_experts_match_cpu() {
         };
         let cpu = Model::load(&out, 64 << 20, 1, false).unwrap();
         let mut gpu = Model::load(&out, 64 << 20, 1, false).unwrap();
-        let info = gpu.enable_gpu(8).unwrap();
+        let info = gpu.enable_gpu(&backend(), 8).unwrap();
         gpu.gpu_share = share;
         eprintln!("{decode:?}, GPU share {share}, on {info}");
         let mut a = cpu.new_session(KvMode::F32);

@@ -238,11 +238,11 @@ pub struct Model {
     /// per-expert error scores from `profile.bin`, if the pack has one
     pub profile: Option<Profile>,
     /// experts on the GPU (see gpu/mod.rs)
-    #[cfg(feature = "gpu")]
-    pub gpu: Option<crate::gpu::GpuExperts>,
+    #[cfg(feature = "gpu-any")]
+    pub gpu: Option<Box<dyn crate::experts_gpu::ExpertGpu>>,
     /// share of each layer's expert token-uses sent to the GPU (1 = all); the rest run on the
     /// CPU at the same time
-    #[cfg(feature = "gpu")]
+    #[cfg(feature = "gpu-any")]
     pub gpu_share: f32,
 }
 
@@ -331,20 +331,22 @@ impl Model {
             prefix: None,
             offload: None,
             profile,
-            #[cfg(feature = "gpu")]
+            #[cfg(feature = "gpu-any")]
             gpu: None,
-            #[cfg(feature = "gpu")]
+            #[cfg(feature = "gpu-any")]
             gpu_share: 1.0,
         })
     }
 
-    /// Run experts on the GPU: uploads every base plane and keeps `low_slots` refinement
-    /// records on the device. Returns a description of the device.
-    #[cfg(feature = "gpu")]
-    pub fn enable_gpu(&mut self, low_slots: usize) -> Result<String> {
+    /// Run experts on the GPU. `backend`: "ggml" (llama.cpp's Vulkan or CUDA code, the
+    /// default when built), "wgpu" (Tidal's own shaders), or "auto". `slots`: experts kept on
+    /// the GPU (ggml: converted experts; wgpu: refinement planes, base planes always resident).
+    /// Returns a description of the device.
+    #[cfg(feature = "gpu-any")]
+    pub fn enable_gpu(&mut self, backend: &str, slots: usize) -> Result<String> {
         let c = &self.cfg;
         let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
-        let shape = crate::gpu::Shape {
+        let shape = crate::experts_gpu::Shape {
             layers: c.layers,
             experts: c.experts,
             hidden: c.hidden,
@@ -354,8 +356,23 @@ impl Model {
             eoff_base,
             eoff_low,
         };
-        let g = crate::gpu::GpuExperts::new(shape, self.store.base_all(), low_slots)?;
-        let info = g.info.clone();
+        let backend = match backend {
+            "auto" if cfg!(feature = "ggml-gpu") => "ggml",
+            "auto" => "wgpu",
+            b => b,
+        };
+        let g: Box<dyn crate::experts_gpu::ExpertGpu> = match backend {
+            #[cfg(feature = "ggml-gpu")]
+            "ggml" => Box::new(crate::ggml_gpu::GgmlExperts::new(shape, slots)?),
+            #[cfg(feature = "gpu")]
+            "wgpu" => Box::new(crate::gpu::GpuExperts::new(
+                shape,
+                self.store.base_all(),
+                slots,
+            )?),
+            b => anyhow::bail!("GPU backend {b:?} is not in this build"),
+        };
+        let info = g.info().to_owned();
         self.gpu = Some(g);
         Ok(info)
     }
@@ -749,7 +766,7 @@ impl Model {
                 }
             }
         };
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu-any")]
         if let Some(g) = &self.gpu {
             // the GPU runs its share of the layer in one submission, so blocking modes fetch every
             // plane first (no pipelining here)
@@ -777,11 +794,12 @@ impl Model {
                     if gpu_part.is_empty() {
                         return Ok(Vec::new());
                     }
-                    let jobs: Vec<crate::gpu::Job> = gpu_part
+                    let jobs: Vec<crate::experts_gpu::Job> = gpu_part
                         .iter()
-                        .map(|(e, uses, low)| crate::gpu::Job {
+                        .map(|(e, uses, low)| crate::experts_gpu::Job {
                             expert: *e,
                             tokens: uses.len(),
+                            base: self.store.base(l, *e),
                             low: low.as_ref().map(|b| b.as_slice()),
                         })
                         .collect();

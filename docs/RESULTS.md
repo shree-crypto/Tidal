@@ -193,6 +193,10 @@ the CPU, 11.85 with GPU experts, with the same 22.3 MB/token of SSD reads. The k
 every expert output against an f32 reference to 1e-3. With `--gpu-share 0.5` (half the experts on
 the CPU at the same time) OLMoE parity is top-1 0.977, KL 1.6e-4.
 
+On llama.cpp's ggml Vulkan backend (`--gpu-backend ggml`, experts as Q4_1, 8-bit activations like
+the CPU): OLMoE parity top-1 0.977, KL 2.5e-4; Tidal-mode perplexity 11.73 on the same 128 tokens
+(CPU 12.06), same SSD reads.
+
 ## PagedMoE techniques (December 22)
 
 From PagedMoE (arXiv 2611.03173), implemented from the paper. Same VM, OLMoE-1B-7B, `--dense q4k
