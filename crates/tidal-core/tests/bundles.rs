@@ -144,6 +144,9 @@ fn tidal_bundle_reads_run_partial_then_reach_exact() {
     };
     let first = decode(&m, &opts);
     assert!(first.iter().all(|v| v.is_finite()));
+    // one bundle of each used expert has arrived: the next pass runs on part of their records
+    m.store.drain();
+    decode(&m, &opts);
     assert!(
         m.stats.cand_partial.load(Relaxed) > 0,
         "some experts ran on part of their record"
