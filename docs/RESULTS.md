@@ -1023,8 +1023,8 @@ OLMoE got 1.5% worse. Tables above this section used `q4`.
 
 ### Answers on long prompts (December 23)
 
-The [task benchmark](#rerun-after-43-in-ram-speed-change) found that #43 cost retrieval answers that
-perplexity does not show. The same 96 prompts, scored twice: right answers, and minus the log of the
+The [task benchmark](#rerun-after-43-in-ram-speed-change) seemed to show #43 losing retrieval answers
+that perplexity does not show. The same 96 prompts, scored twice: right answers, and minus the log of the
 odds each build gives the right code (`answer_nll` in `tidal gen`; lower is better), which can be
 compared prompt by prompt. Main 2c7dcd6, OLMoE, this VM
 ([raw](results/ram-speed/retrieval-odds.txt)):
@@ -1042,7 +1042,7 @@ compared prompt by prompt. Main 2c7dcd6, OLMoE, this VM
 - #43 is not the cause. On the benchmark's own pack the build before it and today's with the same
   4-bit KV give the right code equal odds (-0.05 ± 0.12 over 48 prompts), and with exact KV its
   kernels match the older ones. A change of rounding alone moves one prompt's odds by a factor of
-  three there, so 64 and 54 right were the same quality with different luck.
+  three there, so the gap between 64 and 54 right looks like chance.
 - 4-bit keys cost answers (+0.33 to +0.35 ± 0.11). #47 replaced them with 8-bit keys; what the
   4-bit values still cost is within the noise.
 - `--quant search` costs answers too when experts run in exact 4-bit (+0.28 ± 0.09): it gives up
@@ -1051,7 +1051,7 @@ compared prompt by prompt. Main 2c7dcd6, OLMoE, this VM
   scales (+0.66 ± 0.22), though its perplexity is 5% better. Tool calls and code do not tell the two
   apart (4-bit: 93 and 92 of 110 right, 2-bit: 80 and 80;
   [scores](results/ram-speed/scales-tasks.txt)). The README and the laptop kit now pack with default
-  scales, which is also several times faster. Packs made before keep working.
+  scales. Packs made before keep working.
 
 `default_kv_finds_one_record_among_a_thousand` (in `kv.rs`, run by CI) now holds the default cache
 to this: one record among a thousand similar keys, where 4-bit keys change the odds of the right
