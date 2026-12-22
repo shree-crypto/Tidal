@@ -824,7 +824,7 @@ impl Model {
         } else {
             0
         };
-        #[cfg(feature = "gpu")]
+        #[cfg(feature = "gpu-any")]
         let k = if self.gpu.is_some() { 0 } else { k };
         let step = if k > 0 {
             k.min(nb) * self.store.unit
