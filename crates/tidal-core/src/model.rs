@@ -742,8 +742,10 @@ impl Model {
             plan.push((e, uses, low));
         }
         if blocking {
-            // ready experts first, so the first threads compute while the rest load
-            plan.sort_by_key(|p| self.store.state(l, p.0) != 2);
+            // ready experts first, so the first threads compute while the rest load. Each key is
+            // read once: reads finish during the sort, and a key that changes mid-sort breaks
+            // the total order (the standard library then panics)
+            plan.sort_by_cached_key(|p| self.store.state(l, p.0) != 2);
         }
 
         // decode counters for blocking modes, once the planes are known
@@ -849,7 +851,7 @@ impl Model {
             }
             return out;
         }
-        let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
+        let mut results: Vec<(usize, Vec<ExpertUse>, Vec<f32>)> = plan
             .into_par_iter()
             .map(|(e, uses, low)| {
                 let low = match low {
@@ -861,10 +863,13 @@ impl Model {
                     low => low,
                 };
                 let y = self.expert_cpu(l, e, &uses, low.as_deref(), x);
-                (uses, y)
+                (e, uses, y)
             })
             .collect();
-        for (uses, y) in &results {
+        // add in expert order: the plan's order depends on which reads finished first, and float
+        // sums in a different order give slightly different logits from run to run
+        results.sort_unstable_by_key(|r| r.0);
+        for (_, uses, y) in &results {
             add(&mut out, uses, y);
         }
         out
