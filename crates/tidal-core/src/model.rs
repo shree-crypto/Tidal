@@ -526,6 +526,47 @@ impl Model {
             self.layers == (0..c.layers),
             "the GPU forward pass needs every layer of the model in this process"
         );
+        // refuse what the graph does not build rather than run it wrongly: other model families,
+        // dense tensors it would ignore (biases, extra norms) and RoPE other than plain theta
+        anyhow::ensure!(
+            matches!(c.family.as_str(), "olmoe" | "mixtral" | "qwen3_moe") && c.experts > 0,
+            "the GPU forward pass supports OLMoE, Mixtral and Qwen3-MoE models, not {:?}",
+            c.family
+        );
+        let mut used: std::collections::HashSet<String> = ["embed", "norm", "lm_head"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for l in 0..c.layers {
+            for k in [
+                "attn_norm",
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "q_norm",
+                "k_norm",
+                "ffn_norm",
+                "router",
+            ] {
+                used.insert(format!("l{l}.{k}"));
+            }
+        }
+        let mut extra: Vec<&String> = self.names.keys().filter(|k| !used.contains(*k)).collect();
+        extra.sort();
+        anyhow::ensure!(
+            extra.is_empty(),
+            "the GPU forward pass does not handle these tensors yet: {extra:?}"
+        );
+        let hd = c.head_dim;
+        let plain = (0..hd / 2).all(|i| {
+            let f = 1.0 / c.rope_theta.powf(2.0 * i as f32 / hd as f32);
+            (self.inv_freq[i] - f).abs() <= 1e-6 * f.abs().max(1e-30)
+        });
+        anyhow::ensure!(
+            plain,
+            "the GPU forward pass supports plain RoPE only, not scaled RoPE"
+        );
         let shape = GraphShape {
             vocab: c.vocab,
             hidden: c.hidden,
