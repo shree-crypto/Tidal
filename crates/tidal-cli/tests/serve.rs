@@ -250,8 +250,8 @@ fn health_completion_and_concurrent_isolated_sessions() {
     assert_eq!(j["stop_type"], "stop");
     assert!(!j["content"].as_str().unwrap().contains(&first));
 
-    let h = health(p);
-    assert_eq!(h["slots_busy"], 0);
+    // the slot is freed just after the last reply goes out
+    let h = wait_for(p, "a free slot", |h| h["slots_busy"] == 0);
     assert_eq!(h["completed"], 10);
     assert_eq!(
         h["generated_tokens"].as_u64().unwrap() as usize,
