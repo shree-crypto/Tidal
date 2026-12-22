@@ -642,6 +642,29 @@ RAM while reads were still landing, so a key could change mid-sort and Rust's so
 Joules per token comes from Linux RAPL counters when they exist; the VM has none, so energy per
 task is still unmeasured.
 
+## TinyMixtral perplexity gap (December 22)
+
+The first laptop run (Radeon 820M, TinyMixtral-4x248M-MoE, `--dense q4k --quant search` pack)
+scored perplexity 6948 on the iGPU against 2508 for llama.cpp Q4_K_M. Reproduced here on WikiText-2
+(first 60,000 characters, 512-token windows, last 256 tokens of 3 windows scored, as
+`llama-perplexity --chunks 3`):
+
+| Exact 4-bit experts | Perplexity |
+|---|---:|
+| llama.cpp f16 / Q4_K_M | 3515 / 3253 (each about +/- 400) |
+| Tidal, kit pack (q4k dense, searched scales), CPU | 6028 |
+| same pack, wgpu / ggml Vulkan on Mesa lavapipe (no BOS) | 4772 / 5010 (CPU 4771) |
+| Tidal, bf16 dense, min/max scales | 3773 |
+| Tidal, bf16 dense, searched scales, before / after this change | 5950 / 4599 |
+
+The GPU paths agree with the CPU, so no GPU bug showed up here (the Radeon driver itself is
+untested). Two causes, both fixed: `tidal ppl` did not start each window with BOS as
+llama-perplexity does (Llama and Mixtral expect it), and the scale search, with no calibration
+data, weighed every weight the same and so clipped a group's largest weights. It now weighs them as
+llama.cpp's k-quants do (group rms + |w|). On OLMoE the change also helps a little: base planes
+10.21 to 10.11, top-2 Tidal (300 MB, 25 MB/token) 8.18 to 8.11, WikiText first 12,000
+characters. On TinyMixtral, a weak model (top-1 about 3%), min/max scales still beat searched ones.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that

@@ -285,6 +285,13 @@ fn tokenizer(pack: &Path) -> Result<tokenizers::Tokenizer> {
         .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))
 }
 
+/// The token the tokenizer puts in front of a text, if it adds one (Llama's `<s>`).
+fn bos_id(tk: &tokenizers::Tokenizer) -> Result<Option<u32>> {
+    let with = tk.encode("a", true).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let without = tk.encode("a", false).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok((with.get_ids().len() > without.get_ids().len()).then(|| with.get_ids()[0]))
+}
+
 fn encode(tk: &tokenizers::Tokenizer, text: &str) -> Result<Vec<u32>> {
     Ok(tk
         .encode(text, false)
@@ -552,10 +559,22 @@ fn cmd_ppl(a: &Args) -> Result<()> {
     let b0 = m.store.stats.bytes_read.load(Relaxed);
     let mut pre_bytes = 0u64;
     let (mut pre_s, mut pre_tokens) = (0f64, 0usize);
+    // as llama-perplexity does: each window starts with BOS when the tokenizer adds one
+    // (Llama and Mixtral expect it; without it the first positions, and the scores, go wrong)
+    let bos = bos_id(&tk)?;
     for chunk in ids.chunks(ctx) {
         if chunk.len() <= prefix + 1 {
             continue;
         }
+        let mut owned;
+        let chunk = match bos {
+            Some(b) => {
+                owned = chunk.to_vec();
+                owned[0] = b;
+                &owned[..]
+            }
+            None => chunk,
+        };
         let mut s = m.new_session(kv);
         let pb = m.store.stats.bytes_read.load(Relaxed);
         let tp = Instant::now();
