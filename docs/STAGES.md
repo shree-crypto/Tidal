@@ -150,4 +150,5 @@ memory is read on Linux only: it shows 0 on Windows, so use Task Manager there.
   stops. The journal still allows a later resume.
 - The driver runs stages one after another for each step. Pipelining several sessions across
   stages is not built.
-- Peer-assisted deployment, remote expert execution and fleet placement are not built.
+- Peer-assisted deployment, remote expert execution and fleet placement are not built. Their
+  simulations and design notes are in [FLEET.md](FLEET.md).
