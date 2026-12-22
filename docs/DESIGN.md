@@ -218,6 +218,21 @@ skipping a refinement). Each candidate is accepted only if it improves a blinded
 was not chosen on, and every accepted edit is written as an overlay section with its provenance, so
 the off switch and the pack binding above apply. No model writes weights directly.
 
+## Tried and dropped from the December 22 paper sweep
+
+Measurements are in [RESULTS.md](RESULTS.md#three-techniques-from-the-december-22-paper-sweep-tried-dropped);
+the code stays on branches `least-stale`, `route-bias` and `expert-skip`.
+
+- **Least-stale eviction** (SpecMD, arXiv 2602.03921): staleness counted in visits of the entry's
+  own layer, layer-cyclic order among equals. No gain over LRU, because a refinement read for one
+  token mostly serves later tokens at the same layer.
+- **Refinement-aware routing** (CECAR, arXiv 2611.20119): a logit bonus for experts whose
+  refinements are cached. More experts ran refined, but the swapped-in experts cost as much
+  quality as the refinements won.
+- **Expert skipping** (CASE, arXiv 2612.18209; RScale, arXiv 2611.36514): dropping each token's
+  weakest experts, scored by gate x profiled gain. Gain weighting was worse than the gate alone,
+  and the speed gain was within noise on this VM.
+
 ## SSD reads
 
 Reads go through magnitude's `seismic-io` engine (vendored): io_uring + O_DIRECT on Linux,
