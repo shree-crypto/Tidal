@@ -20,6 +20,8 @@ pub struct Agent {
     pub spilled: bool,
     /// its working set when it paused (heaviest expert records first), for resume-time restore
     pub ws: Vec<u32>,
+    /// paused, but its KV is already back in RAM ([`Engine::prefetch_kv`]); not lending
+    pub kv_ready: bool,
     /// a background read of its spilled KV, started before the tool is expected back
     pub kv_pending: Option<std::thread::JoinHandle<Result<Snapshot>>>,
     /// running estimate of its pause length in engine steps (0: no pause seen yet)
@@ -45,12 +47,12 @@ pub struct LendStats {
     pub ws_restore_reads: u64,
     /// Pauses that kept their KV in RAM because they were predicted too short to lend.
     pub lend_skipped: u64,
-    /// KV restores started before the agent resumed (read while the tool ran).
-    pub kv_prefetched: u64,
     /// Seconds resumes waited for a KV restore (all of it without prefetch, the rest with).
     pub resume_wait_s: f64,
     /// Longest single resume wait, seconds.
     pub resume_wait_max_s: f64,
+    /// KV snapshots read back ahead of an agent's return ([`Engine::prefetch_kv`]).
+    pub kv_prefetches: u64,
 }
 
 /// A model shared by several agents under one RAM budget.
@@ -85,9 +87,9 @@ pub struct Engine {
     /// Keep an agent's spill file after it resumes, so its next pause appends only the KV
     /// positions added since (an incremental checkpoint) instead of writing the whole KV again.
     pub incremental_spill: bool,
-    /// Start reading a paused agent's KV back in [`Engine::prepare_resume`], in the background,
-    /// so the resume does not wait for it (after ToolKV's restore during tool calls).
-    pub kv_prefetch: bool,
+    /// [`Engine::prefetch_kv`] reads the KV in a background thread instead of blocking the
+    /// engine; the resume waits only for what is left of the read.
+    pub kv_async: bool,
     /// Adaptive lending: lend a pause's KV only if the agent's past pauses average at least
     /// this many steps; shorter pauses keep their KV in RAM (no spill, no restore). 0: always
     /// lend (the fixed policy).
@@ -98,6 +100,11 @@ pub struct Engine {
 
 impl Engine {
     /// Create `n_agents` sessions and size the refinement cache from the RAM budget.
+    ///
+    /// The budget must cover dense and base weights, the runtime reserve, and all
+    /// agents' KV reservations at `ctx` tokens. Equality leaves no cache initially.
+    /// These are planning estimates. Allocator overhead, live buffers and sessions
+    /// that grow past `ctx` can raise process memory above this budget.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: Model,
@@ -111,6 +118,29 @@ impl Engine {
         spill_dir: PathBuf,
     ) -> Result<Self> {
         anyhow::ensure!(n_agents > 0, "the engine needs at least one agent");
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&guard),
+            "guard must be between 0 and 1"
+        );
+        let kv_dim = model
+            .cfg
+            .kv_heads
+            .checked_mul(model.cfg.head_dim)
+            .context("KV dimension overflows")?;
+        let kv_reserve = kv
+            .checked_bytes_per_token(model.cfg.layers, kv_dim)
+            .and_then(|bytes| bytes.checked_mul(ctx))
+            .context("per-agent KV reservation overflows")?;
+        let minimum = kv_reserve
+            .checked_mul(n_agents)
+            .and_then(|n| n.checked_add(model.dense_bytes()))
+            .and_then(|n| n.checked_add(model.store.base_bytes_total()))
+            .and_then(|n| n.checked_add(runtime_reserve))
+            .context("minimum RAM budget overflows")?;
+        anyhow::ensure!(
+            budget >= minimum,
+            "RAM budget of {budget} bytes is below the required minimum of {minimum} bytes"
+        );
         prepare_spill_dir(&spill_dir)?;
         let agents: Vec<Agent> = (0..n_agents)
             .map(|_| Agent {
@@ -118,12 +148,12 @@ impl Engine {
                 paused: false,
                 spilled: false,
                 ws: Vec::new(),
+                kv_ready: false,
                 kv_pending: None,
                 pause_est: 0.0,
                 paused_at: 0,
             })
             .collect();
-        let kv_reserve = ctx * agents[0].sess.kv.bytes_per_token();
         let e = Self {
             model,
             agents,
@@ -138,21 +168,11 @@ impl Engine {
             restore_protect: 64,
             kv_used: false,
             incremental_spill: true,
-            kv_prefetch: false,
+            kv_async: false,
             lend_min_pause: 0.0,
             clock: 0,
         };
         let cap = e.cache_capacity();
-        if cap == 0 {
-            eprintln!(
-            "warning: no room for refinement planes: {:.2} GB budget < dense {:.2} + base {:.2} + KV {:.2} + reserve {:.2} GB",
-            budget as f64 / 1e9,
-            e.model.dense_bytes() as f64 / 1e9,
-            e.model.store.base_bytes_total() as f64 / 1e9,
-            (n_agents * kv_reserve) as f64 / 1e9,
-            runtime_reserve as f64 / 1e9
-            );
-        }
         e.model.store.set_capacity(cap);
         Ok(e)
     }
@@ -179,7 +199,7 @@ impl Engine {
         };
         // a lent reservation (KV on SSD) holds back only the guard, until its restore starts
         if a.paused && a.spilled && a.kv_pending.is_none() {
-            full * self.guard
+            (full * self.guard).ceil().min(full)
         } else {
             full
         }
@@ -227,7 +247,7 @@ impl Engine {
         if self.agents[i].paused {
             return Ok(());
         }
-        self.stats.pauses += 1;
+        self.agents[i].kv_ready = false;
         if self.restore_slots > 0 {
             self.agents[i].ws = self.agents[i].sess.working_set(self.restore_slots);
         }
@@ -247,6 +267,7 @@ impl Engine {
             self.agents[i].spilled = true;
         }
         self.agents[i].paused = true;
+        self.stats.pauses += 1;
         let cap = self.cache_capacity();
         self.model.store.set_capacity(cap);
         Ok(())
@@ -257,20 +278,6 @@ impl Engine {
     /// first decode tokens after the tool returns find them in RAM. Call it a little before the
     /// tool is expected back; the reads use the otherwise idle SSD. Returns reads queued.
     pub fn prepare_resume(&mut self, i: usize) -> usize {
-        if self.kv_prefetch && self.agents[i].spilled && self.agents[i].kv_pending.is_none() {
-            // charge the KV again (the cache shrinks now, while the tool still runs), then read
-            // it in the background with optional refinement reads held back
-            let shape = self.agents[i].sess.kv.shape();
-            let p = self.spill_path(i);
-            let guard = self.model.store.hold_optional();
-            self.agents[i].kv_pending = Some(std::thread::spawn(move || {
-                let _g = guard;
-                shape.read(&p)
-            }));
-            self.stats.kv_prefetched += 1;
-            let cap = self.cache_capacity();
-            self.model.store.set_capacity(cap);
-        }
         if !self.agents[i].paused || self.agents[i].ws.is_empty() {
             return 0;
         }
@@ -299,7 +306,62 @@ impl Engine {
         c
     }
 
+    /// Deadline-aware KV restore: read paused agent `i`'s KV back now, ahead of its expected
+    /// return, so the read is off the critical path when the tool returns. Lending to the cache
+    /// ends here (the cache shrinks first, as on resume); the agent stays paused. Returns the
+    /// bytes read (0 if nothing was spilled, or with `kv_async`, where the read runs in the
+    /// background and [`Engine::resume`] installs it). Optional refinement reads wait while the
+    /// KV is read.
+    pub fn prefetch_kv(&mut self, i: usize) -> Result<usize> {
+        if !self.agents[i].paused || !self.agents[i].spilled || self.agents[i].kv_pending.is_some()
+        {
+            return Ok(0);
+        }
+        if self.kv_async {
+            // charge the KV again (the cache shrinks now, while the tool still runs), then read
+            // it in a background thread with optional refinement reads held back; the resume
+            // installs it
+            let shape = self.agents[i].sess.kv.shape();
+            let p = self.spill_path(i);
+            let guard = self.model.store.hold_optional();
+            self.agents[i].kv_pending = Some(std::thread::spawn(move || {
+                let _g = guard;
+                shape.read(&p)
+            }));
+            self.stats.kv_prefetches += 1;
+            let cap = self.cache_capacity();
+            self.model.store.set_capacity(cap);
+            return Ok(0);
+        }
+        let cap = self.cache_capacity_if_active(i);
+        self.model.store.set_capacity(cap);
+        let p = self.spill_path(i);
+        let t = std::time::Instant::now();
+        let r = {
+            let _g = self.model.store.hold_optional();
+            self.agents[i].sess.kv.restore(&p)
+        };
+        let n = match r {
+            Ok(n) => n,
+            Err(err) => {
+                // still lent: give the RAM back to the cache
+                self.model.store.set_capacity(self.cache_capacity());
+                return Err(err);
+            }
+        };
+        self.stats.restore_s += t.elapsed().as_secs_f64();
+        self.stats.restore_bytes += n as u64;
+        self.stats.kv_prefetches += 1;
+        self.agents[i].spilled = false;
+        self.agents[i].kv_ready = true;
+        if !self.incremental_spill {
+            std::fs::remove_file(&p).ok();
+        }
+        Ok(n)
+    }
+
     /// Resume agent `i`: shrink the cache first, then read its KV back.
+    /// If the read fails the agent stays paused and can retry the same snapshot.
     pub fn resume(&mut self, i: usize) -> Result<()> {
         if !self.agents[i].paused {
             return Ok(());
@@ -312,22 +374,32 @@ impl Engine {
             0.5 * a.pause_est + 0.5 * len
         };
         self.agents[i].paused = false;
+        self.agents[i].kv_ready = false;
         // shrink the cache before the KV comes back
         let cap = self.cache_capacity();
         self.model.store.set_capacity(cap);
         if self.agents[i].spilled {
             let p = self.spill_path(i);
             let t = std::time::Instant::now();
-            let n = match self.agents[i].kv_pending.take() {
-                Some(h) => {
-                    let snap = h
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("KV restore thread panicked"))??;
-                    self.agents[i].sess.kv.install(snap)
-                }
+            let r = match self.agents[i].kv_pending.take() {
+                Some(h) => match h.join() {
+                    Ok(Ok(snap)) => Ok(self.agents[i].sess.kv.install(snap)),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(anyhow::anyhow!("KV restore thread panicked")),
+                },
                 None => {
                     let _g = self.model.store.hold_optional();
-                    self.agents[i].sess.kv.restore(&p)?
+                    self.agents[i].sess.kv.restore(&p)
+                }
+            };
+            let n = match r {
+                Ok(n) => n,
+                Err(err) => {
+                    // Restore commits KV only after reading the whole snapshot, so a retry
+                    // reads the same file again.
+                    self.agents[i].paused = true;
+                    self.model.store.set_capacity(self.cache_capacity());
+                    return Err(err);
                 }
             };
             let w = t.elapsed().as_secs_f64();
@@ -341,6 +413,26 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Drop paused agent `i`'s KV without reading it back, because its conversation will not
+    /// continue (`tidal serve` evicts a parked session this way). Deletes the spill file and
+    /// takes the lent RAM back from the cache. The session itself is left as it is: replace it
+    /// before using the agent again.
+    pub fn discard(&mut self, i: usize) {
+        if !self.agents[i].paused {
+            return;
+        }
+        // an incremental spill file can outlive the spill that wrote it: always delete it
+        std::fs::remove_file(self.spill_path(i)).ok();
+        let a = &mut self.agents[i];
+        a.kv_pending = None;
+        a.paused = false;
+        a.spilled = false;
+        a.kv_ready = false;
+        a.ws.clear();
+        let cap = self.cache_capacity();
+        self.model.store.set_capacity(cap);
     }
 }
 

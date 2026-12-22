@@ -1,0 +1,160 @@
+{"id": "book_table-0", "family": "tool", "request": "Book a table for 7 at Blue Lotus on Thursday at 9 pm.", "gold": {"tool": "book_table", "party_size": 7, "restaurant": "Blue Lotus", "day": "Thursday", "time": "21:00"}}
+{"id": "book_table-1", "family": "tool", "request": "Last time we were 2, but this time book a table for 3 at Hill Cafe on Friday at 12:45 pm.", "gold": {"tool": "book_table", "party_size": 3, "restaurant": "Hill Cafe", "day": "Friday", "time": "12:45"}}
+{"id": "book_table-2", "family": "tool", "request": "Book a table for 8 at Momo House on Monday at 1 pm.", "gold": {"tool": "book_table", "party_size": 8, "restaurant": "Momo House", "day": "Monday", "time": "13:00"}}
+{"id": "book_table-3", "family": "tool", "request": "Last time we were 7, but this time book a table for 2 at Casa Rio on Friday at 12:00.", "gold": {"tool": "book_table", "party_size": 2, "restaurant": "Casa Rio", "day": "Friday", "time": "12:00"}}
+{"id": "book_table-4", "family": "tool", "request": "Book a table for 2 at The Grill on Friday at 19:00.", "gold": {"tool": "book_table", "party_size": 2, "restaurant": "The Grill", "day": "Friday", "time": "19:00"}}
+{"id": "book_table-5", "family": "tool", "request": "Last time we were 7, but this time book a table for 2 at The Grill on Sunday at 1:15 pm.", "gold": {"tool": "book_table", "party_size": 2, "restaurant": "The Grill", "day": "Sunday", "time": "13:15"}}
+{"id": "book_table-6", "family": "tool", "request": "Book a table for 3 at The Grill on Wednesday at 8 pm.", "gold": {"tool": "book_table", "party_size": 3, "restaurant": "The Grill", "day": "Wednesday", "time": "20:00"}}
+{"id": "book_table-7", "family": "tool", "request": "Last time we were 7, but this time book a table for 5 at Hill Cafe on Monday at 8 pm.", "gold": {"tool": "book_table", "party_size": 5, "restaurant": "Hill Cafe", "day": "Monday", "time": "20:00"}}
+{"id": "book_table-8", "family": "tool", "request": "Book a table for 5 at Momo House on Saturday at 20:30.", "gold": {"tool": "book_table", "party_size": 5, "restaurant": "Momo House", "day": "Saturday", "time": "20:30"}}
+{"id": "book_table-9", "family": "tool", "request": "Last time we were 3, but this time book a table for 9 at The Grill on Thursday at 6:15 pm.", "gold": {"tool": "book_table", "party_size": 9, "restaurant": "The Grill", "day": "Thursday", "time": "18:15"}}
+{"id": "book_table-10", "family": "tool", "request": "Book a table for 5 at Luigi's on Friday at 6:45 pm.", "gold": {"tool": "book_table", "party_size": 5, "restaurant": "Luigi's", "day": "Friday", "time": "18:45"}}
+{"id": "book_table-11", "family": "tool", "request": "Last time we were 2, but this time book a table for 7 at Sakura on Thursday at 18:45.", "gold": {"tool": "book_table", "party_size": 7, "restaurant": "Sakura", "day": "Thursday", "time": "18:45"}}
+{"id": "book_table-12", "family": "tool", "request": "Book a table for 8 at Blue Lotus on Sunday at 18:00.", "gold": {"tool": "book_table", "party_size": 8, "restaurant": "Blue Lotus", "day": "Sunday", "time": "18:00"}}
+{"id": "book_table-13", "family": "tool", "request": "Last time we were 9, but this time book a table for 8 at Luigi's on Saturday at 12:45 pm.", "gold": {"tool": "book_table", "party_size": 8, "restaurant": "Luigi's", "day": "Saturday", "time": "12:45"}}
+{"id": "book_table-14", "family": "tool", "request": "Book a table for 7 at Hill Cafe on Saturday at 6:45 pm.", "gold": {"tool": "book_table", "party_size": 7, "restaurant": "Hill Cafe", "day": "Saturday", "time": "18:45"}}
+{"id": "book_table-15", "family": "tool", "request": "Last time we were 7, but this time book a table for 9 at Luigi's on Sunday at 12:15 pm.", "gold": {"tool": "book_table", "party_size": 9, "restaurant": "Luigi's", "day": "Sunday", "time": "12:15"}}
+{"id": "book_table-16", "family": "tool", "request": "Book a table for 3 at Luigi's on Saturday at 21:15.", "gold": {"tool": "book_table", "party_size": 3, "restaurant": "Luigi's", "day": "Saturday", "time": "21:15"}}
+{"id": "book_table-17", "family": "tool", "request": "Last time we were 5, but this time book a table for 9 at Hill Cafe on Saturday at 7:15 pm.", "gold": {"tool": "book_table", "party_size": 9, "restaurant": "Hill Cafe", "day": "Saturday", "time": "19:15"}}
+{"id": "book_table-18", "family": "tool", "request": "Book a table for 7 at Blue Lotus on Friday at 12:30 pm.", "gold": {"tool": "book_table", "party_size": 7, "restaurant": "Blue Lotus", "day": "Friday", "time": "12:30"}}
+{"id": "book_table-19", "family": "tool", "request": "Last time we were 9, but this time book a table for 6 at Blue Lotus on Saturday at 1:30 pm.", "gold": {"tool": "book_table", "party_size": 6, "restaurant": "Blue Lotus", "day": "Saturday", "time": "13:30"}}
+{"id": "book_table-20", "family": "tool", "request": "Book a table for 9 at Luigi's on Tuesday at 7:30 pm.", "gold": {"tool": "book_table", "party_size": 9, "restaurant": "Luigi's", "day": "Tuesday", "time": "19:30"}}
+{"id": "book_table-21", "family": "tool", "request": "Last time we were 5, but this time book a table for 4 at Casa Rio on Thursday at 20:15.", "gold": {"tool": "book_table", "party_size": 4, "restaurant": "Casa Rio", "day": "Thursday", "time": "20:15"}}
+{"id": "book_table-22", "family": "tool", "request": "Book a table for 8 at Blue Lotus on Tuesday at 12 pm.", "gold": {"tool": "book_table", "party_size": 8, "restaurant": "Blue Lotus", "day": "Tuesday", "time": "12:00"}}
+{"id": "book_table-23", "family": "tool", "request": "Last time we were 2, but this time book a table for 5 at Luigi's on Thursday at 8 pm.", "gold": {"tool": "book_table", "party_size": 5, "restaurant": "Luigi's", "day": "Thursday", "time": "20:00"}}
+{"id": "book_table-24", "family": "tool", "request": "Book a table for 4 at Momo House on Friday at 6:45 pm.", "gold": {"tool": "book_table", "party_size": 4, "restaurant": "Momo House", "day": "Friday", "time": "18:45"}}
+{"id": "book_table-25", "family": "tool", "request": "Last time we were 8, but this time book a table for 4 at Sakura on Sunday at 20:45.", "gold": {"tool": "book_table", "party_size": 4, "restaurant": "Sakura", "day": "Sunday", "time": "20:45"}}
+{"id": "book_table-26", "family": "tool", "request": "Book a table for 2 at Momo House on Sunday at 9:45 pm.", "gold": {"tool": "book_table", "party_size": 2, "restaurant": "Momo House", "day": "Sunday", "time": "21:45"}}
+{"id": "book_table-27", "family": "tool", "request": "Last time we were 2, but this time book a table for 8 at Momo House on Monday at 7:30 pm.", "gold": {"tool": "book_table", "party_size": 8, "restaurant": "Momo House", "day": "Monday", "time": "19:30"}}
+{"id": "book_table-28", "family": "tool", "request": "Book a table for 5 at Momo House on Tuesday at 12:15.", "gold": {"tool": "book_table", "party_size": 5, "restaurant": "Momo House", "day": "Tuesday", "time": "12:15"}}
+{"id": "book_table-29", "family": "tool", "request": "Last time we were 5, but this time book a table for 3 at Luigi's on Friday at 1:45 pm.", "gold": {"tool": "book_table", "party_size": 3, "restaurant": "Luigi's", "day": "Friday", "time": "13:45"}}
+{"id": "book_table-30", "family": "tool", "request": "Book a table for 2 at Luigi's on Sunday at 1:45 pm.", "gold": {"tool": "book_table", "party_size": 2, "restaurant": "Luigi's", "day": "Sunday", "time": "13:45"}}
+{"id": "book_table-31", "family": "tool", "request": "Last time we were 9, but this time book a table for 6 at Hill Cafe on Friday at 6:30 pm.", "gold": {"tool": "book_table", "party_size": 6, "restaurant": "Hill Cafe", "day": "Friday", "time": "18:30"}}
+{"id": "book_table-32", "family": "tool", "request": "Book a table for 9 at Momo House on Thursday at 7:15 pm.", "gold": {"tool": "book_table", "party_size": 9, "restaurant": "Momo House", "day": "Thursday", "time": "19:15"}}
+{"id": "book_table-33", "family": "tool", "request": "Last time we were 8, but this time book a table for 3 at Sakura on Wednesday at 9:15 pm.", "gold": {"tool": "book_table", "party_size": 3, "restaurant": "Sakura", "day": "Wednesday", "time": "21:15"}}
+{"id": "book_table-34", "family": "tool", "request": "Book a table for 4 at The Grill on Monday at 1:45 pm.", "gold": {"tool": "book_table", "party_size": 4, "restaurant": "The Grill", "day": "Monday", "time": "13:45"}}
+{"id": "book_table-35", "family": "tool", "request": "Last time we were 5, but this time book a table for 2 at Casa Rio on Friday at 18:00.", "gold": {"tool": "book_table", "party_size": 2, "restaurant": "Casa Rio", "day": "Friday", "time": "18:00"}}
+{"id": "book_table-36", "family": "tool", "request": "Book a table for 7 at Blue Lotus on Wednesday at 1:45 pm.", "gold": {"tool": "book_table", "party_size": 7, "restaurant": "Blue Lotus", "day": "Wednesday", "time": "13:45"}}
+{"id": "book_table-37", "family": "tool", "request": "Last time we were 9, but this time book a table for 7 at Sakura on Tuesday at 20:00.", "gold": {"tool": "book_table", "party_size": 7, "restaurant": "Sakura", "day": "Tuesday", "time": "20:00"}}
+{"id": "book_table-38", "family": "tool", "request": "Book a table for 8 at Sakura on Sunday at 1 pm.", "gold": {"tool": "book_table", "party_size": 8, "restaurant": "Sakura", "day": "Sunday", "time": "13:00"}}
+{"id": "book_table-39", "family": "tool", "request": "Last time we were 3, but this time book a table for 7 at Sakura on Monday at 12:15 pm.", "gold": {"tool": "book_table", "party_size": 7, "restaurant": "Sakura", "day": "Monday", "time": "12:15"}}
+{"id": "send_money-0", "family": "tool", "request": "Send $233 to Kofi for tickets.", "gold": {"tool": "send_money", "amount": 233, "to": "Kofi", "note": "tickets"}}
+{"id": "send_money-1", "family": "tool", "request": "Sam already got $117. Send $46 to Lara for tickets.", "gold": {"tool": "send_money", "amount": 46, "to": "Lara", "note": "tickets"}}
+{"id": "send_money-2", "family": "tool", "request": "Split the $87 groceries bill evenly between 3 of us and send Mei one share.", "gold": {"tool": "send_money", "amount": 29, "to": "Mei", "note": "groceries"}}
+{"id": "send_money-3", "family": "tool", "request": "Priya already got $317. Send $324 to Mei for groceries.", "gold": {"tool": "send_money", "amount": 324, "to": "Mei", "note": "groceries"}}
+{"id": "send_money-4", "family": "tool", "request": "Send $181 to Nima for lunch.", "gold": {"tool": "send_money", "amount": 181, "to": "Nima", "note": "lunch"}}
+{"id": "send_money-5", "family": "tool", "request": "Split the $64 lunch bill evenly between 2 of us and send Sam one share.", "gold": {"tool": "send_money", "amount": 32, "to": "Sam", "note": "lunch"}}
+{"id": "send_money-6", "family": "tool", "request": "Send $96 to Mei for groceries.", "gold": {"tool": "send_money", "amount": 96, "to": "Mei", "note": "groceries"}}
+{"id": "send_money-7", "family": "tool", "request": "Nima already got $49. Send $175 to Omar for lunch.", "gold": {"tool": "send_money", "amount": 175, "to": "Omar", "note": "lunch"}}
+{"id": "send_money-8", "family": "tool", "request": "Split the $108 groceries bill evenly between 2 of us and send Nima one share.", "gold": {"tool": "send_money", "amount": 54, "to": "Nima", "note": "groceries"}}
+{"id": "send_money-9", "family": "tool", "request": "Mei already got $19. Send $70 to Arjun for rent.", "gold": {"tool": "send_money", "amount": 70, "to": "Arjun", "note": "rent"}}
+{"id": "send_money-10", "family": "tool", "request": "Send $340 to Kofi for groceries.", "gold": {"tool": "send_money", "amount": 340, "to": "Kofi", "note": "groceries"}}
+{"id": "send_money-11", "family": "tool", "request": "Split the $250 the cab bill evenly between 5 of us and send Arjun one share.", "gold": {"tool": "send_money", "amount": 50, "to": "Arjun", "note": "the cab"}}
+{"id": "send_money-12", "family": "tool", "request": "Send $285 to Lara for rent.", "gold": {"tool": "send_money", "amount": 285, "to": "Lara", "note": "rent"}}
+{"id": "send_money-13", "family": "tool", "request": "Sam already got $12. Send $15 to Rosa for rent.", "gold": {"tool": "send_money", "amount": 15, "to": "Rosa", "note": "rent"}}
+{"id": "send_money-14", "family": "tool", "request": "Split the $105 lunch bill evenly between 3 of us and send Rosa one share.", "gold": {"tool": "send_money", "amount": 35, "to": "Rosa", "note": "lunch"}}
+{"id": "send_money-15", "family": "tool", "request": "Tenzing already got $133. Send $19 to Mei for rent.", "gold": {"tool": "send_money", "amount": 19, "to": "Mei", "note": "rent"}}
+{"id": "send_money-16", "family": "tool", "request": "Send $128 to Tenzing for the cab.", "gold": {"tool": "send_money", "amount": 128, "to": "Tenzing", "note": "the cab"}}
+{"id": "send_money-17", "family": "tool", "request": "Split the $168 tickets bill evenly between 4 of us and send Kofi one share.", "gold": {"tool": "send_money", "amount": 42, "to": "Kofi", "note": "tickets"}}
+{"id": "send_money-18", "family": "tool", "request": "Send $36 to Omar for rent.", "gold": {"tool": "send_money", "amount": 36, "to": "Omar", "note": "rent"}}
+{"id": "send_money-19", "family": "tool", "request": "Kofi already got $303. Send $344 to Lara for groceries.", "gold": {"tool": "send_money", "amount": 344, "to": "Lara", "note": "groceries"}}
+{"id": "send_money-20", "family": "tool", "request": "Split the $126 the cab bill evenly between 3 of us and send Omar one share.", "gold": {"tool": "send_money", "amount": 42, "to": "Omar", "note": "the cab"}}
+{"id": "send_money-21", "family": "tool", "request": "Rosa already got $14. Send $266 to Arjun for the cab.", "gold": {"tool": "send_money", "amount": 266, "to": "Arjun", "note": "the cab"}}
+{"id": "send_money-22", "family": "tool", "request": "Send $7 to Arjun for the cab.", "gold": {"tool": "send_money", "amount": 7, "to": "Arjun", "note": "the cab"}}
+{"id": "send_money-23", "family": "tool", "request": "Split the $114 rent bill evenly between 3 of us and send Arjun one share.", "gold": {"tool": "send_money", "amount": 38, "to": "Arjun", "note": "rent"}}
+{"id": "send_money-24", "family": "tool", "request": "Send $66 to Kofi for lunch.", "gold": {"tool": "send_money", "amount": 66, "to": "Kofi", "note": "lunch"}}
+{"id": "send_money-25", "family": "tool", "request": "Kofi already got $354. Send $171 to Rosa for dinner.", "gold": {"tool": "send_money", "amount": 171, "to": "Rosa", "note": "dinner"}}
+{"id": "send_money-26", "family": "tool", "request": "Split the $290 the cab bill evenly between 5 of us and send Rosa one share.", "gold": {"tool": "send_money", "amount": 58, "to": "Rosa", "note": "the cab"}}
+{"id": "send_money-27", "family": "tool", "request": "Tenzing already got $132. Send $34 to Sam for the cab.", "gold": {"tool": "send_money", "amount": 34, "to": "Sam", "note": "the cab"}}
+{"id": "send_money-28", "family": "tool", "request": "Send $400 to Tenzing for dinner.", "gold": {"tool": "send_money", "amount": 400, "to": "Tenzing", "note": "dinner"}}
+{"id": "send_money-29", "family": "tool", "request": "Split the $215 the cab bill evenly between 5 of us and send Sam one share.", "gold": {"tool": "send_money", "amount": 43, "to": "Sam", "note": "the cab"}}
+{"id": "send_money-30", "family": "tool", "request": "Send $231 to Priya for dinner.", "gold": {"tool": "send_money", "amount": 231, "to": "Priya", "note": "dinner"}}
+{"id": "send_money-31", "family": "tool", "request": "Kofi already got $315. Send $263 to Lara for the cab.", "gold": {"tool": "send_money", "amount": 263, "to": "Lara", "note": "the cab"}}
+{"id": "send_money-32", "family": "tool", "request": "Split the $144 lunch bill evenly between 4 of us and send Mei one share.", "gold": {"tool": "send_money", "amount": 36, "to": "Mei", "note": "lunch"}}
+{"id": "send_money-33", "family": "tool", "request": "Mei already got $264. Send $249 to Rosa for the cab.", "gold": {"tool": "send_money", "amount": 249, "to": "Rosa", "note": "the cab"}}
+{"id": "send_money-34", "family": "tool", "request": "Send $291 to Rosa for tickets.", "gold": {"tool": "send_money", "amount": 291, "to": "Rosa", "note": "tickets"}}
+{"id": "send_money-35", "family": "tool", "request": "Split the $102 groceries bill evenly between 3 of us and send Mei one share.", "gold": {"tool": "send_money", "amount": 34, "to": "Mei", "note": "groceries"}}
+{"id": "send_money-36", "family": "tool", "request": "Send $231 to Sam for groceries.", "gold": {"tool": "send_money", "amount": 231, "to": "Sam", "note": "groceries"}}
+{"id": "send_money-37", "family": "tool", "request": "Nima already got $128. Send $348 to Lara for dinner.", "gold": {"tool": "send_money", "amount": 348, "to": "Lara", "note": "dinner"}}
+{"id": "send_money-38", "family": "tool", "request": "Split the $232 rent bill evenly between 4 of us and send Sam one share.", "gold": {"tool": "send_money", "amount": 58, "to": "Sam", "note": "rent"}}
+{"id": "send_money-39", "family": "tool", "request": "Omar already got $334. Send $371 to Sam for rent.", "gold": {"tool": "send_money", "amount": 371, "to": "Sam", "note": "rent"}}
+{"id": "set_reminder-0", "family": "tool", "request": "Remind me to water the plants in 25 minutes.", "gold": {"tool": "set_reminder", "minutes": 25, "text": "water the plants"}}
+{"id": "set_reminder-1", "family": "tool", "request": "Remind me to water the plants in 4 hours.", "gold": {"tool": "set_reminder", "minutes": 240, "text": "water the plants"}}
+{"id": "set_reminder-2", "family": "tool", "request": "Remind me to water the plants in 10 minutes.", "gold": {"tool": "set_reminder", "minutes": 10, "text": "water the plants"}}
+{"id": "set_reminder-3", "family": "tool", "request": "Remind me to submit the report in 4 hours.", "gold": {"tool": "set_reminder", "minutes": 240, "text": "submit the report"}}
+{"id": "set_reminder-4", "family": "tool", "request": "Remind me to water the plants in 20 minutes.", "gold": {"tool": "set_reminder", "minutes": 20, "text": "water the plants"}}
+{"id": "set_reminder-5", "family": "tool", "request": "Remind me to water the plants in 6 hours.", "gold": {"tool": "set_reminder", "minutes": 360, "text": "water the plants"}}
+{"id": "set_reminder-6", "family": "tool", "request": "Remind me to submit the report in 50 minutes.", "gold": {"tool": "set_reminder", "minutes": 50, "text": "submit the report"}}
+{"id": "set_reminder-7", "family": "tool", "request": "Remind me to submit the report in 3 hours.", "gold": {"tool": "set_reminder", "minutes": 180, "text": "submit the report"}}
+{"id": "set_reminder-8", "family": "tool", "request": "Remind me to submit the report in 20 minutes.", "gold": {"tool": "set_reminder", "minutes": 20, "text": "submit the report"}}
+{"id": "set_reminder-9", "family": "tool", "request": "Remind me to take the medicine in 3 hours.", "gold": {"tool": "set_reminder", "minutes": 180, "text": "take the medicine"}}
+{"id": "set_reminder-10", "family": "tool", "request": "Remind me to call mom in 30 minutes.", "gold": {"tool": "set_reminder", "minutes": 30, "text": "call mom"}}
+{"id": "set_reminder-11", "family": "tool", "request": "Remind me to call mom in 3 hours.", "gold": {"tool": "set_reminder", "minutes": 180, "text": "call mom"}}
+{"id": "set_reminder-12", "family": "tool", "request": "Remind me to check the oven in 45 minutes.", "gold": {"tool": "set_reminder", "minutes": 45, "text": "check the oven"}}
+{"id": "set_reminder-13", "family": "tool", "request": "Remind me to submit the report in 6 hours.", "gold": {"tool": "set_reminder", "minutes": 360, "text": "submit the report"}}
+{"id": "set_reminder-14", "family": "tool", "request": "Remind me to call mom in 40 minutes.", "gold": {"tool": "set_reminder", "minutes": 40, "text": "call mom"}}
+{"id": "set_reminder-15", "family": "tool", "request": "Remind me to take the medicine in 5 hours.", "gold": {"tool": "set_reminder", "minutes": 300, "text": "take the medicine"}}
+{"id": "set_reminder-16", "family": "tool", "request": "Remind me to check the oven in 25 minutes.", "gold": {"tool": "set_reminder", "minutes": 25, "text": "check the oven"}}
+{"id": "set_reminder-17", "family": "tool", "request": "Remind me to check the oven in 1 hours.", "gold": {"tool": "set_reminder", "minutes": 60, "text": "check the oven"}}
+{"id": "set_reminder-18", "family": "tool", "request": "Remind me to call mom in 20 minutes.", "gold": {"tool": "set_reminder", "minutes": 20, "text": "call mom"}}
+{"id": "set_reminder-19", "family": "tool", "request": "Remind me to call mom in 1 hours.", "gold": {"tool": "set_reminder", "minutes": 60, "text": "call mom"}}
+{"id": "set_reminder-20", "family": "tool", "request": "Remind me to take the medicine in 25 minutes.", "gold": {"tool": "set_reminder", "minutes": 25, "text": "take the medicine"}}
+{"id": "set_reminder-21", "family": "tool", "request": "Remind me to call mom in 2 hours.", "gold": {"tool": "set_reminder", "minutes": 120, "text": "call mom"}}
+{"id": "set_reminder-22", "family": "tool", "request": "Remind me to take the medicine in 15 minutes.", "gold": {"tool": "set_reminder", "minutes": 15, "text": "take the medicine"}}
+{"id": "set_reminder-23", "family": "tool", "request": "Remind me to submit the report in 6 hours.", "gold": {"tool": "set_reminder", "minutes": 360, "text": "submit the report"}}
+{"id": "set_reminder-24", "family": "tool", "request": "Remind me to take the medicine in 40 minutes.", "gold": {"tool": "set_reminder", "minutes": 40, "text": "take the medicine"}}
+{"id": "set_reminder-25", "family": "tool", "request": "Remind me to water the plants in 5 hours.", "gold": {"tool": "set_reminder", "minutes": 300, "text": "water the plants"}}
+{"id": "set_reminder-26", "family": "tool", "request": "Remind me to check the oven in 45 minutes.", "gold": {"tool": "set_reminder", "minutes": 45, "text": "check the oven"}}
+{"id": "set_reminder-27", "family": "tool", "request": "Remind me to take the medicine in 1 hours.", "gold": {"tool": "set_reminder", "minutes": 60, "text": "take the medicine"}}
+{"id": "set_reminder-28", "family": "tool", "request": "Remind me to take the medicine in 5 minutes.", "gold": {"tool": "set_reminder", "minutes": 5, "text": "take the medicine"}}
+{"id": "set_reminder-29", "family": "tool", "request": "Remind me to water the plants in 4 hours.", "gold": {"tool": "set_reminder", "minutes": 240, "text": "water the plants"}}
+{"id": "set_reminder-30", "family": "tool", "request": "Remind me to call mom in 25 minutes.", "gold": {"tool": "set_reminder", "minutes": 25, "text": "call mom"}}
+{"id": "set_reminder-31", "family": "tool", "request": "Remind me to call mom in 6 hours.", "gold": {"tool": "set_reminder", "minutes": 360, "text": "call mom"}}
+{"id": "set_reminder-32", "family": "tool", "request": "Remind me to call mom in 25 minutes.", "gold": {"tool": "set_reminder", "minutes": 25, "text": "call mom"}}
+{"id": "set_reminder-33", "family": "tool", "request": "Remind me to call mom in 5 hours.", "gold": {"tool": "set_reminder", "minutes": 300, "text": "call mom"}}
+{"id": "set_reminder-34", "family": "tool", "request": "Remind me to water the plants in 10 minutes.", "gold": {"tool": "set_reminder", "minutes": 10, "text": "water the plants"}}
+{"id": "set_reminder-35", "family": "tool", "request": "Remind me to take the medicine in 1 hours.", "gold": {"tool": "set_reminder", "minutes": 60, "text": "take the medicine"}}
+{"id": "set_reminder-36", "family": "tool", "request": "Remind me to submit the report in 5 minutes.", "gold": {"tool": "set_reminder", "minutes": 5, "text": "submit the report"}}
+{"id": "set_reminder-37", "family": "tool", "request": "Remind me to take the medicine in 5 hours.", "gold": {"tool": "set_reminder", "minutes": 300, "text": "take the medicine"}}
+{"id": "set_reminder-38", "family": "tool", "request": "Remind me to submit the report in 25 minutes.", "gold": {"tool": "set_reminder", "minutes": 25, "text": "submit the report"}}
+{"id": "set_reminder-39", "family": "tool", "request": "Remind me to check the oven in 2 hours.", "gold": {"tool": "set_reminder", "minutes": 120, "text": "check the oven"}}
+{"id": "convert-0", "family": "tool", "request": "How much is 114 dollars in euros?", "gold": {"tool": "convert", "amount": 114, "from": "USD", "to": "EUR"}}
+{"id": "convert-1", "family": "tool", "request": "I had 187 euros yesterday. How much is 53 euros in rupees?", "gold": {"tool": "convert", "amount": 53, "from": "EUR", "to": "INR"}}
+{"id": "convert-2", "family": "tool", "request": "How much is 645 euros in rupees?", "gold": {"tool": "convert", "amount": 645, "from": "EUR", "to": "INR"}}
+{"id": "convert-3", "family": "tool", "request": "I had 458 rupees yesterday. How much is 298 rupees in euros?", "gold": {"tool": "convert", "amount": 298, "from": "INR", "to": "EUR"}}
+{"id": "convert-4", "family": "tool", "request": "How much is 279 yen in euros?", "gold": {"tool": "convert", "amount": 279, "from": "JPY", "to": "EUR"}}
+{"id": "convert-5", "family": "tool", "request": "I had 39 rupees yesterday. How much is 258 rupees in dollars?", "gold": {"tool": "convert", "amount": 258, "from": "INR", "to": "USD"}}
+{"id": "convert-6", "family": "tool", "request": "How much is 752 dollars in yen?", "gold": {"tool": "convert", "amount": 752, "from": "USD", "to": "JPY"}}
+{"id": "convert-7", "family": "tool", "request": "I had 488 yen yesterday. How much is 528 yen in euros?", "gold": {"tool": "convert", "amount": 528, "from": "JPY", "to": "EUR"}}
+{"id": "convert-8", "family": "tool", "request": "How much is 110 euros in pounds?", "gold": {"tool": "convert", "amount": 110, "from": "EUR", "to": "GBP"}}
+{"id": "convert-9", "family": "tool", "request": "I had 856 pounds yesterday. How much is 561 pounds in yen?", "gold": {"tool": "convert", "amount": 561, "from": "GBP", "to": "JPY"}}
+{"id": "convert-10", "family": "tool", "request": "How much is 706 pounds in rupees?", "gold": {"tool": "convert", "amount": 706, "from": "GBP", "to": "INR"}}
+{"id": "convert-11", "family": "tool", "request": "I had 205 euros yesterday. How much is 352 euros in yen?", "gold": {"tool": "convert", "amount": 352, "from": "EUR", "to": "JPY"}}
+{"id": "convert-12", "family": "tool", "request": "How much is 357 euros in pounds?", "gold": {"tool": "convert", "amount": 357, "from": "EUR", "to": "GBP"}}
+{"id": "convert-13", "family": "tool", "request": "I had 74 dollars yesterday. How much is 16 dollars in euros?", "gold": {"tool": "convert", "amount": 16, "from": "USD", "to": "EUR"}}
+{"id": "convert-14", "family": "tool", "request": "How much is 169 rupees in pounds?", "gold": {"tool": "convert", "amount": 169, "from": "INR", "to": "GBP"}}
+{"id": "convert-15", "family": "tool", "request": "I had 863 dollars yesterday. How much is 683 dollars in yen?", "gold": {"tool": "convert", "amount": 683, "from": "USD", "to": "JPY"}}
+{"id": "convert-16", "family": "tool", "request": "How much is 615 pounds in rupees?", "gold": {"tool": "convert", "amount": 615, "from": "GBP", "to": "INR"}}
+{"id": "convert-17", "family": "tool", "request": "I had 472 euros yesterday. How much is 48 euros in rupees?", "gold": {"tool": "convert", "amount": 48, "from": "EUR", "to": "INR"}}
+{"id": "convert-18", "family": "tool", "request": "How much is 277 euros in yen?", "gold": {"tool": "convert", "amount": 277, "from": "EUR", "to": "JPY"}}
+{"id": "convert-19", "family": "tool", "request": "I had 374 pounds yesterday. How much is 271 pounds in dollars?", "gold": {"tool": "convert", "amount": 271, "from": "GBP", "to": "USD"}}
+{"id": "convert-20", "family": "tool", "request": "How much is 252 rupees in yen?", "gold": {"tool": "convert", "amount": 252, "from": "INR", "to": "JPY"}}
+{"id": "convert-21", "family": "tool", "request": "I had 367 dollars yesterday. How much is 225 dollars in rupees?", "gold": {"tool": "convert", "amount": 225, "from": "USD", "to": "INR"}}
+{"id": "convert-22", "family": "tool", "request": "How much is 345 euros in dollars?", "gold": {"tool": "convert", "amount": 345, "from": "EUR", "to": "USD"}}
+{"id": "convert-23", "family": "tool", "request": "I had 287 pounds yesterday. How much is 488 pounds in dollars?", "gold": {"tool": "convert", "amount": 488, "from": "GBP", "to": "USD"}}
+{"id": "convert-24", "family": "tool", "request": "How much is 256 yen in euros?", "gold": {"tool": "convert", "amount": 256, "from": "JPY", "to": "EUR"}}
+{"id": "convert-25", "family": "tool", "request": "I had 272 yen yesterday. How much is 95 yen in dollars?", "gold": {"tool": "convert", "amount": 95, "from": "JPY", "to": "USD"}}
+{"id": "convert-26", "family": "tool", "request": "How much is 411 dollars in euros?", "gold": {"tool": "convert", "amount": 411, "from": "USD", "to": "EUR"}}
+{"id": "convert-27", "family": "tool", "request": "I had 25 yen yesterday. How much is 405 yen in dollars?", "gold": {"tool": "convert", "amount": 405, "from": "JPY", "to": "USD"}}
+{"id": "convert-28", "family": "tool", "request": "How much is 646 rupees in yen?", "gold": {"tool": "convert", "amount": 646, "from": "INR", "to": "JPY"}}
+{"id": "convert-29", "family": "tool", "request": "I had 543 euros yesterday. How much is 601 euros in dollars?", "gold": {"tool": "convert", "amount": 601, "from": "EUR", "to": "USD"}}
+{"id": "convert-30", "family": "tool", "request": "How much is 784 euros in pounds?", "gold": {"tool": "convert", "amount": 784, "from": "EUR", "to": "GBP"}}
+{"id": "convert-31", "family": "tool", "request": "I had 292 rupees yesterday. How much is 155 rupees in pounds?", "gold": {"tool": "convert", "amount": 155, "from": "INR", "to": "GBP"}}
+{"id": "convert-32", "family": "tool", "request": "How much is 46 yen in euros?", "gold": {"tool": "convert", "amount": 46, "from": "JPY", "to": "EUR"}}
+{"id": "convert-33", "family": "tool", "request": "I had 719 yen yesterday. How much is 753 yen in pounds?", "gold": {"tool": "convert", "amount": 753, "from": "JPY", "to": "GBP"}}
+{"id": "convert-34", "family": "tool", "request": "How much is 538 yen in euros?", "gold": {"tool": "convert", "amount": 538, "from": "JPY", "to": "EUR"}}
+{"id": "convert-35", "family": "tool", "request": "I had 704 yen yesterday. How much is 848 yen in dollars?", "gold": {"tool": "convert", "amount": 848, "from": "JPY", "to": "USD"}}
+{"id": "convert-36", "family": "tool", "request": "How much is 89 yen in euros?", "gold": {"tool": "convert", "amount": 89, "from": "JPY", "to": "EUR"}}
+{"id": "convert-37", "family": "tool", "request": "I had 654 dollars yesterday. How much is 138 dollars in yen?", "gold": {"tool": "convert", "amount": 138, "from": "USD", "to": "JPY"}}
+{"id": "convert-38", "family": "tool", "request": "How much is 387 rupees in dollars?", "gold": {"tool": "convert", "amount": 387, "from": "INR", "to": "USD"}}
+{"id": "convert-39", "family": "tool", "request": "I had 21 pounds yesterday. How much is 644 pounds in dollars?", "gold": {"tool": "convert", "amount": 644, "from": "GBP", "to": "USD"}}

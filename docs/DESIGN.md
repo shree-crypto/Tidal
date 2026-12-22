@@ -91,6 +91,35 @@ Not taken: APRO's 4-bit base with 8-bit upgrades (Tidal's planes are 2 + 2 bits;
 changes every pack), CPU/GPU placement by invocation share (the GPU backend runs every expert for now), and whole-set
 swaps at checkpoints with a coverage-gain threshold.
 
+### What came from TierKV and the Tidal lab
+
+TierKV is the user's own Python research prototype of the same project (file-backed attention,
+layer-wise weight paging, cacheless replay, scheduling); the Tidal lab is a separate team workspace
+that studied quality, kernels, lending and deployment for Tidal. Their engine fixes (tiled
+attention, retryable resume, spare-buffer release) arrived as PR #13. Built on top of that here:
+
+- **Frequency cache policy (`--cache-policy freq`, off by default).** From TierKV's adaptive
+  expert cache: each expert gets one vote per forward pass however many tokens chose it (one
+  cached copy saves one read), votes decay with `--half-life` passes (default 16), history
+  survives eviction, and a missing refinement is read only if it outscores the weakest cached one;
+  otherwise it runs on its base plane and nothing is read. Changed for Tidal: only each token's
+  top `--refine-top` experts vote (the ones Tidal would refine; voting for all eight routed
+  experts lost 3 points of hit rate in replay), and the screen also applies to lookahead reads.
+  On real OLMoE it is a low-read mode, not a better default: at the full 25 MB/token budget it
+  reads 33% less but perplexity rises 3.7% against recency; at a matched 2 MB/token it beats a
+  budget-capped LRU (10.63 vs 11.44). See [RESULTS.md](RESULTS.md#tierkv-and-tidal-lab-december-22).
+- **Q4 values accumulated from their codes.** The tiled attention dequantized every value row into
+  a scratch vector before the weighted sum; `w * (min + code * scale)` is now added as
+  `w*min + (w*scale)*code` straight from the packed bytes. 24% less time per call at 4K context
+  and 41% less at 32K (median of three, OLMoE head shape).
+
+Not taken (measured or argued against in their notes, or out of scope here): value-page skipping
+with resident keys (Tidal's KV is in RAM, so it saves bandwidth only, and TierKV found its 1%
+bound violated at 1.8% under cancellation); partial-prefix snapshots under a write cap (replaying
+a 4K suffix costs far more than writing 160 MB on OLMoE); full-prefix replay verification (3.8x to
+5.5x slower than cached decoding in TierKV's own runs); the lab's separate `tidal-native` engine
+(a smaller reimplementation of this one; its HTTP `/completion` server is a candidate follow-up).
+
 ## Six techniques from the Tidal techniques study (December 22)
 
 Each is behind a flag and off by default unless a measurement below says otherwise. Novelty was
@@ -102,11 +131,18 @@ names what it builds on. Measurements are in [RESULTS.md](RESULTS.md#six-techniq
   refinement budget is split by which agent a person is waiting on. `RunOpts::priority` gives
   each session in a batch a weight; each session gets its share of the batch's budget, and a
   refinement wanted by several sessions is charged to the one with the most budget left.
-  Without the flag the budget stays pooled, as before.
+  Without the flag the budget stays pooled, as before. `--priority-floor F` caps starvation:
+  every session gets at least F times an equal share (`model::split_shares`). The budget is
+  per token of the whole engine, so device-wide SSD contention is bounded by the same total as
+  without priority; only its split changes.
 - **Tail prefill (`--prefill tail:N`).** Builds on APRO-MoE's non-waiting prefill, Mix-Quant and
   PMPD (mixed-precision prefill); new here: only the last N prompt tokens run at exact 4-bit,
   the rest under the decode rule (cached refinements, nothing waits). The tokens nearest the next
   decode get exact experts and an exact KV, which is where `--prefill decode` lost quality.
+  The head's KV is not recomputed: it stays as the decode rule built it (mostly base planes),
+  and the exact tail attends to it. Replaying the head at exact precision would cost a full
+  exact prefill, which is what the default already does. First-token delay is the prefill time
+  (`prefill_tok_s` in `tidal ppl`, `tool_prefill_ms_each` in the bench).
 - **Prefill forecast (`--forecast-slots N --forecast-tokens T`).** Builds on Patterns behind
   Chaos, MoE-Infinity and DuoServe-MoE (prefill routing predicts decode); new here: per session,
   in a cache shared by several agents. After a prefill (a prompt or a tool result) the N
@@ -118,7 +154,12 @@ names what it builds on. Measurements are in [RESULTS.md](RESULTS.md#six-techniq
   each session keeps a decayed gate-mass working set (`Session::mass`, half-life 64 tokens); on
   pause it is snapshotted, and L steps before the tool is expected back `Engine::prepare_resume`
   queues reads for its heaviest S refinements (at most half of the cache the agent will have)
-  and protects them, using the idle SSD during the tool wait.
+  and protects them, using the idle SSD during the tool wait. Deadline-aware KV restore
+  (`bench --kv-lead L`, `Engine::prefetch_kv`) reads the agent's KV snapshot back L steps before
+  its expected return, ending its lending early, so the restore is off the critical path when
+  the tool returns. `--pause-jitter J` makes returns miss their prediction by up to J steps
+  either way and `--pause-sync on` makes all agents pause and return together, to test early,
+  late and overlapping returns against the fixed guard.
 - **Power- and heat-aware budget (`--power-aware on`, `tidal power`).** Builds on GreenDynaMix
   and MNN-AECS; new here: the control target is the SSD refinement budget, which in Tidal changes
   quality, never speed. `power.rs` reads the power source and the NVMe temperature every
@@ -126,13 +167,62 @@ names what it builds on. Measurements are in [RESULTS.md](RESULTS.md#six-techniq
   from `--ssd-temp-soft` (65 °C) to `--ssd-temp-hard` (75 °C) it falls linearly to
   `--heat-min-scale` (0). Linux reads sysfs; Windows reads `GetSystemPowerStatus` (power source
   only). Untested on a laptop: the VM has no battery or NVMe sensor, so the measurements use
-  `TIDAL_FAKE_BATTERY` / `TIDAL_FAKE_SSD_TEMP`.
+  `TIDAL_FAKE_BATTERY` / `TIDAL_FAKE_SSD_TEMP`. A falling temperature only raises the budget once
+  the drive has cooled `--ssd-temp-hysteresis` (2 °C) below its peak, so a drive hovering at a
+  threshold does not make the budget oscillate (`power_scale_changes` in the bench counts
+  changes). On Linux the bench also reports CPU package energy from RAPL (`joules_per_token`)
+  where the counters exist; the VM has none.
 - **Sensitivity floor (`--floor-mb M --floor-calib FILE`).** Builds on GEMQ (per-expert static
   mixed precision), MatQuant and MatMoE (nested bit planes); new here: under a fixed pinned-RAM
   cap, the refinements with the highest calibration gate mass x base-plane error energy (sum of
   squared group scales) are pinned in RAM for good, so those experts never drop to 2 bits, and
-  the rest share the cache. The floor is 2 or 4 bits per expert; a 3-bit floor would need the
-  low plane split into two 1-bit planes and a new kernel, and is not built.
+  the rest share the cache. The floor is 2 or 4 bits per expert. A 3-bit floor is not built:
+  the bytes only shrink if the top bit of each low code is stored as its own 1-bit plane, which
+  needs a new pack layout and new AVX2, VNNI, portable and GPU kernels. Reusing the 2-bit low
+  plane with its bottom bit dropped would hold the same bytes as a 4-bit floor and lose quality.
+
+## Tried and dropped from the December 22 paper sweep
+
+Measurements are in [RESULTS.md](RESULTS.md#three-techniques-from-the-december-22-paper-sweep-tried-dropped);
+the code stays on branches `least-stale`, `route-bias` and `expert-skip`.
+
+- **Least-stale eviction** (SpecMD, arXiv 2602.03921): staleness counted in visits of the entry's
+  own layer, layer-cyclic order among equals. No gain over LRU, because a refinement read for one
+  token mostly serves later tokens at the same layer.
+- **Refinement-aware routing** (CECAR, arXiv 2611.20119): a logit bonus for experts whose
+  refinements are cached. More experts ran refined, but the swapped-in experts cost as much
+  quality as the refinements won.
+- **Expert skipping** (CASE, arXiv 2612.18209; RScale, arXiv 2611.36514): dropping each token's
+  weakest experts, scored by gate x profiled gain. Gain weighting was worse than the gate alone,
+  and the speed gain was within noise on this VM.
+
+## Selective escalation (`tidal tasks`, December 22)
+
+For an agent, a token matters less than the call it ends in. `tidal tasks` runs tool-call tasks
+at 2-bit experts (base planes) first and escalates to 4-bit only when an independent check fails
+and more precision could change the failing value.
+
+* **Independent checks** (`crates/tidal-cli/src/tasks.rs`, `check`): the tool's own schema,
+  enums and ranges, and whether each consequential value is grounded in the request (a number
+  said there or one step of arithmetic on such numbers, a name or time said there). They never
+  see the gold answer, so they cannot catch the wrong one of two values that are both in the
+  request.
+* **Can more precision change it?** The failing 2-bit output is run once more at 4-bit, teacher
+  forced, up to the end of the first failing field: a batched pass that reads each expert's
+  refinement planes once for all its tokens. If 4-bit picks the same token everywhere, the task
+  abstains without regenerating. Otherwise decoding resumes at 4-bit from the first
+  disagreement, reusing that pass's KV, so the agreeing prefix is not decoded again.
+* Sessions can be cloned (`Session: Clone`), so the few-shot prompt is prefilled once per
+  precision and each task branches from it.
+
+Builds on: verifier-triggered model cascades (FrugalGPT, Chen et al. 2023; AutoMix, Aggarwal, Madaan et al.
+2023), which escalate to a larger model, and Precision on Demand (arXiv 2611.14418, November
+2026), which escalates single decoding steps to higher-precision weights when the next-token
+distribution is uncertain. New here: the trigger is an external check on the call's consequential
+fields rather than model confidence, the escalation stays inside one set of nested weights (the
+refinement planes Tidal already has), and a teacher-forced pass decides whether escalating can
+change the failing field before any token is regenerated. Precision on Demand's per-step rule is
+built too (`--pod T`) as a baseline. Measurements: [RESULTS.md](RESULTS.md#selective-escalation-december-22).
 
 ## SSD reads
 
@@ -153,8 +243,10 @@ Spill files are incremental checkpoints (`bench --spill incremental`, the defaul
 after a resume, and the next pause appends only the positions added since, as one more segment
 (file layout: segments of `shared`, `start`, `count`, then K and V of every layer for those
 positions). A truncation below what the file holds, or a block moving into the prefix pool,
-makes the next pause rewrite it; `--spill full` always rewrites. The engine deletes the files
-when it is dropped. On Linux each spill is written through to the device and dropped from the OS
+makes the next pause rewrite it; `--spill full` always rewrites. An early KV restore
+(`--kv-lead`) keeps the file like a resume does; `Engine::discard` (a session `tidal serve`
+evicts) deletes it, and a spill that finds its file gone writes it whole. The engine deletes the
+files when it is dropped. On Linux each spill is written through to the device and dropped from the OS
 page cache (`fdatasync` + `POSIX_FADV_DONTNEED`), since its RAM was lent to the refinement cache;
 other systems keep or drop the pages as they like.
 
@@ -229,6 +321,14 @@ Measured with perf on the same VM (the profiles were not saved). In order of lik
 
 What was already brought in: int8 activations and the sign trick, 4-row kernels, VNNI, 4-bit dense
 weights, batched decoding. Gap at one agent went from about 2.4x to about 1.5x.
+
+December 22, each measured ([RESULTS.md](RESULTS.md#cpu-kernel-options-december-22)): item 4 is
+built (`matmul_dense_multi` quantises the input once and runs q, k and v in one parallel region;
+`TIDAL_NO_FUSED_QKV=1` turns it off), and single-token steps skip the parallel RMSNorm and the
+dense tile transpose (part of item 2). Item 1 was built and measured slower on this VM, at top-8
+and top-2, so it is not on main (branch `row-split-experiment`). Item 3 was not needed. The VM's
+decode step is bound by memory bandwidth, so the rest of the gap is mostly bytes per token, not
+scheduling. A persistent spin-barrier pool (the rest of item 2) is not built.
 
 ## What applies from vLLM on a CPU laptop
 

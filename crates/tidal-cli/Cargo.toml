@@ -20,8 +20,11 @@ path = "src/main.rs"
 tidal-core = { path = "../tidal-core" }
 anyhow.workspace = true
 rayon.workspace = true
-serde_json.workspace = true
+# keys in the order given, as Python's json.dumps writes them in chat templates
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokenizers.workspace = true
+minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
 
 [dev-dependencies]
 half.workspace = true
@@ -34,4 +37,8 @@ pjrt = ["tidal-core/pjrt"]
 # DeepSeek 3FS reader (Linux; TIDAL_IO=3fs; untested without a 3FS cluster)
 hf3fs = ["tidal-core/hf3fs"]
 # experts on the GPU through wgpu: Vulkan, DirectX 12, Metal (untested on real GPUs)
-gpu = ["tidal-core/gpu"]
+gpu = ["tidal-core/gpu", "gpu-any"]
+# experts on llama.cpp's own GPU code (ggml Vulkan / CUDA backends, built with CMake)
+vulkan = ["tidal-core/vulkan", "gpu-any"]
+cuda = ["tidal-core/cuda", "gpu-any"]
+gpu-any = []

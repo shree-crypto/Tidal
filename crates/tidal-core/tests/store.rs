@@ -266,6 +266,27 @@ fn lru_policy_tracks_no_mass() {
 }
 
 #[test]
+fn open_rejects_a_truncated_low_file_before_serving_refinements() {
+    let (root, dir) = tiny_pack("store-truncated-low");
+    let meta = PackMeta::load(&dir).unwrap();
+    let low = dir.join("low.bin");
+    let size = std::fs::metadata(&low).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&low)
+        .unwrap()
+        .set_len(size - meta.low_rec as u64)
+        .unwrap();
+    for magnitude in [true, false] {
+        let err = ExpertStore::open_with(&dir, &meta, 0, 1, false, magnitude)
+            .err()
+            .expect("truncated low.bin was accepted");
+        assert!(err.to_string().contains("low.bin"), "{err}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn protected_entries_are_evicted_last() {
     let (root, dir) = tiny_pack("store-protect");
     let s = open(&dir, 2, false);
@@ -286,6 +307,63 @@ fn protected_entries_are_evicted_last() {
     assert!(s.request(0, 3));
     s.drain();
     assert_eq!(s.state(0, 0), 0, "unprotected LRU entry is evicted again");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn open_with_rejects_overflowing_record_sizes() {
+    let (root, dir) = tiny_pack("store-overflow");
+    let mut meta = PackMeta::load(&dir).unwrap();
+    meta.low_rec = usize::MAX;
+    assert!(ExpertStore::open_with(&dir, &meta, 0, 1, false, false).is_err());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn freq_policy_counts_passes_not_tokens_and_screens_demand_reads() {
+    let (root, dir) = tiny_pack("store-freq");
+    let s = open(&dir, 3, false);
+    s.track_freq(1000.0, 8);
+    assert_eq!(s.vote_top(), 8);
+    // expert 0 is chosen by four tokens in one pass: one vote (one copy saves one read), so a
+    // later single vote for expert 9 already ranks above it
+    s.observe(0, [(0, 0.9f32), (0, 0.9), (0, 0.9), (0, 0.9)].into_iter());
+    s.tick(4);
+    s.observe(0, [(9, 0.01f32)].into_iter());
+    s.tick(1);
+    assert_eq!(s.hot_missing(2), vec![(0, 9), (0, 0)]);
+    // two votes each for experts 0, 1 and 2
+    s.observe(0, [(1, 0.01f32), (2, 0.01)].into_iter());
+    s.tick(1);
+    s.observe(0, [(1, 0.01f32), (2, 0.01), (0, 0.5)].into_iter());
+    s.tick(1);
+    // with free slots every demand read is admitted
+    for e in 0..3 {
+        assert!(s.request(0, e));
+        s.drain();
+    }
+    // a cold expert (one vote, fewer than every cached one) is not read at all
+    s.observe(0, [(5, 1.0f32)].into_iter());
+    s.tick(1);
+    let reads = s.stats.reads.load(Relaxed);
+    assert!(
+        !s.request(0, 5),
+        "a colder expert must not displace a hotter one"
+    );
+    s.drain();
+    assert_eq!(s.state(0, 5), 0);
+    assert_eq!(s.stats.reads.load(Relaxed), reads);
+    assert_eq!(s.stats.refused.load(Relaxed), 1);
+    // its history survives the refusal: with two more votes it outranks the weakest cached
+    // expert and gets in
+    for _ in 0..2 {
+        s.observe(0, [(5, 0.01f32)].into_iter());
+        s.tick(1);
+    }
+    assert!(s.request(0, 5));
+    s.drain();
+    assert_eq!(s.state(0, 5), 2);
+    assert_eq!(s.resident(), 3);
     std::fs::remove_dir_all(&root).ok();
 }
 

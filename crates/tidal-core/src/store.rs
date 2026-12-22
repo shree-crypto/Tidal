@@ -34,6 +34,9 @@ pub struct StoreStats {
     pub evictions: AtomicU64,
     /// reads that finished after their entry was evicted or that failed
     pub dropped_loads: AtomicU64,
+    /// Refinement reads not issued because the expert scored no higher than the weakest cached
+    /// one (frequency policy's admission screen).
+    pub refused: AtomicU64,
 }
 
 /// Where low-plane reads go: magnitude's read engine (seismic-io: io_uring on Linux, overlapped
@@ -96,14 +99,23 @@ enum Entry {
 /// A queued read: (record key, urgent). Urgent reads are blocking fetches someone waits on.
 type ReadReq = (u32, bool);
 
-/// Decayed gate-mass history per expert, after APRO-MoE (arXiv 2612.16084, section 3.3):
-/// `D = gamma^dt * D + g`, `gamma = 2^(-1/half_life)`, time counted in tokens. Every token adds
-/// a total gate weight of 1 per layer, so values compare across layers.
+/// Decayed history per expert. Gate-mass form, after APRO-MoE (arXiv 2612.16084, section 3.3):
+/// `D = gamma^dt * D + g`, `gamma = 2^(-1/half_life)`, time counted in tokens; every token adds
+/// a total gate weight of 1 per layer, so values compare across layers. Frequency form, after
+/// the TierKV prototype's adaptive expert cache: one vote per expert per forward pass however many
+/// tokens chose it (one cached copy saves one read), time counted in passes, and every demand
+/// read is screened, so a cold expert that would only displace a hotter one is not read at all.
 struct Mass {
     d: Vec<f32>,
     stamp: Vec<u64>,
     t: u64,
     ln_gamma: f64,
+    /// one vote per (expert, pass) instead of the gate weight
+    unit: bool,
+    /// screen demand reads too, not only speculative ones
+    screen: bool,
+    /// votes go only to each token's first `vote_top` routed experts (the refinement candidates)
+    vote_top: usize,
 }
 
 impl Mass {
@@ -144,6 +156,12 @@ impl Cache {
     /// `incoming` key, an entry with at least the incoming expert's mass is never evicted for it
     /// (admission control). Returns false if not enough room could be made.
     fn make_room(&mut self, want_free: usize, stats: &StoreStats, incoming: Option<u32>) -> bool {
+        // A resize must return spare allocations, even when borrowed entries
+        // prevent us from evicting everything above the new limit.
+        if want_free == 0 {
+            self.free
+                .truncate(self.cap_slots.saturating_sub(self.used()));
+        }
         let floor = match (&self.mass, incoming) {
             (Some(m), Some(k)) => Some(m.at(k as usize)),
             _ => None,
@@ -170,7 +188,8 @@ impl Cache {
                 Some((_, k)) => {
                     if let Some(Entry::Ready { buf, .. }) = self.map.remove(&k) {
                         if let Ok(b) = Arc::try_unwrap(buf) {
-                            if self.free.len() < 8 {
+                            // Only recycle a buffer for a replacement, never for a shrink.
+                            if self.used() < self.cap_slots && self.free.len() < 8 {
                                 self.free.push(b);
                             }
                         }
@@ -239,6 +258,7 @@ impl ExpertStore {
     }
 
     /// Open the store with an explicit reader choice (`magnitude_io` false: Tidal's own reader).
+    /// Pack files must remain unchanged for the lifetime of the store.
     pub fn open_with(
         dir: &Path,
         meta: &PackMeta,
@@ -249,7 +269,17 @@ impl ExpertStore {
     ) -> Result<Self> {
         let cfg = &meta.config;
         let base = std::fs::read(dir.join("base.bin")).context("read base.bin")?;
-        let want = cfg.layers * cfg.experts * meta.base_rec;
+        let records = cfg
+            .layers
+            .checked_mul(cfg.experts)
+            .context("expert count overflows")?;
+        let want = records
+            .checked_mul(meta.base_rec)
+            .context("base.bin size overflows")?;
+        let expected = records
+            .checked_mul(meta.low_rec)
+            .filter(|&bytes| bytes > 0)
+            .context("invalid low.bin size")?;
         anyhow::ensure!(
             base.len() == want,
             "base.bin is {} bytes, expected {}",
@@ -257,6 +287,12 @@ impl ExpertStore {
             want
         );
         let low = dir.join("low.bin");
+        // A short tail read can leave another expert's bytes in a recycled buffer.
+        let size = std::fs::metadata(&low).context("stat low.bin")?.len();
+        anyhow::ensure!(
+            size == expected as u64,
+            "low.bin is {size} bytes, expected {expected}"
+        );
         #[cfg(all(feature = "hf3fs", target_os = "linux"))]
         let use_3fs = std::env::var("TIDAL_IO").as_deref() == Ok("3fs");
         #[cfg(not(all(feature = "hf3fs", target_os = "linux")))]
@@ -477,8 +513,15 @@ impl ExpertStore {
         if c.map.contains_key(&k) {
             return false;
         }
-        let incoming = if admission { Some(k) } else { None };
-        if c.cap_slots == 0 || !c.make_room(1, &self.stats, incoming) {
+        let screened = admission || c.mass.as_ref().is_some_and(|m| m.screen);
+        let incoming = if screened { Some(k) } else { None };
+        if c.cap_slots == 0 {
+            return false;
+        }
+        if !c.make_room(1, &self.stats, incoming) {
+            if screened && !admission {
+                self.stats.refused.fetch_add(1, Relaxed);
+            }
             return false;
         }
         c.map.insert(k, Entry::Loading);
@@ -565,12 +608,37 @@ impl ExpertStore {
     /// expert for one with less mass (APRO-MoE's importance signal, arXiv 2612.16084).
     /// `half_life` is in tokens.
     pub fn track_mass(&self, half_life: f64) {
+        self.track(half_life, None);
+    }
+
+    /// Rank cached refinements by decayed use frequency (one vote per expert per forward pass,
+    /// history kept after eviction) and admit a missing refinement only if it outscores the
+    /// weakest evictable one; otherwise no read is queued and the expert runs on its base plane.
+    /// From the TierKV prototype's adaptive expert cache. `half_life` is in forward passes;
+    /// `vote_top` limits votes to each token's top routed experts (pass `--refine-top`: experts
+    /// that are never refined would only compete with candidates for the cache).
+    pub fn track_freq(&self, half_life: f64, vote_top: usize) {
+        self.track(half_life, Some(vote_top.max(1)));
+    }
+
+    /// How many of each token's routed experts (in gate order) `observe` should be given.
+    pub fn vote_top(&self) -> usize {
+        match &self.cache.0.lock().mass {
+            Some(m) => m.vote_top,
+            None => 0,
+        }
+    }
+
+    fn track(&self, half_life: f64, freq: Option<usize>) {
         let n = self.layers * self.experts;
         self.cache.0.lock().mass = Some(Mass {
             d: vec![0.0; n],
             stamp: vec![0; n],
             t: 0,
             ln_gamma: -std::f64::consts::LN_2 / half_life.max(1.0),
+            unit: freq.is_some(),
+            screen: freq.is_some(),
+            vote_top: freq.unwrap_or(usize::MAX),
         });
     }
 
@@ -585,21 +653,24 @@ impl ExpertStore {
         if let Some(m) = &mut c.mass {
             for (e, w) in uses {
                 let k = l * self.experts + e;
-                m.d[k] = m.at(k) + w;
+                if m.unit && m.stamp[k] == m.t && m.d[k] > 0.0 {
+                    continue; // already voted in this pass
+                }
+                m.d[k] = m.at(k) + if m.unit { 1.0 } else { w };
                 m.stamp[k] = m.t;
             }
         }
     }
 
     /// Advance the mass and protection clocks by `tokens` (once per forward pass, after
-    /// `observe`).
+    /// `observe`); the frequency policy counts passes on its mass clock.
     pub fn tick(&self, tokens: usize) {
         let mut c = self.cache.0.lock();
         c.tok += tokens as u64;
         let now = c.tok;
         c.protect.retain(|_, u| *u > now);
         if let Some(m) = &mut c.mass {
-            m.t += tokens as u64;
+            m.t += if m.unit { 1 } else { tokens as u64 };
         }
     }
 
@@ -723,5 +794,32 @@ impl ExpertStore {
         self.drain();
         let mut c = self.cache.0.lock();
         c.map.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrinking_returns_recycled_and_evicted_buffers() {
+        let mut cache = Cache {
+            map: HashMap::from([(
+                0,
+                Entry::Ready {
+                    buf: Arc::new(AlignedBuf::new(4096)),
+                    last: 1,
+                },
+            )]),
+            cap_slots: 0,
+            clock: 1,
+            free: vec![AlignedBuf::new(4096)],
+            mass: None,
+            tok: 0,
+            protect: HashMap::new(),
+        };
+        assert!(cache.make_room(0, &StoreStats::default(), None));
+        assert_eq!(cache.used(), 0);
+        assert!(cache.free.is_empty());
     }
 }

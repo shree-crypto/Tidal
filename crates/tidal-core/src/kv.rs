@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub const KG: usize = 32;
 /// Bytes per 4-bit KV group: f16 scale, f16 min, 16 bytes of codes.
 const KQ_GROUP: usize = 4 + KG / 2;
+/// Number of scores held per active attention head.
+const ATTENTION_TILE: usize = 128;
 
 /// Storage format of a KV cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,9 +42,18 @@ impl KvMode {
             _ => None,
         }
     }
+
+    pub(crate) fn checked_bytes_per_token(self, layers: usize, kv_dim: usize) -> Option<usize> {
+        let bytes = match self {
+            Self::F32 => kv_dim.checked_mul(4)?,
+            Self::Q4 => (kv_dim / KG).checked_mul(KQ_GROUP)?,
+        };
+        bytes.checked_mul(2)?.checked_mul(layers)
+    }
 }
 
 /// Per-session K and V for every layer, optionally starting with shared prefix blocks.
+#[derive(Clone)]
 pub struct KvCache {
     /// Storage format.
     pub mode: KvMode,
@@ -157,6 +168,7 @@ pub fn quantize_kv(x: &[f32], out: &mut [u8]) {
     }
 }
 
+#[cfg(test)]
 fn dequant_kv(p: &[u8], out: &mut [f32]) {
     for (g, o) in p.chunks_exact(KQ_GROUP).enumerate() {
         let s = f16::from_le_bytes([o[0], o[1]]).to_f32();
@@ -203,7 +215,9 @@ impl KvCache {
     }
     /// Bytes for one token across all layers, K and V.
     pub fn bytes_per_token(&self) -> usize {
-        2 * self.layers * self.tok_bytes()
+        self.mode
+            .checked_bytes_per_token(self.layers, self.kv_dim)
+            .expect("KV bytes per token overflow")
     }
     /// Private bytes held by this session (shared prefix blocks are counted by the pool):
     /// whole pages of [`BLOCK`] tokens, so at most one partly used page per layer for K and V.
@@ -287,6 +301,7 @@ impl KvCache {
     }
 
     /// Attention for one query token over the first `n` cached positions of `layer`.
+    /// Scratch per active head is independent of context length.
     /// q: [heads * head_dim], out: [heads * head_dim]
     pub fn attend(&self, layer: usize, q: &[f32], heads: usize, n: usize, out: &mut [f32]) {
         let hd = self.head_dim;
@@ -298,73 +313,93 @@ impl KvCache {
         out.par_chunks_mut(hd).enumerate().for_each(|(h, o)| {
             let kh = h / rep;
             let qh = &q[h * hd..(h + 1) * hd];
-            let mut sc = vec![0f32; n];
-            let mut tmp = vec![0f32; hd];
-            match mode {
-                KvMode::F32 => {
-                    for (t, sc_t) in sc.iter_mut().enumerate() {
-                        let ks = self.k_at(layer, t, tb);
-                        let base = kh * hd * 4;
-                        let mut s = 0f32;
-                        for i in 0..hd {
-                            let b = &ks[base + 4 * i..base + 4 * i + 4];
-                            s += f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * qh[i];
+            let mut scores = [0.0f32; ATTENTION_TILE];
+            let gpb = hd / KG;
+            // Keep the fast packed Q4 dot product and share its query sums across tiles.
+            let qsum: Vec<f32> = if mode == KvMode::Q4 {
+                qh.chunks_exact(KG).map(|g| g.iter().sum()).collect()
+            } else {
+                Vec::new()
+            };
+            let mut peak = f32::NEG_INFINITY;
+            let mut sum = 0.0f32;
+            o.fill(0.0);
+
+            for start in (0..n).step_by(ATTENTION_TILE) {
+                let tile = &mut scores[..(n - start).min(ATTENTION_TILE)];
+                for (i, score) in tile.iter_mut().enumerate() {
+                    let ks = self.k_at(layer, start + i, tb);
+                    let dot = match mode {
+                        KvMode::F32 => {
+                            let base = kh * hd * 4;
+                            qh.iter()
+                                .zip(ks[base..base + hd * 4].chunks_exact(4))
+                                .map(|(&q, k)| q * f32::from_le_bytes(k.try_into().unwrap()))
+                                .sum::<f32>()
                         }
-                        *sc_t = s * scale;
-                    }
-                }
-                KvMode::Q4 => {
-                    // q . k with k = min + code * scale per group:
-                    // min * sum(q) + scale * sum(q * code), so sum(q) per group is computed once
-                    let gpb = hd / KG;
-                    let qsum: Vec<f32> = (0..gpb)
-                        .map(|g| qh[g * KG..(g + 1) * KG].iter().sum())
-                        .collect();
-                    for (t, sc_t) in sc.iter_mut().enumerate() {
-                        let ks = self.k_at(layer, t, tb);
-                        let base = kh * gpb * KQ_GROUP;
-                        let mut s = 0f32;
-                        for g in 0..gpb {
-                            let o = &ks[base + g * KQ_GROUP..base + (g + 1) * KQ_GROUP];
-                            let gs = f16::from_le_bytes([o[0], o[1]]).to_f32();
-                            let gm = f16::from_le_bytes([o[2], o[3]]).to_f32();
-                            let qq = &qh[g * KG..(g + 1) * KG];
-                            let mut d = 0f32;
-                            for j in 0..KG / 2 {
-                                d += (o[4 + j] & 15) as f32 * qq[2 * j]
-                                    + (o[4 + j] >> 4) as f32 * qq[2 * j + 1];
+                        KvMode::Q4 => {
+                            let base = kh * gpb * KQ_GROUP;
+                            let mut dot = 0.0f32;
+                            for (g, &qs) in qsum.iter().enumerate() {
+                                let o = &ks[base + g * KQ_GROUP..base + (g + 1) * KQ_GROUP];
+                                let gs = f16::from_le_bytes([o[0], o[1]]).to_f32();
+                                let gm = f16::from_le_bytes([o[2], o[3]]).to_f32();
+                                let qq = &qh[g * KG..(g + 1) * KG];
+                                let mut d = 0.0f32;
+                                for j in 0..KG / 2 {
+                                    d += (o[4 + j] & 15) as f32 * qq[2 * j]
+                                        + (o[4 + j] >> 4) as f32 * qq[2 * j + 1];
+                                }
+                                dot += gm * qs + gs * d;
                             }
-                            s += gm * qsum[g] + gs * d;
+                            dot
                         }
-                        *sc_t = s * scale;
-                    }
+                    };
+                    *score = dot * scale;
                 }
-            }
-            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0f32;
-            for s in sc.iter_mut() {
-                *s = (*s - mx).exp();
-                sum += *s;
-            }
-            o.iter_mut().for_each(|x| *x = 0.0);
-            for (t, &e) in sc.iter().enumerate() {
-                let p = e / sum;
-                match mode {
-                    KvMode::F32 => {
-                        let vs = self.v_at(layer, t, tb);
-                        let base = kh * hd * 4;
-                        for i in 0..hd {
-                            let b = &vs[base + 4 * i..base + 4 * i + 4];
-                            o[i] += p * f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+
+                // Merge normalized outputs. Keeping the numerator unnormalized could
+                // overflow even when the final weighted average is representable.
+                let next = tile.iter().copied().fold(peak, f32::max);
+                if next == f32::NEG_INFINITY {
+                    continue;
+                }
+                let old_sum = sum * (peak - next).exp();
+                let mut tile_sum = 0.0f32;
+                for score in tile.iter_mut() {
+                    *score = (*score - next).exp();
+                    tile_sum += *score;
+                }
+                sum = old_sum + tile_sum;
+                peak = next;
+                let inverse = sum.recip();
+                let old_fraction = old_sum * inverse;
+                o.iter_mut().for_each(|value| *value *= old_fraction);
+                for (i, &score) in tile.iter().enumerate() {
+                    let weight = score * inverse;
+                    let vs = self.v_at(layer, start + i, tb);
+                    match mode {
+                        KvMode::F32 => {
+                            let base = kh * hd * 4;
+                            for (out, value) in
+                                o.iter_mut().zip(vs[base..base + hd * 4].chunks_exact(4))
+                            {
+                                *out += weight * f32::from_le_bytes(value.try_into().unwrap());
+                            }
                         }
-                    }
-                    KvMode::Q4 => {
-                        let gpb = hd / KG;
-                        let vs = self.v_at(layer, t, tb);
-                        let base = kh * gpb * KQ_GROUP;
-                        dequant_kv(&vs[base..base + gpb * KQ_GROUP], &mut tmp);
-                        for i in 0..hd {
-                            o[i] += p * tmp[i];
+                        KvMode::Q4 => {
+                            // weight * (min + code * scale) = weight*min + (weight*scale) * code,
+                            // straight from the codes: no dequantized copy per position
+                            let base = kh * gpb * KQ_GROUP;
+                            for (g, og) in o.chunks_exact_mut(KG).enumerate() {
+                                let r = &vs[base + g * KQ_GROUP..base + (g + 1) * KQ_GROUP];
+                                let ws = weight * f16::from_le_bytes([r[0], r[1]]).to_f32();
+                                let wm = weight * f16::from_le_bytes([r[2], r[3]]).to_f32();
+                                for (pair, &c) in og.chunks_exact_mut(2).zip(&r[4..KQ_GROUP]) {
+                                    pair[0] += wm + ws * (c & 15) as f32;
+                                    pair[1] += wm + ws * (c >> 4) as f32;
+                                }
+                            }
                         }
                     }
                 }
@@ -384,13 +419,23 @@ impl KvCache {
     pub fn spill(&mut self, path: &Path, incremental: bool) -> Result<usize> {
         let tb = self.tok_bytes();
         let private = self.len - self.shared_len();
-        let from = if incremental && self.saved > 0 && self.saved <= private {
+        let mut from = if incremental && self.saved > 0 && self.saved <= private {
             self.saved
         } else {
             0
         };
-        let file = open_snapshot(path, if from > 0 { Open::Append } else { Open::Create })
-            .with_context(|| format!("write KV snapshot {}", path.display()))?;
+        let file = match from {
+            0 => open_snapshot(path, Open::Create),
+            _ => match open_snapshot(path, Open::Append) {
+                // the file was deleted since (for example by a discard): write it whole
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    from = 0;
+                    open_snapshot(path, Open::Create)
+                }
+                r => r,
+            },
+        }
+        .with_context(|| format!("write KV snapshot {}", path.display()))?;
         // until this write is known to be whole, the next spill rewrites the file
         self.saved = 0;
         let mut f = std::io::BufWriter::new(file);
@@ -754,6 +799,88 @@ mod tests {
     }
 
     #[test]
+    fn attention_does_not_overflow_an_unnormalized_value_sum() {
+        let mut cache = KvCache::new(KvMode::F32, 1, KG, KG);
+        for _ in 0..ATTENTION_TILE + 1 {
+            cache.push(0, &[0.0; KG], &[1e38; KG]);
+        }
+        let mut got = [0.0; KG];
+        cache.attend(0, &[0.0; KG], 1, ATTENTION_TILE + 1, &mut got);
+        assert!(got.iter().all(|&v| ((v / 1e38) - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn tiled_attention_matches_dense_reference_across_tiles() {
+        let n = ATTENTION_TILE * 2 + 13;
+        let head_dim = KG;
+        let heads = 4;
+        for mode in [KvMode::F32, KvMode::Q4] {
+            let mut cache = KvCache::new(mode, 1, 2 * head_dim, head_dim);
+            for t in 0..n {
+                let tile_peak = if t / ATTENTION_TILE == 1 { 0.18 } else { 0.0 };
+                let key: Vec<f32> = (0..2 * head_dim)
+                    .map(|i| tile_peak + ((3 * t + i) % 17) as f32 / 16.0)
+                    .collect();
+                let value: Vec<f32> = (0..2 * head_dim)
+                    .map(|i| {
+                        ((19 * t + 5 * i) % 113) as f32 / 57.0 - 1.0 + (t / ATTENTION_TILE) as f32
+                    })
+                    .collect();
+                cache.push(0, &key, &value);
+            }
+            cache.len = n;
+            let tokens: Vec<u32> = (0..n as u32).collect();
+            // Cover shared blocks and a private tail in the same attention query.
+            PrefixPool::new(mode, n).publish(&mut cache, &tokens);
+            let q: Vec<f32> = (0..heads * head_dim)
+                .map(|i| 1.0 + (i % 7) as f32 / 4.0)
+                .collect();
+            let mut got = vec![0.0; q.len()];
+            cache.attend(0, &q, heads, n, &mut got);
+
+            let unpack = |bytes: &[u8]| {
+                let mut result = vec![0.0; 2 * head_dim];
+                match mode {
+                    KvMode::F32 => {
+                        for (o, b) in result.iter_mut().zip(bytes.chunks_exact(4)) {
+                            *o = f32::from_le_bytes(b.try_into().unwrap());
+                        }
+                    }
+                    KvMode::Q4 => dequant_kv(bytes, &mut result),
+                }
+                result
+            };
+            let tb = cache.tok_bytes();
+            for h in 0..heads {
+                let start = (h / 2) * head_dim;
+                let mut logits = Vec::new();
+                let mut values = Vec::new();
+                for t in 0..n {
+                    let k = unpack(cache.k_at(0, t, tb));
+                    let score: f64 = q[h * head_dim..(h + 1) * head_dim]
+                        .iter()
+                        .zip(&k[start..start + head_dim])
+                        .map(|(&q, &k)| f64::from(q) * f64::from(k))
+                        .sum();
+                    logits.push(score / (head_dim as f64).sqrt());
+                    values.push(unpack(cache.v_at(0, t, tb)));
+                }
+                let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = logits.iter().map(|s| (s - peak).exp()).collect();
+                let den: f64 = weights.iter().sum();
+                for i in 0..head_dim {
+                    let want: f64 = weights
+                        .iter()
+                        .zip(&values)
+                        .map(|(&p, v)| p * f64::from(v[start + i]) / den)
+                        .sum();
+                    assert!((f64::from(got[h * head_dim + i]) - want).abs() < 5e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn prefix_blocks_are_shared_and_exact() {
         let (layers, kvd, hd, heads) = (2, 64, 32, 4);
         let n = 3 * BLOCK + 5;
@@ -933,6 +1060,11 @@ mod tests {
         assert_eq!(c.len, 10);
         // a full (non-incremental) spill always rewrites
         assert_eq!(c.spill(&path, false).unwrap(), 10 * bpt);
+        // a file deleted since (a discard) is rewritten whole, not appended to
+        c.len = 0;
+        c.restore(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(c.spill(&path, true).unwrap(), 10 * bpt);
         std::fs::remove_file(&path).ok();
     }
 

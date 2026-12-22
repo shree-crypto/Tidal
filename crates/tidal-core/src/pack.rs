@@ -7,7 +7,8 @@
 //!                   [`DType`]); norms and routers f32
 //!   base.bin        per (layer, expert): base planes of gate, up, down  (pinned in RAM at run time)
 //!   low.bin         per (layer, expert): low planes of gate, up, down, padded to 4096 (read from SSD)
-//!   tokenizer.json  copied from the checkpoint
+//!   tokenizer.json  copied from the checkpoint (with tokenizer_config.json and
+//!                   chat_template.jinja, if present)
 
 use crate::config::ModelConfig;
 use crate::dio::align_up;
@@ -600,8 +601,15 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
     bw.flush()?;
     lw.flush()?;
 
-    if src.join("tokenizer.json").exists() {
-        std::fs::copy(src.join("tokenizer.json"), out.join("tokenizer.json"))?;
+    // the tokenizer, and the chat template `tidal serve` renders chat requests with
+    for f in [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+    ] {
+        if src.join(f).exists() {
+            std::fs::copy(src.join(f), out.join(f))?;
+        }
     }
     let meta = PackMeta {
         format: FORMAT.into(),

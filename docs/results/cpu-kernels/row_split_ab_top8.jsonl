@@ -1,0 +1,20 @@
+{"agents":1,"blocks":12,"decode_ms_per_step":64.748092125,"mode":"Base","prefill_ms":null,"prefill_tokens":0,"set":"fused+rowsplit","tok_per_s":15.444470519215319}
+{"agents":1,"blocks":12,"decode_ms_per_step":63.526217499999994,"mode":"Base","prefill_ms":null,"prefill_tokens":0,"set":"fused only","tok_per_s":15.741532226438636}
+{"agents":1,"blocks":12,"decode_ms_per_step":65.630875,"mode":"Base","prefill_ms":null,"prefill_tokens":0,"set":"rowsplit only","tok_per_s":15.236731187874609}
+{"agents":1,"blocks":12,"decode_ms_per_step":63.7802645,"mode":"Base","prefill_ms":null,"prefill_tokens":0,"set":"neither","tok_per_s":15.678831184527308}
+{"agents":1,"blocks":12,"decode_ms_per_step":68.47462999999999,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"fused+rowsplit","tok_per_s":14.603948937000466}
+{"agents":1,"blocks":12,"decode_ms_per_step":68.60883062500001,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"fused only","tok_per_s":14.575383239888879}
+{"agents":1,"blocks":12,"decode_ms_per_step":69.512203125,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"rowsplit only","tok_per_s":14.385963256002038}
+{"agents":1,"blocks":12,"decode_ms_per_step":71.310959875,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"neither","tok_per_s":14.02308988341885}
+{"agents":4,"blocks":8,"decode_ms_per_step":143.8307865,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"fused+rowsplit","tok_per_s":27.810457672773698}
+{"agents":4,"blocks":8,"decode_ms_per_step":144.85629575000002,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"fused only","tok_per_s":27.61357370965355}
+{"agents":4,"blocks":8,"decode_ms_per_step":148.931683875,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"rowsplit only","tok_per_s":26.857951887237398}
+{"agents":4,"blocks":8,"decode_ms_per_step":150.12297850000002,"mode":"Full","prefill_ms":null,"prefill_tokens":0,"set":"neither","tok_per_s":26.64482173193759}
+
+thread 'main' (6580) panicked at /rustc/2d8144b7880597b6e6d3dfd63a9a9efae3f533d3/library/core/src/slice/sort/shared/smallsort.rs:854:5:
+user-provided comparison function does not correctly implement a total order
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+{"agents":1,"blocks":6,"decode_ms_per_step":65.45658425,"mode":"Full","prefill_ms":3170.4230789999997,"prefill_tokens":128,"set":"fused+rowsplit","tok_per_s":15.277301916346175}
+{"agents":1,"blocks":6,"decode_ms_per_step":60.12899325,"mode":"Full","prefill_ms":3122.995991,"prefill_tokens":128,"set":"fused only","tok_per_s":16.630912076679415}
+{"agents":1,"blocks":6,"decode_ms_per_step":64.12975575,"mode":"Full","prefill_ms":3218.1167560000004,"prefill_tokens":128,"set":"rowsplit only","tok_per_s":15.593385446505462}
+{"agents":1,"blocks":6,"decode_ms_per_step":70.43166087499999,"mode":"Full","prefill_ms":3183.24021,"prefill_tokens":128,"set":"neither","tok_per_s":14.198160139582257}

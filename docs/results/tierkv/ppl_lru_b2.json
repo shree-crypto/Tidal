@@ -1,0 +1,1 @@
+{"all_refined_pct":8.110823270234986,"budget_mb":2.0,"cache_mb":300.0,"cand_refined_pct":32.443293080939945,"decode_ssd_mb_per_token":1.572864,"decode_tok_s":18.245930577419642,"kv":"q4","lookahead":true,"mode":"tidal","ppl":11.436233696716142,"refine_top":2,"seconds":90.455237505,"tokens_scored":1536,"top1_acc":0.4895833333333333}
