@@ -851,7 +851,7 @@ impl Model {
             }
             return out;
         }
-        let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
+        let mut results: Vec<(usize, Vec<ExpertUse>, Vec<f32>)> = plan
             .into_par_iter()
             .map(|(e, uses, low)| {
                 let low = match low {
@@ -863,10 +863,13 @@ impl Model {
                     low => low,
                 };
                 let y = self.expert_cpu(l, e, &uses, low.as_deref(), x);
-                (uses, y)
+                (e, uses, y)
             })
             .collect();
-        for (uses, y) in &results {
+        // add in expert order: the plan's order depends on which reads finished first, and float
+        // sums in a different order give slightly different logits from run to run
+        results.sort_unstable_by_key(|r| r.0);
+        for (_, uses, y) in &results {
             add(&mut out, uses, y);
         }
         out
