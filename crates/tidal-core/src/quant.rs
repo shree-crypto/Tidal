@@ -7,7 +7,10 @@
 //!   * low plane   (kept on SSD):  16 bytes holding lo = q & 3                       -> 2.0 bits/weight
 //!
 //! With only the base plane the weight is reconstructed at the midpoint of its 4 possible codes,
-//! w ~= min + (4*hi + 1.5) * scale. With both planes it is the exact 4-bit value.
+//! w ~= min + (4*hi + 1.5) * scale, or, when the pack has a profile (`tidal profile`), at a
+//! per-matrix [`BaseLut`] entry w ~= min + lut[hi] / 4 * scale: the scale-weighted mean of the 4-bit
+//! codes under each high code (PagedMoE's tree-codebook parent node, arXiv 2611.03173 section
+//! 5.2). With both planes it is the exact 4-bit value.
 //!
 //! Inside a 16-byte plane, byte j holds the codes of elements j, j+16, j+32, j+48 at bit offsets
 //! 0, 2, 4, 6. This makes the AVX2 unpack two shifts and a mask.
@@ -28,6 +31,15 @@ pub const BASE_GROUP: usize = 20;
 pub const LOW_GROUP: usize = 16;
 /// Bytes per group of Q8 dense weights: f16 scale and 64 x i8.
 pub const Q8_GROUP: usize = 66;
+
+/// Base-plane reconstruction table: entry `h` is the 4-bit code (in quarter-code units) a weight
+/// with high code `h` is reconstructed at when its low plane is absent, `w = min + lut[h]/4 * s`.
+/// Entries must be at most [`LUT_MAX`] so the AVX2 kernel's i16 pair sums cannot overflow.
+pub type BaseLut = [u8; 4];
+/// The midpoint table, `4 * (4h + 1.5)`: the reconstruction of packs without a profile.
+pub const MID_LUT: BaseLut = [6, 22, 38, 54];
+/// Largest allowed [`BaseLut`] entry (code 15.75).
+pub const LUT_MAX: u8 = 63;
 
 /// Bytes of the base planes of a `[rows, cols]` matrix.
 ///
@@ -263,6 +275,11 @@ pub fn quantize_matrix_nested_with(
 
 /// Dequantise a nested row. `low = None` gives the base-plane (midpoint) reconstruction.
 pub fn dequant_row_nested(base: &[u8], low: Option<&[u8]>, out: &mut [f32]) {
+    dequant_row_nested_lut(base, low, &MID_LUT, out)
+}
+
+/// [`dequant_row_nested`] with a base-plane table (used when `low` is `None`).
+pub fn dequant_row_nested_lut(base: &[u8], low: Option<&[u8]>, lut: &BaseLut, out: &mut [f32]) {
     let groups = out.len() / G;
     for g in 0..groups {
         let b = &base[g * BASE_GROUP..(g + 1) * BASE_GROUP];
@@ -278,7 +295,7 @@ pub fn dequant_row_nested(base: &[u8], low: Option<&[u8]>, out: &mut [f32]) {
             }
             None => {
                 for i in 0..G {
-                    out[g * G + i] = m + (4.0 * hi[i] as f32 + 1.5) * s;
+                    out[g * G + i] = m + 0.25 * lut[hi[i] as usize] as f32 * s;
                 }
             }
         }
@@ -431,9 +448,17 @@ pub fn simd_name() -> &'static str {
 // With w = m + q*s per weight group and x ~= qx * d per activation group:
 //   sum_i w_i x_i = d * (m * sum(qx) + s * sum(q_i * qx_i))
 // so the inner loop is an integer dot product of codes and the min costs one multiply per group.
-// Base plane only: q = 4*hi + 1.5 (midpoint), giving s * (4 * sum(hi*qx) + 1.5 * sum(qx)).
+// Base plane only: q = lut[hi] / 4 (the midpoint 4*hi + 1.5 without a profile), giving
+// s * sum(lut[hi]*qx) / 4.
 
-fn dot_nested_scalar(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum: &[i32]) -> f32 {
+fn dot_nested_scalar(
+    base: &[u8],
+    low: Option<&[u8]>,
+    lut: &BaseLut,
+    qs: &[i8],
+    d: &[f32],
+    sum: &[i32],
+) -> f32 {
     let groups = d.len();
     let mut acc = 0f32;
     for g in 0..groups {
@@ -454,9 +479,9 @@ fn dot_nested_scalar(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum:
             }
             None => {
                 for i in 0..G {
-                    dot += hi[i] as i32 * x[i] as i32;
+                    dot += lut[hi[i] as usize] as i32 * x[i] as i32;
                 }
-                acc += d[g] * (m * sx + s * (4.0 * dot as f32 + 1.5 * sx));
+                acc += d[g] * (m * sx + 0.25 * s * dot as f32);
             }
         }
     }
@@ -562,17 +587,34 @@ mod avx2 {
         (a, b)
     }
 
+    /// The base table in both 128-bit lanes, for `_mm256_shuffle_epi8` on codes 0..=3.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn lut_vec(lut: &BaseLut) -> __m256i {
+        _mm256_broadcastsi128_si256(_mm_cvtsi32_si128(i32::from_le_bytes(*lut)))
+    }
+
+    /// Base-plane codes 0..=3 of one group replaced by their table entries (quarter codes).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn unpack_lut(p: *const u8, lv: __m256i) -> (__m256i, __m256i) {
+        let (a, b) = unpack(p);
+        (_mm256_shuffle_epi8(lv, a), _mm256_shuffle_epi8(lv, b))
+    }
+
     /// One nested row against one activation vector.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_nested(
         base: &[u8],
         low: Option<&[u8]>,
+        lut: &BaseLut,
         qs: &[i8],
         d: &[f32],
         sum: &[i32],
     ) -> f32 {
         let groups = d.len();
         let ones = _mm256_set1_epi16(1);
+        let lv = lut_vec(lut);
         let mut acc = _mm256_setzero_ps();
         let mut sacc = 0f32;
         let bp = base.as_ptr();
@@ -581,27 +623,24 @@ mod avx2 {
             let b = bp.add(g * BASE_GROUP);
             let s = f16::from_bits(u16::from_le_bytes([*b, *b.add(1)])).to_f32();
             let m = f16::from_bits(u16::from_le_bytes([*b.add(2), *b.add(3)])).to_f32();
-            let (mut c0, mut c1) = unpack(b.add(4));
             let sx = *sum.get_unchecked(g) as f32;
             let dg = *d.get_unchecked(g);
-            let mul;
-            match low {
+            sacc += dg * m * sx;
+            let (c0, c1, mul) = match low {
                 Some(l) => {
                     let (f0, f1) = unpack_full(b.add(4), l.as_ptr().add(g * LOW_GROUP));
-                    c0 = f0;
-                    c1 = f1;
-                    sacc += dg * m * sx;
-                    mul = dg * s;
+                    (f0, f1, dg * s)
                 }
                 None => {
-                    sacc += dg * (m * sx + 1.5 * s * sx);
-                    mul = 4.0 * dg * s;
+                    let (f0, f1) = unpack_lut(b.add(4), lv);
+                    (f0, f1, 0.25 * dg * s)
                 }
-            }
+            };
             let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
             let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
-            // maddubs: unsigned codes (<= 15) x signed i8 activations, summed in pairs to i16;
-            // 4 products of at most 15 * 127 cannot overflow i16
+            // maddubs: unsigned codes (<= 15, or table entries <= LUT_MAX) x signed i8
+            // activations (|x| <= 127), summed in pairs to i16; 4 products of at most 63 * 127
+            // cannot overflow i16
             let p = _mm256_add_epi16(_mm256_maddubs_epi16(c0, x0), _mm256_maddubs_epi16(c1, x1));
             let p32 = _mm256_madd_epi16(p, ones);
             acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(mul), acc);
@@ -623,12 +662,14 @@ mod avx2 {
     pub unsafe fn dot_nested_rows<const R: usize>(
         base: [*const u8; R],
         low: Option<[*const u8; R]>,
+        lut: &BaseLut,
         qs: &[i8],
         d: &[f32],
         sum: &[i32],
     ) -> [f32; R] {
         let groups = d.len();
         let ones = _mm256_set1_epi16(1);
+        let lv = lut_vec(lut);
         let mut acc = [_mm256_setzero_ps(); R];
         let mut sacc = [0f32; R];
         let xp = qs.as_ptr();
@@ -641,21 +682,17 @@ mod avx2 {
                 let b = base[r].add(g * BASE_GROUP);
                 let s = h2f(b);
                 let m = h2f(b.add(2));
-                let (mut c0, mut c1) = unpack(b.add(4));
-                let mul;
-                match low {
+                sacc[r] += dg * m * sx;
+                let (c0, c1, mul) = match low {
                     Some(l) => {
                         let (f0, f1) = unpack_full(b.add(4), l[r].add(g * LOW_GROUP));
-                        c0 = f0;
-                        c1 = f1;
-                        sacc[r] += dg * m * sx;
-                        mul = dg * s;
+                        (f0, f1, dg * s)
                     }
                     None => {
-                        sacc[r] += dg * sx * (m + 1.5 * s);
-                        mul = 4.0 * dg * s;
+                        let (f0, f1) = unpack_lut(b.add(4), lv);
+                        (f0, f1, 0.25 * dg * s)
                     }
-                }
+                };
                 let p =
                     _mm256_add_epi16(_mm256_maddubs_epi16(c0, x0), _mm256_maddubs_epi16(c1, x1));
                 acc[r] = _mm256_fmadd_ps(
@@ -717,6 +754,7 @@ mod avx2 {
     pub unsafe fn dot_nested_rows_vnni<const R: usize>(
         base: [*const u8; R],
         low: Option<[*const u8; R]>,
+        lut: &BaseLut,
         qs: &[i8],
         d: &[f32],
         sum: &[i32],
@@ -727,6 +765,7 @@ mod avx2 {
         let mut sacc = _mm_setzero_ps();
         let xp = qs.as_ptr();
         let is_low = low.is_some();
+        let lv = lut_vec(lut);
         for g in 0..groups {
             let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
             let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
@@ -749,21 +788,15 @@ mod avx2 {
             let sv = _mm256_castps256_ps128(sm);
             let mv = _mm256_extractf128_ps(sm, 1);
             let dsx = _mm_set1_ps(dg * sx);
-            let mulv;
-            if is_low {
-                sacc = _mm_fmadd_ps(dsx, mv, sacc);
-                mulv = _mm_mul_ps(_mm_set1_ps(dg), sv);
-            } else {
-                sacc = _mm_fmadd_ps(dsx, _mm_fmadd_ps(_mm_set1_ps(1.5), sv, mv), sacc);
-                mulv = _mm_mul_ps(_mm_set1_ps(4.0 * dg), sv);
-            }
+            sacc = _mm_fmadd_ps(dsx, mv, sacc);
+            let mulv = _mm_mul_ps(_mm_set1_ps(if is_low { dg } else { 0.25 * dg }), sv);
             let mut mula = [0f32; 4];
             _mm_storeu_ps(mula.as_mut_ptr(), mulv);
             for r in 0..R {
                 let b = base[r].add(g * BASE_GROUP);
                 let (c0, c1) = match low {
                     Some(l) => unpack_full(b.add(4), l[r].add(g * LOW_GROUP)),
-                    None => unpack(b.add(4)),
+                    None => unpack_lut(b.add(4), lv),
                 };
                 let p = _mm256_dpbusd_avx_epi32(
                     _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), c0, x0),
@@ -789,12 +822,14 @@ mod avx2 {
     pub unsafe fn dot_nested_rows_vnni_tok<const T: usize>(
         base: [*const u8; 4],
         low: Option<[*const u8; 4]>,
+        lut: &BaseLut,
         xs: [(&[i8], &[f32], &[i32]); T],
     ) -> [[f32; 4]; T] {
         let groups = xs[0].1.len();
         let mut acc = [[_mm256_setzero_ps(); 4]; T];
         let mut sacc = [_mm_setzero_ps(); T];
         let is_low = low.is_some();
+        let lv = lut_vec(lut);
         for g in 0..groups {
             let rd = |r: usize, o: usize| {
                 (base[r].add(g * BASE_GROUP + o) as *const u16).read_unaligned() as i16
@@ -816,20 +851,15 @@ mod avx2 {
             for t in 0..T {
                 let dg = *xs[t].1.get_unchecked(g);
                 let dsx = _mm_set1_ps(dg * *xs[t].2.get_unchecked(g) as f32);
-                let mulv = if is_low {
-                    sacc[t] = _mm_fmadd_ps(dsx, mv, sacc[t]);
-                    _mm_mul_ps(_mm_set1_ps(dg), sv)
-                } else {
-                    sacc[t] = _mm_fmadd_ps(dsx, _mm_fmadd_ps(_mm_set1_ps(1.5), sv, mv), sacc[t]);
-                    _mm_mul_ps(_mm_set1_ps(4.0 * dg), sv)
-                };
+                sacc[t] = _mm_fmadd_ps(dsx, mv, sacc[t]);
+                let mulv = _mm_mul_ps(_mm_set1_ps(if is_low { dg } else { 0.25 * dg }), sv);
                 _mm_storeu_ps(mula[t].as_mut_ptr(), mulv);
             }
             for r in 0..4 {
                 let b = base[r].add(g * BASE_GROUP);
                 let (c0, c1) = match low {
                     Some(l) => unpack_full(b.add(4), l[r].add(g * LOW_GROUP)),
-                    None => unpack(b.add(4)),
+                    None => unpack_lut(b.add(4), lv),
                 };
                 for t in 0..T {
                     let xp = xs[t].0.as_ptr().add(g * G);
@@ -953,6 +983,23 @@ mod avx2 {
 /// One nested row (`low = None`: base plane only) against one quantised activation vector.
 #[inline]
 pub fn dot_nested(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum: &[i32]) -> f32 {
+    dot_nested_lut(base, low, &MID_LUT, qs, d, sum)
+}
+
+/// [`dot_nested`] with a base-plane table (used when `low` is `None`).
+#[inline]
+pub fn dot_nested_lut(
+    base: &[u8],
+    low: Option<&[u8]>,
+    lut: &BaseLut,
+    qs: &[i8],
+    d: &[f32],
+    sum: &[i32],
+) -> f32 {
+    assert!(
+        lut.iter().all(|&v| v <= LUT_MAX),
+        "base table entry above {LUT_MAX}"
+    );
     let groups = d.len();
     assert!(
         base.len() >= groups * BASE_GROUP
@@ -964,9 +1011,9 @@ pub fn dot_nested(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum: &[
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         // SAFETY: CPU features checked by has_avx2, lengths checked above.
-        return unsafe { avx2::dot_nested(base, low, qs, d, sum) };
+        return unsafe { avx2::dot_nested(base, low, lut, qs, d, sum) };
     }
-    dot_nested_scalar(base, low, qs, d, sum)
+    dot_nested_scalar(base, low, lut, qs, d, sum)
 }
 /// One Q8 row against one quantised activation vector.
 #[inline]
@@ -1006,6 +1053,23 @@ pub fn matmul_nested(
     x: &Xq,
     out: &mut [f32],
 ) {
+    matmul_nested_lut(base, low, &MID_LUT, rows, cols, x, out)
+}
+
+/// [`matmul_nested`] with a base-plane table (used when `low` is `None`).
+pub fn matmul_nested_lut(
+    base: &[u8],
+    low: Option<&[u8]>,
+    lut: &BaseLut,
+    rows: usize,
+    cols: usize,
+    x: &Xq,
+    out: &mut [f32],
+) {
+    assert!(
+        lut.iter().all(|&v| v <= LUT_MAX),
+        "base table entry above {LUT_MAX}"
+    );
     assert_eq!(x.cols, cols, "activation length does not match the matrix");
     let bpr = (cols / G) * BASE_GROUP;
     let lpr = (cols / G) * LOW_GROUP;
@@ -1023,7 +1087,7 @@ pub fn matmul_nested(
                 while b0 + 2 <= n {
                     // SAFETY: as below; both token rows have `cols / G` groups
                     let o = unsafe {
-                        avx2::dot_nested_rows_vnni_tok::<2>(bp, lp, [x.row(b0), x.row(b0 + 1)])
+                        avx2::dot_nested_rows_vnni_tok::<2>(bp, lp, lut, [x.row(b0), x.row(b0 + 1)])
                     };
                     for (t, ot) in o.iter().enumerate() {
                         out[(b0 + t) * rows + r..(b0 + t) * rows + r + 4].copy_from_slice(ot);
@@ -1037,9 +1101,9 @@ pub fn matmul_nested(
                 // from bounds-checked slices of `cols / G` groups each, and `x.cols == cols`.
                 let o = unsafe {
                     if has_vnni() {
-                        avx2::dot_nested_rows_vnni::<4>(bp, lp, qs, d, sum)
+                        avx2::dot_nested_rows_vnni::<4>(bp, lp, lut, qs, d, sum)
                     } else {
-                        avx2::dot_nested_rows::<4>(bp, lp, qs, d, sum)
+                        avx2::dot_nested_rows::<4>(bp, lp, lut, qs, d, sum)
                     }
                 };
                 for i in 0..4 {
@@ -1054,7 +1118,7 @@ pub fn matmul_nested(
         let lr = low.map(|l| &l[r * lpr..(r + 1) * lpr]);
         for b in 0..n {
             let (qs, d, sum) = x.row(b);
-            out[b * rows + r] = dot_nested(br, lr, qs, d, sum);
+            out[b * rows + r] = dot_nested_lut(br, lr, lut, qs, d, sum);
         }
     }
 }
@@ -1237,6 +1301,56 @@ mod tests {
     }
 
     #[test]
+    fn base_table_kernels_match_the_reference() {
+        // every SIMD path (rows divisible by 4, 1-3 tokens for the token-pair kernel) and the
+        // scalar path agree with a dequantised reference, including the largest table entries
+        // against activations that quantise to +-127 (the i16 overflow bound of the AVX2 path)
+        let (rows, cols) = (40usize, 256);
+        let mut s = 0x0bad_cafe_1234_5677u64;
+        let w: Vec<f32> = (0..rows * cols).map(|_| rng(&mut s) * 0.05).collect();
+        let (base, _) = quantize_matrix_nested(&w, rows, cols);
+        let bpr = base.len() / rows;
+        for lut in [
+            MID_LUT,
+            [9, 25, 35, 49],
+            [LUT_MAX; 4],
+            [0, 0, 0, 0],
+            [63, 0, 63, 0],
+        ] {
+            for n in 1..=3 {
+                let x: Vec<f32> = (0..n * cols)
+                    .map(|i| if i % 3 == 0 { 1.0 } else { rng(&mut s) })
+                    .collect();
+                let xq = Xq::new(&x, n, cols);
+                let xd: Vec<f32> = (0..n * cols)
+                    .map(|i| xq.qs[i] as f32 * xq.d[i / G])
+                    .collect();
+                let mut out = vec![0f32; n * rows];
+                matmul_nested_lut(&base, None, &lut, rows, cols, &xq, &mut out);
+                let mut row = vec![0f32; cols];
+                for r in 0..rows {
+                    let br = &base[r * bpr..(r + 1) * bpr];
+                    dequant_row_nested_lut(br, None, &lut, &mut row);
+                    for b in 0..n {
+                        let xr = &xd[b * cols..(b + 1) * cols];
+                        let refv: f32 = row.iter().zip(xr).map(|(a, c)| a * c).sum();
+                        let (qs, d, sum) = xq.row(b);
+                        for got in [
+                            out[b * rows + r],
+                            dot_nested_scalar(br, None, &lut, qs, d, sum),
+                        ] {
+                            assert!(
+                                (got - refv).abs() < 1e-3 * (1.0 + refv.abs()),
+                                "lut={lut:?} n={n} r={r}: {got} vs {refv}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn nested_roundtrip_and_kernels() {
         for rows in [37usize, 40] {
             let cols = 256;
@@ -1302,6 +1416,7 @@ mod tests {
                             } else {
                                 None
                             },
+                            &MID_LUT,
                             xq.row(b).0,
                             xq.row(b).1,
                             xq.row(b).2,

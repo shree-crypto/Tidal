@@ -10,7 +10,7 @@ use common::{max_rel_diff, temp_dir, write_checkpoint, Family, Tiny};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use tidal_core::kv::KvMode;
-use tidal_core::model::{argmax, Model, Precision, RunOpts};
+use tidal_core::model::{argmax, Model, Precision, RefineRank, RunOpts};
 use tidal_core::pack::{pack, pack_with, DType, PackOpts};
 use tidal_core::quant::QuantMethod;
 
@@ -95,6 +95,8 @@ fn tiny_model_end_to_end() {
         lookahead: false,
         refine_top: 2,
         prefetch_hot: false,
+        refine_rank: RefineRank::Gate,
+        use_resident: false,
     };
     let mut s = m.new_session(KvMode::Q4);
     let before = m.store.stats.bytes_read.load(Relaxed);
@@ -237,6 +239,8 @@ fn tidal_matches_full_once_planes_are_resident() {
         budget_bytes: 0,
         lookahead: false,
         prefetch_hot: false,
+        refine_rank: RefineRank::Gate,
+        use_resident: false,
     };
     m.stats.reset();
     let reads = m.store.stats.reads.load(Relaxed);
@@ -276,6 +280,8 @@ fn tidal_queues_refinements_within_budget() {
             budget_bytes: rec,
             lookahead,
             prefetch_hot: false,
+            refine_rank: RefineRank::Gate,
+            use_resident: false,
         };
         let mut s = m.new_session(KvMode::Q4);
         for &x in &toks() {
@@ -449,6 +455,8 @@ fn tidal_prefill_uses_cached_planes_and_never_waits() {
         budget_bytes: 0,
         lookahead: false,
         prefetch_hot: false,
+        refine_rank: RefineRank::Gate,
+        use_resident: false,
     };
     // with every plane resident, a Tidal prefill matches exact 4-bit without a blocking fetch
     let blocking = m.store.stats.blocking_fetches.load(Relaxed);
@@ -488,6 +496,8 @@ fn hot_experts_are_prefetched_with_leftover_budget() {
         budget_bytes: 4 * rec,
         lookahead: false,
         prefetch_hot: true,
+        refine_rank: RefineRank::Gate,
+        use_resident: false,
     };
     let mut s = m.new_session(KvMode::Q4);
     for &x in &toks() {
@@ -500,5 +510,123 @@ fn hot_experts_are_prefetched_with_leftover_budget() {
         m.stats.issued.load(Relaxed) <= 4 * toks().len() as u64,
         "reads exceeded the per-token budget"
     );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn profile_tables_change_only_base_planes() {
+    let t = Tiny::new(Family::Qwen3Moe);
+    let root = temp_dir("profile");
+    let out = packed(&root, &t, DType::Bf16);
+    let plain = Model::load(&out, 64 << 20, 2, false).unwrap();
+    assert!(plain.profile.is_none());
+    let p = tidal_core::profile::build(&out, 4).unwrap();
+    // deterministic: a second build writes the same profile
+    assert_eq!(tidal_core::profile::build(&out, 4).unwrap(), p);
+    let mut m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    assert_eq!(m.profile.as_ref(), Some(&p));
+    let toks = toks();
+    let run = |m: &Model, opts: &RunOpts| {
+        let mut s = m.new_session(KvMode::F32);
+        m.forward(&mut s, &toks, opts, true)
+    };
+    // exact 4-bit never reads the tables
+    assert_eq!(run(&plain, &full()), run(&m, &full()));
+    let base = RunOpts {
+        decode: Precision::Base,
+        prefill_full: false,
+        ..Default::default()
+    };
+    let with = run(&m, &base);
+    assert!(with.iter().all(|x| x.is_finite()));
+    assert_ne!(
+        with,
+        run(&plain, &base),
+        "tables did not change the base planes"
+    );
+    // with the tables switched off, base planes reconstruct at the midpoint again
+    m.base_lut = false;
+    assert_eq!(run(&m, &base), run(&plain, &base));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn profile_ranking_and_resident_planes() {
+    let t = Tiny::new(Family::Qwen3Moe);
+    let root = temp_dir("profile-rank");
+    let out = packed(&root, &t, DType::Bf16);
+    tidal_core::profile::build(&out, 4).unwrap();
+    let m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let toks = toks();
+    // warm the cache with every expert the prompt uses
+    let mut a = m.new_session(KvMode::F32);
+    m.forward(&mut a, &toks, &full(), true);
+    m.store.drain();
+    let tidal = RunOpts {
+        decode: Precision::Tidal,
+        prefill_full: false,
+        refine_top: 1,
+        budget_bytes: 0,
+        lookahead: false,
+        prefetch_hot: false,
+        refine_rank: RefineRank::Profile,
+        use_resident: false,
+    };
+    let decode = |opts: &RunOpts| {
+        m.stats.reset();
+        let mut s = m.new_session(KvMode::F32);
+        m.forward(&mut s, &toks[..2], opts, true);
+        for &x in &toks[2..] {
+            m.forward(&mut s, &[x], opts, false);
+        }
+        (
+            m.stats.all_refined.load(Relaxed),
+            m.stats.cand_refined.load(Relaxed),
+            m.stats.all_uses.load(Relaxed),
+        )
+    };
+    let (all, cand, uses) = decode(&tidal);
+    assert_eq!(all, cand, "only candidates run refined");
+    assert!(
+        uses > all,
+        "non-candidates ran refined without --use-resident"
+    );
+    // with every plane resident, --use-resident refines every use and reads nothing
+    let reads = m.store.stats.reads.load(Relaxed);
+    let (all, _, uses) = decode(&RunOpts {
+        use_resident: true,
+        ..tidal.clone()
+    });
+    assert_eq!(all, uses);
+    assert_eq!(m.store.stats.reads.load(Relaxed), reads);
+    // both rankings run and pick one candidate per token
+    let (_, cand_gate, _) = decode(&RunOpts {
+        refine_rank: RefineRank::Gate,
+        ..tidal
+    });
+    assert!(cand_gate > 0);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn blocking_prefill_from_a_cold_cache_matches_a_warm_one() {
+    // the pipelined fetch (reads waited for inside the parallel expert loop) gives the same
+    // result as a fully cached run, with and without room in the cache
+    let t = Tiny::new(Family::Qwen3Moe);
+    let root = temp_dir("pipelined");
+    let out = packed(&root, &t, DType::Bf16);
+    let toks = toks();
+    let mut want = None;
+    for cache in [64usize << 20, 0] {
+        let m = Model::load(&out, cache, 2, false).unwrap();
+        for _ in 0..2 {
+            let mut s = m.new_session(KvMode::F32);
+            let got = m.forward(&mut s, &toks, &full(), true);
+            match &want {
+                None => want = Some(got),
+                Some(w) => assert_eq!(w, &got, "cache={cache}"),
+            }
+        }
+    }
     std::fs::remove_dir_all(&root).ok();
 }

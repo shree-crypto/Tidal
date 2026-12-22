@@ -7,7 +7,8 @@ use crate::config::{ModelConfig, QkNorm, Routing};
 use crate::dio::AlignedBuf;
 use crate::kv::{KvCache, KvMode};
 use crate::pack::{DType, PackMeta};
-use crate::quant::{self, Dense, Xq};
+use crate::profile::Profile;
+use crate::quant::{self, BaseLut, Dense, Xq, MID_LUT};
 use crate::store::ExpertStore;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -48,6 +49,27 @@ impl Precision {
     }
 }
 
+/// How Tidal mode orders a token's routed experts when choosing its refinement candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefineRank {
+    /// by gate weight (the router's order)
+    Gate,
+    /// by `gate^2 * error score` from the pack's profile (PagedMoE's pre-I/O allocator, arXiv
+    /// 2611.03173 section 6); falls back to `Gate` for a pack without `profile.bin`
+    Profile,
+}
+
+impl RefineRank {
+    /// Parse a CLI value: `gate` or `profile`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "gate" => Some(Self::Gate),
+            "profile" => Some(Self::Profile),
+            _ => None,
+        }
+    }
+}
+
 /// How a forward pass picks expert precision.
 #[derive(Clone, Debug)]
 pub struct RunOpts {
@@ -65,6 +87,11 @@ pub struct RunOpts {
     /// spend budget left after a pass on the highest-gate-mass experts not yet cached (needs
     /// `ExpertStore::track_mass`; APRO-MoE's higher-precision set, filled incrementally)
     pub prefetch_hot: bool,
+    /// how refinement candidates are ranked (Tidal mode)
+    pub refine_rank: RefineRank,
+    /// also run non-candidate experts refined when their planes are already in RAM (PagedMoE
+    /// serves any request its resident prefix covers); queues no reads for them
+    pub use_resident: bool,
 }
 
 impl Default for RunOpts {
@@ -76,6 +103,8 @@ impl Default for RunOpts {
             budget_bytes: 25_000_000,
             lookahead: true,
             prefetch_hot: true,
+            refine_rank: RefineRank::Profile,
+            use_resident: false,
         }
     }
 }
@@ -147,8 +176,6 @@ pub struct Model {
     /// Expert planes: base in RAM, low planes read from SSD into a bounded cache.
     pub store: ExpertStore,
     inv_freq: Vec<f32>,
-    eoff_base: [usize; 3],
-    eoff_low: [usize; 3],
     /// Refinement counters.
     pub stats: ModelStats,
     names: BTreeMap<String, DenseRec>,
@@ -156,6 +183,45 @@ pub struct Model {
     pub prefix: Option<parking_lot::Mutex<crate::kv::PrefixPool>>,
     /// an accelerator that runs dense matmuls (see pjrt.rs); experts stay on the host
     pub offload: Option<Box<dyn DenseOffload>>,
+    /// base tables and error scores from `profile.bin`, if the pack has one
+    pub profile: Option<Profile>,
+    /// reconstruct base planes with the profile's tables (off: midpoint; `TIDAL_NO_BASE_LUT=1`)
+    pub base_lut: bool,
+}
+
+/// One expert's feed-forward, `down(silu(gate x) * up x)`, for `m` token vectors `x` (`[m,
+/// hidden]`), from its base record and, if given, its low record. `luts` are the base tables of
+/// gate, up and down (used only without `low`).
+pub fn expert_ffn(
+    cfg: &ModelConfig,
+    base: &[u8],
+    low: Option<&[u8]>,
+    luts: [&BaseLut; 3],
+    x: &[f32],
+    m: usize,
+) -> Vec<f32> {
+    let (h, inter) = (cfg.hidden, cfg.inter);
+    let (bo, lo) = PackMeta::expert_offsets(cfg);
+    let (bg, lg) = (quant::base_bytes(inter, h), quant::low_bytes(inter, h));
+    let (bd, ld) = (quant::base_bytes(h, inter), quant::low_bytes(h, inter));
+    let xq = Xq::new(x, m, h);
+    let mut g = vec![0f32; m * inter];
+    let mut u = vec![0f32; m * inter];
+    let part = |k: usize, nb: usize, nl: usize| {
+        (&base[bo[k]..bo[k] + nb], low.map(|p| &p[lo[k]..lo[k] + nl]))
+    };
+    let (b0, l0) = part(0, bg, lg);
+    quant::matmul_nested_lut(b0, l0, luts[0], inter, h, &xq, &mut g);
+    let (b1, l1) = part(1, bg, lg);
+    quant::matmul_nested_lut(b1, l1, luts[1], inter, h, &xq, &mut u);
+    for i in 0..m * inter {
+        g[i] = silu(g[i]) * u[i];
+    }
+    let aq = Xq::new(&g, m, inter);
+    let mut y = vec![0f32; m * h];
+    let (b2, l2) = part(2, bd, ld);
+    quant::matmul_nested_lut(b2, l2, luts[2], h, inter, &aq, &mut y);
+    y
 }
 
 /// A device that can run some dense matmuls. Returns false to fall back to the CPU.
@@ -189,11 +255,11 @@ impl Model {
             .read_exact(&mut dense.as_mut_slice()[..meta.dense_bytes])
             .context("read dense.bin")?;
         let store = ExpertStore::open(dir, &meta, cache_bytes, readers, direct)?;
+        let profile = Profile::load(dir, &cfg)?;
         let hd = cfg.head_dim;
         let inv_freq = (0..hd / 2)
             .map(|i| 1.0 / cfg.rope_theta.powf(2.0 * i as f32 / hd as f32))
             .collect();
-        let (eoff_base, eoff_low) = PackMeta::expert_offsets(&cfg);
         let names = meta
             .dense
             .iter()
@@ -205,12 +271,12 @@ impl Model {
             dense,
             store,
             inv_freq,
-            eoff_base,
-            eoff_low,
             stats: ModelStats::default(),
             names,
             prefix: None,
             offload: None,
+            profile,
+            base_lut: std::env::var_os("TIDAL_NO_BASE_LUT").is_none(),
         })
     }
 
@@ -422,46 +488,62 @@ impl Model {
         budget: &mut usize,
     ) -> Vec<f32> {
         let cfg = &self.cfg;
-        let (h, inter) = (cfg.hidden, cfg.inter);
+        let h = cfg.hidden;
         let routes = self.route(l, x, n);
         self.store
             .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
 
+        // candidate order: by gate, or by gate^2 * error score (PagedMoE's pre-I/O allocator)
+        let by_profile = opts.refine_rank == RefineRank::Profile;
+        let order = |l: usize, r: &[(usize, f32)]| -> Vec<(usize, f32)> {
+            let mut v = r.to_vec();
+            if let (true, Some(p)) = (by_profile, &self.profile) {
+                let key = |&(e, w): &(usize, f32)| w * w * p.score(l, e);
+                v.sort_by(|a, b| key(b).total_cmp(&key(a)));
+            }
+            v
+        };
+
         // lookahead: queue refinements for the predicted top-R experts of the next layer
         if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < cfg.layers {
             let pred = self.route(l + 1, x, n);
-            for &(e, _) in pred.iter().flat_map(|p| p.iter().take(opts.refine_top)) {
-                if *budget >= self.store.low_rec
-                    && self.store.state(l + 1, e) == 0
-                    && self.store.request(l + 1, e)
-                {
-                    *budget -= self.store.low_rec;
-                    self.stats.issued.fetch_add(1, Relaxed);
-                    self.stats.lookahead_issued.fetch_add(1, Relaxed);
+            for p in &pred {
+                for &(e, _) in order(l + 1, p).iter().take(opts.refine_top) {
+                    if *budget >= self.store.low_rec
+                        && self.store.state(l + 1, e) == 0
+                        && self.store.request(l + 1, e)
+                    {
+                        *budget -= self.store.low_rec;
+                        self.stats.issued.fetch_add(1, Relaxed);
+                        self.stats.lookahead_issued.fetch_add(1, Relaxed);
+                    }
                 }
             }
         }
 
-        // group token uses by expert
+        // group token uses by expert; `rank` is the position in the candidate order
         let mut by_e: BTreeMap<usize, Vec<ExpertUse>> = BTreeMap::new();
         for (t, r) in routes.iter().enumerate() {
-            for (rank, &(e, w)) in r.iter().enumerate() {
+            for (rank, &(e, w)) in order(l, r).iter().enumerate() {
                 by_e.entry(e).or_default().push((t, w, rank));
             }
         }
         let want_full_prefill = !decode && (opts.prefill_full || opts.decode == Precision::Full);
-        // decide precision per expert
+        let blocking = want_full_prefill || (decode && opts.decode == Precision::Full);
+        // decide precision per expert. Blocking modes fetch inside the parallel loop below, so
+        // experts whose planes are ready run while other reads are still in flight (PagedMoE
+        // section 7.2) instead of every read finishing before any expert starts.
         let mut plan: Vec<(usize, Vec<ExpertUse>, Option<Arc<AlignedBuf>>)> =
             Vec::with_capacity(by_e.len());
-        if want_full_prefill || (decode && opts.decode == Precision::Full) {
-            // queue every read first so the reader threads work in parallel, then wait per expert
+        if blocking {
+            // queue every read first so the reader threads work in parallel
             for &e in by_e.keys() {
                 self.store.request(l, e);
             }
         }
         for (e, uses) in by_e {
-            let low = if want_full_prefill || (decode && opts.decode == Precision::Full) {
-                self.store.fetch_blocking(l, e)
+            let low = if blocking {
+                None
             } else if opts.decode == Precision::Tidal {
                 // decode, or a prefill that follows decode (APRO-MoE: never wait in prefill
                 // either; use what is cached, queue the rest within the budget)
@@ -477,13 +559,15 @@ impl Model {
                             None
                         }
                     }
+                } else if opts.use_resident {
+                    self.store.try_low(l, e)
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if decode {
+            if decode && !blocking {
                 let k = uses.len() as u64;
                 self.stats.all_uses.fetch_add(k, Relaxed);
                 if low.is_some() {
@@ -497,54 +581,44 @@ impl Model {
             }
             plan.push((e, uses, low));
         }
+        if blocking {
+            // ready experts first, so the first threads compute while the rest load
+            plan.sort_by_key(|p| self.store.state(l, p.0) != 2);
+        }
 
         let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
             .into_par_iter()
             .map(|(e, uses, low)| {
+                let low = if blocking {
+                    self.store.fetch_blocking(l, e)
+                } else {
+                    low
+                };
+                if decode && blocking {
+                    let k = uses.len() as u64;
+                    self.stats.all_uses.fetch_add(k, Relaxed);
+                    self.stats.cand_uses.fetch_add(k, Relaxed);
+                    if low.is_some() {
+                        self.stats.all_refined.fetch_add(k, Relaxed);
+                        self.stats.cand_refined.fetch_add(k, Relaxed);
+                    }
+                }
                 let m = uses.len();
                 let mut xe = vec![0f32; m * h];
                 for (i, u) in uses.iter().enumerate() {
                     xe[i * h..(i + 1) * h].copy_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
                 }
-                let base = self.store.base(l, e);
-                let lp = low.as_ref().map(|b| b.as_slice());
-                let xq = Xq::new(&xe, m, h);
-                let mut g = vec![0f32; m * inter];
-                let mut u = vec![0f32; m * inter];
-                let bo = &self.eoff_base;
-                let lo = &self.eoff_low;
-                let bg = quant::base_bytes(inter, h);
-                let lg = quant::low_bytes(inter, h);
-                quant::matmul_nested(
-                    &base[bo[0]..bo[0] + bg],
-                    lp.map(|p| &p[lo[0]..lo[0] + lg]),
-                    inter,
-                    h,
-                    &xq,
-                    &mut g,
-                );
-                quant::matmul_nested(
-                    &base[bo[1]..bo[1] + bg],
-                    lp.map(|p| &p[lo[1]..lo[1] + lg]),
-                    inter,
-                    h,
-                    &xq,
-                    &mut u,
-                );
-                for i in 0..m * inter {
-                    g[i] = silu(g[i]) * u[i];
-                }
-                let aq = Xq::new(&g, m, inter);
-                let mut y = vec![0f32; m * h];
-                let bd = quant::base_bytes(h, inter);
-                let ld = quant::low_bytes(h, inter);
-                quant::matmul_nested(
-                    &base[bo[2]..bo[2] + bd],
-                    lp.map(|p| &p[lo[2]..lo[2] + ld]),
-                    h,
-                    inter,
-                    &aq,
-                    &mut y,
+                let luts: [&BaseLut; 3] = match (&self.profile, self.base_lut) {
+                    (Some(p), true) => std::array::from_fn(|k| p.lut(l, e, k)),
+                    _ => [&MID_LUT; 3],
+                };
+                let y = expert_ffn(
+                    cfg,
+                    self.store.base(l, e),
+                    low.as_ref().map(|b| b.as_slice()),
+                    luts,
+                    &xe,
+                    m,
                 );
                 (uses, y)
             })
