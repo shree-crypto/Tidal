@@ -39,7 +39,8 @@ This project includes or builds on third-party work:
 6. Rust crates used as dependencies (not vendored), all under licenses compatible with
    AGPL-3.0 (MIT, Apache-2.0, BSD-2-Clause, Zlib, BSL-1.0, Unlicense, Unicode-3.0), including:
    tokenizers and safetensors (Hugging Face, Apache-2.0), rayon, serde, serde_json, half,
-   memmap2, crossbeam-channel, parking_lot, anyhow, libc, tracing, windows-sys, cc (build).
+   memmap2, crossbeam-channel, parking_lot, anyhow, libc, tracing, windows-sys, cc (build),
+   minijinja and minijinja-contrib (Armin Ronacher, Apache-2.0; chat templates in `tidal serve`).
    Run `cargo metadata` for the full list.
 
 7. Ideas and techniques taken from published work (no code copied):
@@ -60,7 +61,18 @@ This project includes or builds on third-party work:
      (no code was released); see docs/DESIGN.md.
    - Pre-gated MoE and related work: predicting the next layer's experts from the current
      hidden state (Tidal's lookahead).
+   - `tidal serve` (crates/tidal-cli/src/server.rs): the request and reply formats of llama.cpp's
+     server (`/completion`, `/health`, MIT) and of OpenAI's chat completions API; rendering chat
+     templates with the settings of Hugging Face transformers' apply_chat_template (Apache-2.0:
+     trim_blocks, lstrip_blocks, loop controls, raise_exception, strftime_now, tojson as
+     json.dumps); parsing tool-call arguments into objects before rendering and the
+     chat_template_kwargs field, as vLLM does (Apache-2.0). Written in Rust; no code copied.
 
-8. Test and evaluation data are downloaded at run time and are not part of this repository:
+8. Test data in the repository: crates/tidal-cli/tests/chat_templates.json holds the chat
+   templates of Qwen/Qwen3-30B-A3B, mistralai/Mixtral-8x7B-Instruct-v0.1 and
+   allenai/OLMoE-1B-7B-0125-Instruct (each Apache-2.0, from their Hugging Face repositories) with
+   prompts rendered by transformers.
+
+9. Other test and evaluation data are downloaded at run time and are not part of this repository:
    OLMoE-1B-7B (Allen Institute for AI, Apache-2.0), WikiText-2 (CC BY-SA 3.0),
    Project Gutenberg texts (public domain in the US).

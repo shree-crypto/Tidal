@@ -18,7 +18,9 @@
 //!                Expert read totals include background reads completed during the phase's reported drain time.
 //!   tidal serve  --pack DIR [--port 8080] [--slots 4] [--queue 16] [--ctx 4096] [--max-tokens 512]
 //!                [--deadline-s 600] [--mem-gb G] [--lending on|off] [run options]
-//!                local HTTP server: GET /health, POST /completion (llama.cpp format, stream on|off)
+//!                [--chat-template FILE] [--alias NAME]
+//!                local HTTP server: GET /health, POST /completion (llama.cpp format),
+//!                POST /v1/chat/completions, GET /v1/models (OpenAI format); see docs/SERVER.md
 //!   tidal power  [--battery-scale 0.5] [--ssd-temp-soft 65] [--ssd-temp-hard 75]  (what --power-aware sees)
 //!   tidal info   --pack DIR
 //!   tidal profile --pack DIR [--samples 10]   (writes DIR/profile.bin: per-expert error scores)
