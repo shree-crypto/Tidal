@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+<#
+Tidal PC kit. Runs the Tidal engine (tidal.exe, from a release or `cargo build --release`) on this PC and
+compares it with llama.cpp on the same model (OLMoE-1B-7B). Nothing is uploaded; results stay in
+the results folder.
+
+Run in PowerShell from the folder holding this file and tidal.exe:
+  powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all
+Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | power | summary | all
+  all = check, setup, pack, bench, gpu, llama, summary
+  gpu = the same benches with experts on the GPU (llama.cpp's Vulkan code, and Tidal's wgpu shaders once; release tidal.exe has both)   (quality is slower; run it after)
+  glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
+Disk: about 25 GB free (14 GB checkpoint, 3.7 GB pack, 6.6 GB GGUF files, 0.2 GB llama.cpp),
+plus 11 GB for the optional glimmer step.
+#>
+param(
+  [ValidateSet('check','setup','pack','bench','gpu','quality','llama','glimmer','power','summary','all')][string]$Step = 'all',
+  [string]$Work = "$env:USERPROFILE\tidal-kit",
+  [int]$Threads = 4,
+  [int]$Tokens = 64
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Tidal = Join-Path $Here 'tidal.exe'
+$Models = Join-Path $Work 'models'; $Ck = Join-Path $Models 'olmoe'; $Pack = Join-Path $Work 'pack-olmoe'
+$Bin = Join-Path $Work 'llama'; $BinVk = Join-Path $Work 'llama-vulkan'; $Res = Join-Path $Work 'results'; $Spill = Join-Path $Work 'spill'
+New-Item -ItemType Directory -Force $Work,$Models,$Ck,$Bin,$BinVk,$Res,$Spill | Out-Null
+$Text = Join-Path $Work 'eval-text.txt'
+function Log($m){ $l = "[{0:HH:mm:ss}] $m" -f (Get-Date); Write-Host $l; Add-Content (Join-Path $Res 'log.txt') $l }
+function Exe($n, $dir = $Bin){ $p = Get-ChildItem $dir -Recurse -Filter "$n.exe" | Select-Object -First 1; if(!$p){ throw "$n.exe not found, run -Step setup" }; $p.FullName }
+function Fetch($url, $out){
+  if(Test-Path $out){ return }
+  curl.exe -L -C - --retry 5 -s -S -o "$out.part" $url
+  if($LASTEXITCODE -ne 0){ throw "Download failed: $url (rerun the step to resume)" }
+  Move-Item "$out.part" $out
+}
+# Run tidal.exe, keep its JSON line, and record peak RAM of the process.
+function Run-Tidal([string[]]$argv, $name){
+  $out = Join-Path $Res "$name.json"; $err = Join-Path $Res "$name.err"
+  $p = Start-Process $Tidal -ArgumentList $argv -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+  $peak = 0
+  while(-not $p.HasExited){ Start-Sleep -Milliseconds 500; try { $p.Refresh(); if($p.PeakWorkingSet64 -gt $peak){ $peak = $p.PeakWorkingSet64 } } catch {} }
+  $p.WaitForExit()
+  if($p.ExitCode -ne 0){ Log "  $name failed (exit $($p.ExitCode)); see $err"; return $null }
+  $j = Get-Content $out -Raw | ConvertFrom-Json
+  $j | Add-Member -NotePropertyName run -NotePropertyValue $name -Force
+  $j | Add-Member -NotePropertyName peak_ram_GB -NotePropertyValue ([math]::Round($peak/1e9,2)) -Force
+  ($j | ConvertTo-Json -Compress) | Add-Content (Join-Path $Res 'tidal.jsonl')
+  $j
+}
+
+function Step-Check {
+  if(!(Test-Path $Tidal)){ throw "tidal.exe is not next to this script ($Here)" }
+  Log 'Checking hardware'
+  $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+  $mem = Get-CimInstance Win32_PhysicalMemory
+  $os  = Get-CimInstance Win32_OperatingSystem
+  $disk = Get-PhysicalDisk | Select-Object FriendlyName,BusType,@{n='SizeGB';e={[math]::Round($_.Size/1e9)}}
+  $drive = Get-PSDrive ($Work.Substring(0,1))
+  $info = [ordered]@{
+    cpu = $cpu.Name; cores = $cpu.NumberOfCores; threads = $cpu.NumberOfLogicalProcessors
+    ram_total_GB = [math]::Round(($mem | Measure-Object Capacity -Sum).Sum/1e9,1)
+    ram_modules = ($mem | ForEach-Object { "$($_.DeviceLocator) $([math]::Round($_.Capacity/1e9))GB $($_.ConfiguredClockSpeed)MT/s" }) -join '; '
+    ram_free_GB = [math]::Round($os.FreePhysicalMemory/1e6,1)
+    disks = ($disk | ForEach-Object { "$($_.FriendlyName) $($_.BusType) $($_.SizeGB)GB" }) -join '; '
+    free_disk_GB = [math]::Round($drive.Free/1e9)
+    power = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | ForEach-Object { "battery $($_.EstimatedChargeRemaining)% status $($_.BatteryStatus)" }) -join ''
+  }
+  $info | ConvertTo-Json | Set-Content (Join-Path $Res 'hardware.json')
+  $info.GetEnumerator() | ForEach-Object { Log ("  {0}: {1}" -f $_.Key,$_.Value) }
+  if($info.free_disk_GB -lt 30){ Log 'WARNING: under 30 GB free; setup needs about 25 GB.' }
+  if($info.power -match 'status 1'){ Log 'NOTE: running on battery. Plug in for steady numbers.' }
+}
+
+function Step-Setup {
+  Log 'Downloading OLMoE-1B-7B checkpoint (14 GB, resumable)'
+  $hf = 'https://huggingface.co/allenai/OLMoE-1B-7B-0924/resolve/main'
+  foreach($f in 'config.json','tokenizer.json','model.safetensors.index.json','model-00001-of-00003.safetensors','model-00002-of-00003.safetensors','model-00003-of-00003.safetensors'){
+    Log "  $f"; Fetch "$hf/$f" (Join-Path $Ck $f)
+  }
+  Log 'Downloading llama.cpp (latest Windows CPU build from GitHub)'
+  $rel = Invoke-RestMethod 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest' -Headers @{ 'User-Agent'='tidal-kit' }
+  $asset = $rel.assets | Where-Object name -match 'bin-win-cpu-x64\.zip$' | Select-Object -First 1
+  if(!$asset){ throw "No Windows CPU asset in llama.cpp release $($rel.tag_name)" }
+  $zip = Join-Path $Work $asset.name
+  Fetch $asset.browser_download_url $zip
+  Expand-Archive $zip -DestinationPath $Bin -Force
+  Log "  llama.cpp $($rel.tag_name) ready"
+  $vk = $rel.assets | Where-Object name -match 'bin-win-vulkan-x64\.zip$' | Select-Object -First 1
+  if($vk){
+    $zv = Join-Path $Work $vk.name
+    Fetch $vk.browser_download_url $zv
+    Expand-Archive $zv -DestinationPath $BinVk -Force
+    Log "  llama.cpp Vulkan build ready (to test the integrated GPU)"
+  } else { Log '  no Vulkan build in this release; the iGPU test is skipped' }
+  Log 'Downloading the same model as GGUF for llama.cpp (Q4_K_M 4.2 GB, Q2_K 2.6 GB)'
+  $gg = 'https://huggingface.co/allenai/OLMoE-1B-7B-0924-GGUF/resolve/main'
+  foreach($q in 'q4_k_m','q2_k'){ Fetch "$gg/olmoe-1b-7b-0924-$q.gguf" (Join-Path $Models "olmoe-$q.gguf") }
+  if(!(Test-Path $Text)){
+    Log 'Downloading evaluation text (Pride and Prejudice, public domain, Project Gutenberg)'
+    $raw = Join-Path $Work 'pg1342.txt'
+    Fetch 'https://www.gutenberg.org/cache/epub/1342/pg1342.txt' $raw
+    $t = Get-Content $raw -Raw
+    $i = $t.IndexOf('Chapter I.'); if($i -lt 0){ $i = 0 }
+    $t.Substring($i, [math]::Min(60000, $t.Length - $i)) | Set-Content $Text -Encoding UTF8
+  }
+  Log 'Setup done'
+}
+
+function Step-Pack {
+  if(Test-Path (Join-Path $Pack 'tidal.json')){ Log 'Pack exists'; return }
+  Log 'Packing OLMoE into the Tidal layout (2-bit base planes + 2-bit refinement planes, llama.cpp Q4_K dense weights, searched scales; about 15 minutes)'
+  & $Tidal pack --src $Ck --out $Pack --dense q4k --quant search 2>&1 | ForEach-Object { Log "  $_" }
+  if($LASTEXITCODE -ne 0){ throw 'pack failed' }
+}
+
+function Step-Bench {
+  $c = @('--pack',$Pack,'--threads',"$Threads",'--tokens',"$Tokens",'--spill-dir',$Spill)
+  Log 'Bench: 1 agent, exact 4-bit, every refinement plane in RAM (cache 1.7 GB)'
+  Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0')) 'b1-full-allram' | Out-Null
+  Log 'Bench: 1 agent, exact 4-bit, refinements stream from SSD (cache 200 MB)'
+  Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','200','--pause-every','0')) 'b2-full-ssd' | Out-Null
+  Log 'Bench: 1 agent, 2-bit base planes only'
+  Run-Tidal ($c + @('--agents','1','--mode','base','--cache-mb','0','--pause-every','0')) 'b3-base' | Out-Null
+  foreach($b in 6,25){
+    Log "Bench: 1 agent, Tidal, cache 200 MB, SSD budget $b MB/token"
+    Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb',"$b",'--pause-every','0')) "b4-tidal-$b" | Out-Null
+  }
+  foreach($lend in 'off','on'){
+    Log "Bench: 4 agents with tool-call pauses, Tidal 25 MB/token, memory lending $lend"
+    Run-Tidal ($c + @('--agents','4','--mode','tidal','--budget-mb','25','--mem-gb','3.85','--ctx','4096','--pause-every','16','--pause-len','12','--lending',$lend)) "b5-agents4-lend-$lend" | Out-Null
+  }
+  foreach($b in 'off','on'){
+    Log "Bench: 4 agents at once, exact 4-bit in RAM, batching $b"
+    Run-Tidal ($c + @('--agents','4','--mode','full','--cache-mb','1700','--pause-every','0','--batch',$b)) "b6-agents4-batch-$b" | Out-Null
+  }
+  foreach($pc in 'off','on'){
+    Log "Bench: 4 agents with the same system prompt, shared-prefix KV cache $pc"
+    Run-Tidal ($c + @('--agents','4','--mode','full','--cache-mb','1700','--pause-every','0','--batch','on','--shared-prefix','on','--prefix-cache',$pc)) "b7-agents4-prefix-$pc" | Out-Null
+  }
+  $a4 = @('--agents','4','--mode','tidal','--budget-mb','25','--mem-gb','3.85','--ctx','4096','--pause-every','12','--pause-len','12')
+  foreach($pr in 'off','on'){
+    Log "Bench: 4 agents, agent priority $pr (agent 0 is the one you wait on)"
+    Run-Tidal ($c + $a4 + @('--priority',$pr)) "b8-agents4-priority-$pr" | Out-Null
+  }
+  Log 'Bench: 4 agents with 64-token tool results: plain, prefill forecast, resume-time restore'
+  Run-Tidal ($c + $a4 + @('--tool-tokens','64')) 'b9-tool-plain' | Out-Null
+  Run-Tidal ($c + $a4 + @('--tool-tokens','64','--forecast-slots','96')) 'b9-tool-forecast' | Out-Null
+  Run-Tidal ($c + $a4 + @('--tool-tokens','64','--restore','on')) 'b9-tool-restore' | Out-Null
+  Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, top-2 refined {3:N0}%, peak RAM {4} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.cand_refined_pct,$j.peak_ram_GB) }
+}
+
+function Step-Gpu {
+  & $Tidal devices --gpu 2>&1 | Set-Content (Join-Path $Res 'gpu-devices.txt')
+  if($LASTEXITCODE -ne 0){ Log "  GPU step skipped: $(Get-Content (Join-Path $Res 'gpu-devices.txt') -Raw)"; return }
+  Log "GPUs: $((Get-Content (Join-Path $Res 'gpu-devices.txt')) -join '; ')"
+  $c = @('--pack',$Pack,'--threads',"$Threads",'--tokens',"$Tokens",'--spill-dir',$Spill,'--gpu','on','--gpu-slots','128')
+  Log 'GPU bench: 1 agent, exact 4-bit, every refinement plane in RAM'
+  Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0')) 'g1-full-allram' | Out-Null
+  Log "GPU bench: 1 agent, exact 4-bit in RAM, Tidal's own wgpu shaders instead of llama.cpp's"
+  Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0','--gpu-backend','wgpu')) 'g2-full-allram-wgpu' | Out-Null
+  Log 'GPU bench: 1 agent, Tidal, cache 200 MB, SSD budget 25 MB/token'
+  Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0')) 'g4-tidal-25' | Out-Null
+  Log 'GPU bench: 1 agent, Tidal, half the experts on the CPU at the same time (--gpu-share 0.5)'
+  Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0','--gpu-share','0.5')) 'g5-tidal-25-share50' | Out-Null
+  Log 'GPU bench: 4 agents at once, exact 4-bit in RAM, batching on'
+  Run-Tidal ($c + @('--agents','4','--mode','full','--cache-mb','1700','--pause-every','0','--batch','on')) 'g6-agents4-batch-on' | Out-Null
+  Log 'GPU check: perplexity, mode tidal, cache 300 MB (several minutes)'
+  $out = Join-Path $Res 'ppl-gpu-tidal-300-25.json'
+  & $Tidal ppl --pack $Pack --threads $Threads --text $Text --ctx 512 --prefix 256 --max-tokens 1536 --mode tidal --cache-mb 300 --budget-mb 25 --gpu on 2> "$out.err" | Set-Content $out
+  Log "  $(Get-Content $out -Raw)"
+  Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; if($j.run -like 'g*'){ Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, peak RAM {3} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.peak_ram_GB) } }
+}
+
+# Power- and heat-aware SSD budget (untested on a laptop until this runs): readings on the charger
+# and on battery, then a long 4-agent run on battery that reads the SSD hard enough to warm it.
+function Step-Power {
+  $c = @('--pack',$Pack,'--threads',"$Threads",'--spill-dir',$Spill)
+  Log 'Power: reading on the charger'
+  & $Tidal power | Tee-Object -FilePath (Join-Path $Res 'power-charger.json') | ForEach-Object { Log "  $_" }
+  Read-Host 'Unplug the charger now, then press Enter'
+  & $Tidal power | Tee-Object -FilePath (Join-Path $Res 'power-battery.json') | ForEach-Object { Log "  $_" }
+  Log 'Power: 4 agents on battery, power- and heat-aware budget on, 256 tokens each'
+  Run-Tidal ($c + @('--agents','4','--tokens','256','--mode','tidal','--budget-mb','50','--mem-gb','3.85','--pause-every','0','--power-aware','on','--power-every','8')) 'p1-battery-aware' | Out-Null
+  & $Tidal power | Tee-Object -FilePath (Join-Path $Res 'power-after.json') | ForEach-Object { Log "  $_" }
+  Log 'Plug the charger back in.'
+}
+
+function Step-Quality {
+  # same scoring as llama-perplexity --chunks 3: three 512-token windows, second half of each
+  $c = @('--pack',$Pack,'--threads',"$Threads",'--text',$Text,'--ctx','512','--prefix','256','--max-tokens','1536')
+  foreach($r in @(@('full','1700','25'),@('tidal','300','25'),@('tidal','300','6'),@('base','0','0'))){
+    Log "Perplexity: mode $($r[0]), cache $($r[1]) MB, budget $($r[2]) MB/token (several minutes)"
+    $out = Join-Path $Res "ppl-$($r[0])-$($r[1])-$($r[2]).json"
+    & $Tidal ppl @c --mode $r[0] --cache-mb $r[1] --budget-mb $r[2] 2> "$out.err" | Set-Content $out
+    Log "  $(Get-Content $out -Raw)"
+  }
+}
+
+function Step-Llama {
+  foreach($q in 'q4_k_m','q2_k'){
+    $m = Join-Path $Models "olmoe-$q.gguf"; if(!(Test-Path $m)){ Log "skip $q"; continue }
+    Log "llama-bench $q (CPU, $Threads threads): 64-token prompt and $Tokens generated tokens"
+    & (Exe 'llama-bench') -m $m -p 64 -n $Tokens -r 2 -t $Threads -ngl 0 -o csv 2> (Join-Path $Res "llama-bench-$q.err") | Set-Content (Join-Path $Res "llama-bench-$q.csv")
+    Get-Content (Join-Path $Res "llama-bench-$q.csv") | ForEach-Object { Log "  $_" }
+    Log "llama-batched-bench ${q}: 1 and 4 agents at once"
+    & (Exe 'llama-batched-bench') -m $m -c 4096 -npp 64 -ntg $Tokens -npl 1,4 -t $Threads -ngl 0 *> (Join-Path $Res "llama-batched-$q.txt")
+    $vb = Get-ChildItem $BinVk -Recurse -Filter 'llama-bench.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if($vb){
+      Log "llama-bench $q on the integrated GPU (Vulkan, all layers on the GPU)"
+      & $vb.FullName -m $m -p 64 -n $Tokens -r 2 -ngl 99 -o csv 2> (Join-Path $Res "llama-bench-vk-$q.err") | Set-Content (Join-Path $Res "llama-bench-vk-$q.csv")
+      Get-Content (Join-Path $Res "llama-bench-vk-$q.csv") | ForEach-Object { Log "  $_" }
+    }
+    Log "llama-perplexity $q on the same text"
+    & (Exe 'llama-perplexity') -m $m -f $Text -c 512 -t $Threads -ngl 0 --chunks 3 *> (Join-Path $Res "llama-ppl-$q.txt")
+    (Get-Content (Join-Path $Res "llama-ppl-$q.txt") | Select-String 'Final estimate') | ForEach-Object { Log "  $($_.Line)" }
+  }
+}
+
+# Optional: Muse-Glimmer 1.5 30B, a dense 30B model (not mixture-of-experts, so Tidal cannot run it
+# yet). Unsloth's 2-bit dynamic quant is the largest that fits in 16 GB; this measures real laptop
+# speed on the CPU and on the iGPU.
+function Step-Glimmer {
+  $m = Join-Path $Models 'Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf'
+  Log 'Downloading Muse-Glimmer 1.5 30B, Unsloth UD-IQ2_XXS (10.7 GB, resumable)'
+  Fetch 'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf' $m
+  Log "llama-bench Muse-Glimmer on the CPU ($Threads threads), 32 generated tokens"
+  & (Exe 'llama-bench') -m $m -p 64 -n 32 -r 1 -t $Threads -ngl 0 -o csv 2> (Join-Path $Res 'llama-bench-glimmer-cpu.err') | Set-Content (Join-Path $Res 'llama-bench-glimmer-cpu.csv')
+  Get-Content (Join-Path $Res 'llama-bench-glimmer-cpu.csv') | ForEach-Object { Log "  $_" }
+  $vb = Get-ChildItem $BinVk -Recurse -Filter 'llama-bench.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+  if($vb){
+    Log 'llama-bench Muse-Glimmer on the iGPU (Vulkan)'
+    & $vb.FullName -m $m -p 64 -n 32 -r 1 -ngl 99 -o csv 2> (Join-Path $Res 'llama-bench-glimmer-vk.err') | Set-Content (Join-Path $Res 'llama-bench-glimmer-vk.csv')
+    Get-Content (Join-Path $Res 'llama-bench-glimmer-vk.csv') | ForEach-Object { Log "  $_" }
+  }
+  Step-Summary
+}
+
+function Step-Summary {
+  $out = Join-Path $Res 'tidal-results.txt'
+  "Tidal laptop kit results $(Get-Date -Format s)" | Set-Content $out
+  foreach($f in 'hardware.json','gpu-devices.txt','tidal.jsonl','power-charger.json','power-battery.json','power-after.json'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
+  foreach($f in Get-ChildItem $Res -Filter 'ppl-*.json'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
+  foreach($f in Get-ChildItem $Res -Filter 'llama-bench-*.csv'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
+  foreach($f in Get-ChildItem $Res -Filter 'llama-batched-*.txt'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Select-String '^\|' | ForEach-Object { $_.Line } | Add-Content $out }
+  foreach($f in Get-ChildItem $Res -Filter 'llama-ppl-*.txt'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Select-String 'Final estimate' | ForEach-Object { $_.Line } | Add-Content $out }
+  foreach($f in Get-ChildItem $Res -Filter '*.err'){ $t = Get-Content $f.FullName -Tail 3 -ErrorAction SilentlyContinue; if($t -match 'error|panick|failed'){ "`n== $($f.Name) (tail) ==" | Add-Content $out; $t | Add-Content $out } }
+  Log "Done. Send me this file: $out"
+}
+
+switch($Step){
+  'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench } 'gpu' { Step-Gpu; Step-Summary }
+  'quality' { Step-Quality; Step-Summary } 'llama' { Step-Llama } 'summary' { Step-Summary }
+  'glimmer' { Step-Glimmer } 'power' { Step-Power; Step-Summary }
+  'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Gpu; Step-Llama; Step-Summary }
+}

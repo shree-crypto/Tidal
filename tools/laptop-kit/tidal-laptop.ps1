@@ -7,7 +7,7 @@ the results folder.
 Run in PowerShell from the folder holding this file and tidal.exe:
   powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all
 Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | power | summary | all
-  all = check, setup, pack, bench, gpu, llama, summary
+  all = check, setup, pack, bench, gpu, llama, summary (Tidal's tests don't need llama.cpp; if it can't be downloaded or run, only the comparison is skipped)
   gpu = the same benches with experts on the GPU (llama.cpp's Vulkan code, and Tidal's wgpu shaders once; release tidal.exe has both)   (quality is slower; run it after)
   glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
 Disk: about 25 GB free (14 GB checkpoint, 3.7 GB pack, 6.6 GB GGUF files, 0.2 GB llama.cpp),
@@ -28,10 +28,10 @@ $Bin = Join-Path $Work 'llama'; $BinVk = Join-Path $Work 'llama-vulkan'; $Res = 
 New-Item -ItemType Directory -Force $Work,$Models,$Ck,$Bin,$BinVk,$Res,$Spill | Out-Null
 $Text = Join-Path $Work 'eval-text.txt'
 function Log($m){ $l = "[{0:HH:mm:ss}] $m" -f (Get-Date); Write-Host $l; Add-Content (Join-Path $Res 'log.txt') $l }
-function Exe($n, $dir = $Bin){ $p = Get-ChildItem $dir -Recurse -Filter "$n.exe" | Select-Object -First 1; if(!$p){ throw "$n.exe not found, run -Step setup" }; $p.FullName }
+function Exe($n, $dir = $Bin){ $p = Get-ChildItem $dir -Recurse -Filter "$n.exe" | Select-Object -First 1; if(!$p){ throw "$n.exe not found, run -Step llama" }; $p.FullName }
 function Fetch($url, $out){
   if(Test-Path $out){ return }
-  curl.exe -L -C - --retry 5 -s -S -o "$out.part" $url
+  curl.exe -f -L -C - --retry 5 -s -S -o "$out.part" $url
   if($LASTEXITCODE -ne 0){ throw "Download failed: $url (rerun the step to resume)" }
   Move-Item "$out.part" $out
 }
@@ -79,6 +79,20 @@ function Step-Setup {
   foreach($f in 'config.json','tokenizer.json','model.safetensors.index.json','model-00001-of-00003.safetensors','model-00002-of-00003.safetensors','model-00003-of-00003.safetensors'){
     Log "  $f"; Fetch "$hf/$f" (Join-Path $Ck $f)
   }
+  if(!(Test-Path $Text)){
+    Log 'Downloading evaluation text (Pride and Prejudice, public domain, Project Gutenberg)'
+    $raw = Join-Path $Work 'pg1342.txt'
+    Fetch 'https://www.gutenberg.org/cache/epub/1342/pg1342.txt' $raw
+    $t = Get-Content $raw -Raw
+    $i = $t.IndexOf('Chapter I.'); if($i -lt 0){ $i = 0 }
+    $t.Substring($i, [math]::Min(60000, $t.Length - $i)) | Set-Content $Text -Encoding UTF8
+  }
+  Log 'Setup done'
+}
+
+# llama.cpp is only here to compare against; Tidal does not use it.
+function Get-LlamaCpp {
+  if((Get-ChildItem $Bin -Recurse -Filter 'llama-bench.exe') -and (Get-ChildItem $BinVk -Recurse -Filter 'llama-bench.exe')){ return }
   Log 'Downloading llama.cpp (newest Windows CPU build from GitHub)'
   # not releases/latest: that can be a release without programs, such as v1.2.0
   $rels = Invoke-RestMethod 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=50' -Headers @{ 'User-Agent'='tidal-kit' }
@@ -96,21 +110,10 @@ function Step-Setup {
     Expand-Archive $zv -DestinationPath $BinVk -Force
     Log "  llama.cpp Vulkan build ready (to test the integrated GPU)"
   } else { Log '  no Vulkan build in this release; the iGPU test is skipped' }
-  Log 'Downloading the same model as GGUF for llama.cpp (Q4_K_M 4.2 GB, Q2_K 2.6 GB)'
-  $gg = 'https://huggingface.co/allenai/OLMoE-1B-7B-0924-GGUF/resolve/main'
-  foreach($q in 'q4_k_m','q2_k'){ Fetch "$gg/olmoe-1b-7b-0924-$q.gguf" (Join-Path $Models "olmoe-$q.gguf") }
-  if(!(Test-Path $Text)){
-    Log 'Downloading evaluation text (Pride and Prejudice, public domain, Project Gutenberg)'
-    $raw = Join-Path $Work 'pg1342.txt'
-    Fetch 'https://www.gutenberg.org/cache/epub/1342/pg1342.txt' $raw
-    $t = Get-Content $raw -Raw
-    $i = $t.IndexOf('Chapter I.'); if($i -lt 0){ $i = 0 }
-    $t.Substring($i, [math]::Min(60000, $t.Length - $i)) | Set-Content $Text -Encoding UTF8
-  }
-  Log 'Setup done'
 }
 
 function Step-Pack {
+  $ErrorActionPreference = 'Continue' # with Stop, Windows PowerShell ends the script at the first line a program writes to a redirected stderr
   if(Test-Path (Join-Path $Pack 'tidal.json')){ Log 'Pack exists'; return }
   Log 'Packing OLMoE into the Tidal layout (2-bit base planes + 2-bit refinement planes, llama.cpp Q4_K dense weights, searched scales; about 15 minutes)'
   & $Tidal pack --src $Ck --out $Pack --dense q4k --quant search 2>&1 | ForEach-Object { Log "  $_" }
@@ -154,6 +157,7 @@ function Step-Bench {
 }
 
 function Step-Gpu {
+  $ErrorActionPreference = 'Continue' # see Step-Pack
   & $Tidal devices --gpu 2>&1 | Set-Content (Join-Path $Res 'gpu-devices.txt')
   if($LASTEXITCODE -ne 0){ Log "  GPU step skipped: $(Get-Content (Join-Path $Res 'gpu-devices.txt') -Raw)"; return }
   Log "GPUs: $((Get-Content (Join-Path $Res 'gpu-devices.txt')) -join '; ')"
@@ -190,6 +194,7 @@ function Step-Power {
 }
 
 function Step-Quality {
+  $ErrorActionPreference = 'Continue' # see Step-Pack
   # same scoring as llama-perplexity --chunks 3: three 512-token windows, second half of each
   $c = @('--pack',$Pack,'--threads',"$Threads",'--text',$Text,'--ctx','512','--prefix','256','--max-tokens','1536')
   foreach($r in @(@('full','1700','25'),@('tidal','300','25'),@('tidal','300','6'),@('base','0','0'))){
@@ -201,10 +206,16 @@ function Step-Quality {
 }
 
 function Step-Llama {
+  Get-LlamaCpp
+  Log 'Downloading the same model as GGUF for llama.cpp (Q4_K_M 4.2 GB, Q2_K 2.6 GB)'
+  $gg = 'https://huggingface.co/allenai/OLMoE-1B-7B-0924-GGUF/resolve/main'
+  foreach($q in 'q4_k_m','q2_k'){ Fetch "$gg/olmoe-1b-7b-0924-$q.gguf" (Join-Path $Models "olmoe-$q.gguf") }
+  $ErrorActionPreference = 'Continue' # see Step-Pack
   foreach($q in 'q4_k_m','q2_k'){
     $m = Join-Path $Models "olmoe-$q.gguf"; if(!(Test-Path $m)){ Log "skip $q"; continue }
     Log "llama-bench $q (CPU, $Threads threads): 64-token prompt and $Tokens generated tokens"
     & (Exe 'llama-bench') -m $m -p 64 -n $Tokens -r 2 -t $Threads -ngl 0 -o csv 2> (Join-Path $Res "llama-bench-$q.err") | Set-Content (Join-Path $Res "llama-bench-$q.csv")
+    if($LASTEXITCODE -ne 0){ Log "  llama-bench failed on $q, skipped; see llama-bench-$q.err"; continue }
     Get-Content (Join-Path $Res "llama-bench-$q.csv") | ForEach-Object { Log "  $_" }
     Log "llama-batched-bench ${q}: 1 and 4 agents at once"
     & (Exe 'llama-batched-bench') -m $m -c 4096 -npp 64 -ntg $Tokens -npl 1,4 -t $Threads -ngl 0 *> (Join-Path $Res "llama-batched-$q.txt")
@@ -224,9 +235,11 @@ function Step-Llama {
 # yet). Unsloth's 2-bit dynamic quant is the largest that fits in 16 GB; this measures real laptop
 # speed on the CPU and on the iGPU.
 function Step-Glimmer {
+  Get-LlamaCpp
   $m = Join-Path $Models 'Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf'
   Log 'Downloading Muse-Glimmer 1.5 30B, Unsloth UD-IQ2_XXS (10.7 GB, resumable)'
   Fetch 'https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf' $m
+  $ErrorActionPreference = 'Continue' # see Step-Pack
   Log "llama-bench Muse-Glimmer on the CPU ($Threads threads), 32 generated tokens"
   & (Exe 'llama-bench') -m $m -p 64 -n 32 -r 1 -t $Threads -ngl 0 -o csv 2> (Join-Path $Res 'llama-bench-glimmer-cpu.err') | Set-Content (Join-Path $Res 'llama-bench-glimmer-cpu.csv')
   Get-Content (Join-Path $Res 'llama-bench-glimmer-cpu.csv') | ForEach-Object { Log "  $_" }
@@ -255,5 +268,7 @@ switch($Step){
   'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench } 'gpu' { Step-Gpu; Step-Summary }
   'quality' { Step-Quality; Step-Summary } 'llama' { Step-Llama } 'summary' { Step-Summary }
   'glimmer' { Step-Glimmer } 'power' { Step-Power; Step-Summary }
-  'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Gpu; Step-Llama; Step-Summary }
+  'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Gpu
+    try { Step-Llama } catch { Log "llama.cpp comparison skipped: $_" }
+    Step-Summary }
 }
