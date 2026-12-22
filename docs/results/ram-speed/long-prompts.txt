@@ -1,0 +1,38 @@
+old olmoe 512: prompt 220.1 decode 37.3  -9.105341
+new olmoe 512: prompt 235.5 decode 37.6  -6.783223
+llama olmoe 512 "avg_ts": 79.764161
+old olmoe 1024: prompt 167.8 decode 36.3  2.144431
+new olmoe 1024: prompt 245.8 decode 41.2  5.3562994
+llama olmoe 1024 "avg_ts": 65.908041
+old olmoe 4096: prompt 81.0 decode 24.7  5.840683
+new olmoe 4096: prompt 152.5 decode 21.4  4.915194
+llama olmoe 4096 "avg_ts": 64.742691
+old hui 512: prompt 266.3 decode 58.4  88.523026
+new hui 512: prompt 370.6 decode 59.0  92.132706
+old hui 1024: prompt 168.6 decode 40.0  76.82254
+new hui 1024: prompt 367.4 decode 50.9  96.729225
+old hui 4096: prompt 68.3 decode 20.6  81.31608
+new hui 4096: prompt 208.8 decode 20.3  88.00964
+old olmoe 512: prompt 211.4 decode 31.0  -9.105341
+new olmoe 512: prompt 233.5 decode 28.1  -6.783223
+llama olmoe 512 "avg_ts": 91.654168
+old olmoe 1024: prompt 174.4 decode 42.5  2.144431
+new olmoe 1024: prompt 210.1 decode 37.4  5.3562994
+llama olmoe 1024 "avg_ts": 62.612413
+old olmoe 4096: prompt 77.4 decode 18.5  5.840683
+new olmoe 4096: prompt 144.5 decode 19.2  4.915194
+llama olmoe 4096 "avg_ts": 68.421267
+old hui 512: prompt 233.8 decode 44.2  88.523026
+new hui 512: prompt 381.9 decode 49.1  92.132706
+old hui 1024: prompt 172.5 decode 33.3  76.82254
+new hui 1024: prompt 359.2 decode 43.4  96.729225
+old hui 4096: prompt 61.1 decode 20.1  81.31608
+new hui 4096: prompt 199.4 decode 18.9  88.00964
+old olmoe 512: prompt 228.9 decode 40.0  -9.105341
+new olmoe 512: prompt 217.7 decode 37.5  -6.783223
+llama olmoe 512 "avg_ts": 63.352472
+old olmoe 1024: prompt 166.9 decode 31.6  2.144431
+new olmoe 1024: prompt 209.4 decode 33.3  5.3562994
+llama olmoe 1024 "avg_ts": 65.402260
+old olmoe 4096: prompt 78.0 decode 20.5  5.840683
+new olmoe 4096: prompt 175.3 decode 19.5  4.915194

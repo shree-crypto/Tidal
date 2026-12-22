@@ -349,8 +349,12 @@ evictable expert-weight cache, and that cache, not the KV, gives way as sessions
 
 ## KV cache
 
-`--kv q4` (default): asymmetric 4-bit with f16 scale and min per 32 values (5 bits per value).
-Attention reads the packed form directly. `--kv f32` keeps exact values.
+`--kv k8v4` (default): 8-bit keys and 4-bit values, asymmetric, with f16 scale and min per 32 values
+(9 and 5 bits per value). `--kv q4` stores both in 4 bits and takes 29% less RAM. It is the wrong
+choice for models that normalise each head's keys (Qwen3): a few key dimensions can be tens of
+times larger than the rest, and 4 bits over that range leave nothing for the others.
+Attention reads the packed form directly. For a prompt, up to 72 consecutive tokens share one
+unpacking of each tile of 128 positions (`attn.rs`). `--kv f32` keeps exact values.
 
 Shared prompt prefixes (`tidal bench --prefix-cache on`, after vLLM's prefix caching): full
 16-token blocks of KV get a chained hash (the parent block's hash plus the block's token ids, as in

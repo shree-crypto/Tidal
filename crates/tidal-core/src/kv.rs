@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! KV cache: f32 (exact) or 4-bit (asymmetric, groups of 32 inside each head vector, f16 scale and
-//! min: 5 bits per value). Attention runs directly on the packed form.
+//! KV cache: f32 (exact), or packed (asymmetric, groups of 32 inside each head vector, f16 scale
+//! and min) with 8-bit keys and 4-bit values, or 4-bit for both. Attention runs directly on the
+//! packed form.
 
 use crate::pool::{pool, SendPtr};
 use anyhow::{Context, Result};
@@ -10,12 +11,35 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Values per 4-bit KV group (head_dim must be a multiple).
+/// Values per packed KV group (head_dim must be a multiple).
 pub const KG: usize = 32;
 /// Bytes per 4-bit KV group: f16 scale, f16 min, 16 bytes of codes.
-const KQ_GROUP: usize = 4 + KG / 2;
+pub(crate) const KQ_GROUP: usize = 4 + KG / 2;
+/// Bytes per 8-bit KV group: f16 scale, f16 min, 32 codes.
+pub(crate) const KQ8_GROUP: usize = 4 + KG;
+/// Most consecutive tokens of a prompt whose attention is computed together.
+pub(crate) const RUN: usize = 72;
 /// Number of scores held per active attention head.
-const ATTENTION_TILE: usize = 128;
+pub(crate) const ATTENTION_TILE: usize = 128;
+
+/// How a vector of K or V is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fmt {
+    F32,
+    Q8,
+    Q4,
+}
+
+impl Fmt {
+    /// Bytes per [`KG`] values.
+    pub(crate) fn group(self) -> usize {
+        match self {
+            Self::F32 => 4 * KG,
+            Self::Q8 => KQ8_GROUP,
+            Self::Q4 => KQ_GROUP,
+        }
+    }
+}
 
 /// Storage format of a KV cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,13 +48,18 @@ pub enum KvMode {
     F32,
     /// Asymmetric 4-bit per value, groups of [`KG`] with f16 scale and min (5 bits per value).
     Q4,
+    /// 8-bit keys and 4-bit values, grouped as `Q4` (7 bits per value on average). Models that
+    /// normalise their keys can have a few key dimensions tens of times larger than the rest;
+    /// 4 bits over that range leave nothing for the others.
+    K8V4,
 }
 
 impl KvMode {
-    /// Parse a CLI value: `f32` or `q4`. Returns `None` for anything else.
+    /// Parse a CLI value: `k8v4`, `q4` or `f32`. Returns `None` for anything else.
     ///
     /// ```
     /// use tidal_core::kv::KvMode;
+    /// assert_eq!(KvMode::parse("k8v4"), Some(KvMode::K8V4));
     /// assert_eq!(KvMode::parse("q4"), Some(KvMode::Q4));
     /// assert_eq!(KvMode::parse("f32"), Some(KvMode::F32));
     /// assert_eq!(KvMode::parse("fp16"), None);
@@ -39,16 +68,30 @@ impl KvMode {
         match s {
             "f32" => Some(Self::F32),
             "q4" => Some(Self::Q4),
+            "k8v4" => Some(Self::K8V4),
             _ => None,
         }
     }
 
     pub(crate) fn checked_bytes_per_token(self, layers: usize, kv_dim: usize) -> Option<usize> {
-        let bytes = match self {
-            Self::F32 => kv_dim.checked_mul(4)?,
-            Self::Q4 => (kv_dim / KG).checked_mul(KQ_GROUP)?,
-        };
-        bytes.checked_mul(2)?.checked_mul(layers)
+        (kv_dim / KG)
+            .checked_mul(self.k().group() + self.v().group())?
+            .checked_mul(layers)
+    }
+
+    fn k(self) -> Fmt {
+        match self {
+            Self::F32 => Fmt::F32,
+            Self::K8V4 => Fmt::Q8,
+            Self::Q4 => Fmt::Q4,
+        }
+    }
+
+    fn v(self) -> Fmt {
+        match self {
+            Self::F32 => Fmt::F32,
+            Self::K8V4 | Self::Q4 => Fmt::Q4,
+        }
     }
 }
 
@@ -179,11 +222,47 @@ fn quantize_kv_scalar(x: &[f32], out: &mut [u8]) {
     }
 }
 
-/// AVX2 versions of the 4-bit KV code. Safety contract: the CPU has AVX2, FMA and F16C, and the
+/// Quantise one K vector to 8-bit groups (codes as in [`quantize_kv`], one per byte).
+fn quantize_kv8(x: &[f32], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::quant::has_avx2() {
+        // SAFETY: CPU features checked.
+        unsafe { avx2::quantize_kv8(x, out) };
+        return;
+    }
+    quantize_kv8_body(x, out)
+}
+
+#[inline(always)]
+fn quantize_kv8_body(x: &[f32], out: &mut [u8]) {
+    for (v, o) in x
+        .as_chunks::<KG>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<KQ8_GROUP>().0)
+    {
+        let mn = v.iter().copied().fold(f32::INFINITY, f32::min);
+        let mx = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let s16 = f16::from_f32((mx - mn) / 255.0);
+        let m16 = f16::from_f32(mn);
+        let (s, m) = (s16.to_f32(), m16.to_f32());
+        o[0..2].copy_from_slice(&s16.to_le_bytes());
+        o[2..4].copy_from_slice(&m16.to_le_bytes());
+        for (c, x) in o[4..].iter_mut().zip(v) {
+            *c = if s > 0.0 {
+                ((x - m) / s + 0.5).floor().clamp(0.0, 255.0) as u8
+            } else {
+                0
+            };
+        }
+    }
+}
+
+/// AVX2 versions of the packed KV code. Safety contract: the CPU has AVX2, FMA and F16C, and the
 /// slices have the lengths each function names.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{ATTENTION_TILE, KG, KQ_GROUP};
+    use super::{ATTENTION_TILE, KG, KQ8_GROUP, KQ_GROUP};
     use std::arch::x86_64::*;
 
     #[inline]
@@ -221,6 +300,22 @@ mod avx2 {
         ]
     }
 
+    /// The 32 codes of an 8-bit group as floats, in order.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn codes8(p: *const u8) -> [__m256; 4] {
+        std::array::from_fn(|i| {
+            let c = _mm_loadl_epi64(p.add(4 + 8 * i) as *const __m128i);
+            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c))
+        })
+    }
+
+    /// Bit for bit what the portable loop writes; compiled for AVX2.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn quantize_kv8(x: &[f32], out: &mut [u8]) {
+        super::quantize_kv8_body(x, out)
+    }
+
     /// Positions the packed keys and values are fetched ahead of use. One head's values are a few
     /// cache lines in each position's record, a stride the hardware prefetcher does not follow:
     /// at 450 tokens of context, fetching ahead halved attention time.
@@ -237,10 +332,11 @@ mod avx2 {
 
     /// The attention of one head, as the portable loop in `attend_head` computes it. `k(t)` and
     /// `v(t)` give the head's packed key and value at position `t`: `q.len()` values each.
-    /// The query and the running output are kept with even and odd elements apart, the order
-    /// `codes` unpacks to.
+    /// Keys are 8-bit if `K8`, otherwise 4-bit; values are 4-bit. The running output, and the
+    /// query for 4-bit keys, are kept with even and odd elements apart, the order `codes`
+    /// unpacks to.
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn attend_q4<'a>(
+    pub unsafe fn attend_packed<'a, const K8: bool>(
         q: &[f32],
         n: usize,
         scale: f32,
@@ -258,6 +354,9 @@ mod avx2 {
                 qs[g * KG + j] = q[g * KG + 2 * j];
                 qs[g * KG + KG / 2 + j] = q[g * KG + 2 * j + 1];
             }
+            if K8 {
+                qs[g * KG..(g + 1) * KG].copy_from_slice(&q[g * KG..(g + 1) * KG]);
+            }
             qsum[g] = q[g * KG..(g + 1) * KG].iter().sum();
         }
         let mut scores = [0f32; ATTENTION_TILE];
@@ -274,9 +373,9 @@ mod avx2 {
                 let mut dot = _mm256_setzero_ps();
                 let mut base = 0f32;
                 for g in 0..groups {
-                    let p = p.as_ptr().add(g * KQ_GROUP);
+                    let p = p.as_ptr().add(g * if K8 { KQ8_GROUP } else { KQ_GROUP });
                     let (s, min) = scale_min(p);
-                    let c = codes(p);
+                    let c = if K8 { codes8(p) } else { codes(p) };
                     let q = qs.as_ptr().add(g * KG);
                     let a = _mm256_mul_ps(c[0], _mm256_loadu_ps(q));
                     let a = _mm256_fmadd_ps(c[1], _mm256_loadu_ps(q.add(8)), a);
@@ -380,6 +479,17 @@ mod avx2 {
 }
 
 #[cfg(test)]
+fn dequant_kv8(p: &[u8], out: &mut [f32]) {
+    for (o, x) in p.chunks_exact(KQ8_GROUP).zip(out.chunks_exact_mut(KG)) {
+        let s = f16::from_le_bytes([o[0], o[1]]).to_f32();
+        let m = f16::from_le_bytes([o[2], o[3]]).to_f32();
+        for (x, &c) in x.iter_mut().zip(&o[4..]) {
+            *x = m + c as f32 * s;
+        }
+    }
+}
+
+#[cfg(test)]
 fn dequant_kv(p: &[u8], out: &mut [f32]) {
     for (g, o) in p.chunks_exact(KQ_GROUP).enumerate() {
         let s = f16::from_le_bytes([o[0], o[1]]).to_f32();
@@ -417,12 +527,10 @@ impl KvCache {
         self.shared.len() * BLOCK
     }
 
-    /// bytes for one token in one layer, for K or V
-    pub fn tok_bytes(&self) -> usize {
-        match self.mode {
-            KvMode::F32 => self.kv_dim * 4,
-            KvMode::Q4 => self.kv_dim / KG * KQ_GROUP,
-        }
+    /// Bytes for one token in one layer: K and V.
+    pub fn tok_bytes(&self) -> (usize, usize) {
+        let g = self.kv_dim / KG;
+        (g * self.mode.k().group(), g * self.mode.v().group())
     }
     /// Bytes for one token across all layers, K and V.
     pub fn bytes_per_token(&self) -> usize {
@@ -448,23 +556,27 @@ impl KvCache {
 
     /// Append K and V of the next position to `layer`'s private storage. Does not change `len`.
     pub fn push(&mut self, layer: usize, k: &[f32], v: &[f32]) {
-        let tb = self.tok_bytes();
-        for (store, x) in [(&mut self.k[layer], k), (&mut self.v[layer], v)] {
+        let (kb, vb) = self.tok_bytes();
+        for (store, x, tb, fmt) in [
+            (&mut self.k[layer], k, kb, self.mode.k()),
+            (&mut self.v[layer], v, vb, self.mode.v()),
+        ] {
             let slot = store.push(tb);
-            match self.mode {
-                KvMode::F32 => {
+            match fmt {
+                Fmt::F32 => {
                     for (i, f) in x.iter().enumerate() {
                         slot[4 * i..4 * i + 4].copy_from_slice(&f.to_le_bytes());
                     }
                 }
-                KvMode::Q4 => quantize_kv(x, slot),
+                Fmt::Q8 => quantize_kv8(x, slot),
+                Fmt::Q4 => quantize_kv(x, slot),
             }
         }
     }
 
     /// Keep only the first `n` positions (n <= len).
     pub fn truncate(&mut self, n: usize) {
-        let tb = self.tok_bytes();
+        let (kb, vb) = self.tok_bytes();
         let sl = self.shared_len();
         if n < sl + self.saved {
             // the snapshot holds positions past the new end: the next spill rewrites it
@@ -476,15 +588,18 @@ impl KvCache {
             let rem = n - keep * BLOCK;
             let blk = self.shared[keep].clone();
             for l in 0..self.layers {
-                self.k[l] = Pages::from_bytes(&blk.k[l][..rem * tb], tb);
-                self.v[l] = Pages::from_bytes(&blk.v[l][..rem * tb], tb);
+                self.k[l] = Pages::from_bytes(&blk.k[l][..rem * kb], kb);
+                self.v[l] = Pages::from_bytes(&blk.v[l][..rem * vb], vb);
             }
             self.shared.truncate(keep);
             self.shared_hashes.truncate(keep);
         } else {
-            for s in self.k.iter_mut().chain(self.v.iter_mut()) {
-                s.truncate((n - sl) * tb, tb);
-            }
+            self.k
+                .iter_mut()
+                .for_each(|s| s.truncate((n - sl) * kb, kb));
+            self.v
+                .iter_mut()
+                .for_each(|s| s.truncate((n - sl) * vb, vb));
         }
         self.len = n;
     }
@@ -525,6 +640,47 @@ impl KvCache {
         });
     }
 
+    /// Head `h` of consecutive tokens: query `i` (`head_dim` long) sees the first `n0 + i`
+    /// positions of `layer`. At most [`RUN`] queries.
+    pub(crate) fn attend_run(
+        &self,
+        layer: usize,
+        q: &[f32],
+        h: usize,
+        heads: usize,
+        n0: usize,
+        out: &mut [f32],
+    ) {
+        let hd = self.head_dim;
+        // for fewer queries of a packed cache, `attend_head` on the packed form is faster
+        let min_q = if self.mode == KvMode::F32 { 1 } else { 4 };
+        #[cfg(target_arch = "x86_64")]
+        if q.len() >= min_q * hd && crate::quant::has_avx2() {
+            let (kb, vb) = self.tok_bytes();
+            let kvh = self.kv_dim / hd;
+            let (hk, hv) = (kb / kvh, vb / kvh);
+            let (ak, av) = (h / (heads / kvh) * hk, h / (heads / kvh) * hv);
+            let last: Vec<usize> = (0..q.len() / hd).map(|i| n0 + i).collect();
+            let wide = crate::panel::isa() == Some(crate::panel::Isa::Avx512Vnni);
+            // SAFETY: `has_avx2` and `isa` checked the CPU features.
+            unsafe {
+                crate::attn::attend(
+                    wide,
+                    q,
+                    &last,
+                    hd,
+                    (self.mode.k(), |t| &self.k_at(layer, t, kb)[ak..ak + hk]),
+                    (self.mode.v(), |t| &self.v_at(layer, t, vb)[av..av + hv]),
+                    out,
+                )
+            };
+            return;
+        }
+        for (i, (q, o)) in q.chunks(hd).zip(out.chunks_mut(hd)).enumerate() {
+            self.attend_head(layer, q, h, heads, n0 + i, o);
+        }
+    }
+
     /// One head of [`KvCache::attend`]: query `qh` and output `o` are `head_dim` long.
     pub(crate) fn attend_head(
         &self,
@@ -538,29 +694,34 @@ impl KvCache {
         let hd = self.head_dim;
         let kvh = self.kv_dim / hd;
         let rep = heads / kvh;
-        let tb = self.tok_bytes();
+        let (kb, vb) = self.tok_bytes();
         let scale = 1.0 / (hd as f32).sqrt();
-        let mode = self.mode;
+        let (kf, vf) = (self.mode.k(), self.mode.v());
         #[cfg(target_arch = "x86_64")]
-        if mode == KvMode::Q4 && crate::quant::has_avx2() {
-            let at = h / rep * (hd / KG) * KQ_GROUP;
-            let part = at..at + hd / KG * KQ_GROUP;
-            let k = |t: usize| &self.k_at(layer, t, tb)[part.clone()];
-            let v = |t: usize| &self.v_at(layer, t, tb)[part.clone()];
+        if vf == Fmt::Q4 && crate::quant::has_avx2() {
+            let part = |f: Fmt| {
+                let hb = hd / KG * f.group();
+                h / rep * hb..(h / rep + 1) * hb
+            };
+            let (pk, pv) = (part(kf), part(vf));
+            let k = |t: usize| &self.k_at(layer, t, kb)[pk.clone()];
+            let v = |t: usize| &self.v_at(layer, t, vb)[pv.clone()];
             // SAFETY: CPU features checked; `k` and `v` return one packed head of `hd` values.
-            unsafe { avx2::attend_q4(qh, n, scale, k, v, o) };
+            unsafe {
+                if kf == Fmt::Q8 {
+                    avx2::attend_packed::<true>(qh, n, scale, k, v, o)
+                } else {
+                    avx2::attend_packed::<false>(qh, n, scale, k, v, o)
+                }
+            };
             return;
         }
         {
             let kh = h / rep;
             let mut scores = [0.0f32; ATTENTION_TILE];
             let gpb = hd / KG;
-            // Keep the fast packed Q4 dot product and share its query sums across tiles.
-            let qsum: Vec<f32> = if mode == KvMode::Q4 {
-                qh.chunks_exact(KG).map(|g| g.iter().sum()).collect()
-            } else {
-                Vec::new()
-            };
+            // The packed dot products share their query sums across tiles.
+            let qsum: Vec<f32> = qh.chunks_exact(KG).map(|g| g.iter().sum()).collect();
             let mut peak = f32::NEG_INFINITY;
             let mut sum = 0.0f32;
             o.fill(0.0);
@@ -568,16 +729,30 @@ impl KvCache {
             for start in (0..n).step_by(ATTENTION_TILE) {
                 let tile = &mut scores[..(n - start).min(ATTENTION_TILE)];
                 for (i, score) in tile.iter_mut().enumerate() {
-                    let ks = self.k_at(layer, start + i, tb);
-                    let dot = match mode {
-                        KvMode::F32 => {
+                    let ks = self.k_at(layer, start + i, kb);
+                    let dot = match kf {
+                        Fmt::F32 => {
                             let base = kh * hd * 4;
                             qh.iter()
                                 .zip(ks[base..base + hd * 4].chunks_exact(4))
                                 .map(|(&q, k)| q * f32::from_le_bytes(k.try_into().unwrap()))
                                 .sum::<f32>()
                         }
-                        KvMode::Q4 => {
+                        Fmt::Q8 => {
+                            let ks = &ks[kh * gpb * KQ8_GROUP..];
+                            let groups = ks.chunks_exact(KQ8_GROUP).zip(qh.chunks_exact(KG));
+                            groups
+                                .zip(&qsum)
+                                .map(|((o, qq), qs)| {
+                                    let gs = f16::from_le_bytes([o[0], o[1]]).to_f32();
+                                    let gm = f16::from_le_bytes([o[2], o[3]]).to_f32();
+                                    let d: f32 =
+                                        o[4..].iter().zip(qq).map(|(&c, q)| c as f32 * q).sum();
+                                    gm * qs + gs * d
+                                })
+                                .sum::<f32>()
+                        }
+                        Fmt::Q4 => {
                             let base = kh * gpb * KQ_GROUP;
                             let mut dot = 0.0f32;
                             for (g, &qs) in qsum.iter().enumerate() {
@@ -617,9 +792,9 @@ impl KvCache {
                 o.iter_mut().for_each(|value| *value *= old_fraction);
                 for (i, &score) in tile.iter().enumerate() {
                     let weight = score * inverse;
-                    let vs = self.v_at(layer, start + i, tb);
-                    match mode {
-                        KvMode::F32 => {
+                    let vs = self.v_at(layer, start + i, vb);
+                    match vf {
+                        Fmt::F32 => {
                             let base = kh * hd * 4;
                             for (out, value) in
                                 o.iter_mut().zip(vs[base..base + hd * 4].chunks_exact(4))
@@ -627,7 +802,8 @@ impl KvCache {
                                 *out += weight * f32::from_le_bytes(value.try_into().unwrap());
                             }
                         }
-                        KvMode::Q4 => {
+                        Fmt::Q8 => unreachable!("no mode has 8-bit values"),
+                        Fmt::Q4 => {
                             // weight * (min + code * scale) = weight*min + (weight*scale) * code,
                             // straight from the codes: no dequantized copy per position
                             let base = kh * gpb * KQ_GROUP;
@@ -700,14 +876,15 @@ impl KvCache {
 
     /// Write one segment holding private positions `from..` to `file`.
     fn write_segment(&self, file: std::fs::File, from: usize) -> Result<(usize, std::fs::File)> {
-        let tb = self.tok_bytes();
+        let (kb, vb) = self.tok_bytes();
         let private = self.len - self.shared_len();
         let mut f = std::io::BufWriter::new(file);
         for x in [self.shared_len(), from, private - from] {
             f.write_all(&(x as u64).to_le_bytes())?;
         }
         let mut n = 0;
-        for s in self.k.iter().chain(self.v.iter()) {
+        let k = self.k.iter().map(|s| (s, kb));
+        for (s, tb) in k.chain(self.v.iter().map(|s| (s, vb))) {
             for t in from..private {
                 f.write_all(s.at(t, tb))?;
             }
@@ -724,7 +901,7 @@ impl KvCache {
             .with_context(|| format!("open KV snapshot {}", path.display()))?;
         let mut left = file.metadata()?.len() as u128;
         let mut f = std::io::BufReader::new(file);
-        let (tb, sl) = (self.tok_bytes(), self.shared_len());
+        let ((kb, vb), sl) = (self.tok_bytes(), self.shared_len());
         let bad = || anyhow::anyhow!("KV snapshot {} does not match this cache", path.display());
         let mut k = vec![Pages::default(); self.layers];
         let mut v = vec![Pages::default(); self.layers];
@@ -740,10 +917,11 @@ impl KvCache {
             let [shared, start, count] = h;
             // check every size against the file before allocating, so a damaged or swapped file
             // can't ask for more memory than it holds
-            let seg = (count as u128) * (tb as u128) * (2 * self.layers) as u128;
+            let seg = (count as u128) * ((kb + vb) as u128) * self.layers as u128;
             anyhow::ensure!(shared == sl && start == private && seg <= left, bad());
             left -= seg;
-            for p in k.iter_mut().chain(v.iter_mut()) {
+            let ks = k.iter_mut().map(|p| (p, kb));
+            for (p, tb) in ks.chain(v.iter_mut().map(|p| (p, vb))) {
                 for _ in 0..count {
                     f.read_exact(p.push(tb))?;
                 }
@@ -916,7 +1094,7 @@ impl PrefixPool {
         if kv.mode != self.mode {
             return;
         }
-        let tb = kv.tok_bytes();
+        let (kb, vb) = kv.tok_bytes();
         while kv.len - kv.shared_len() >= BLOCK && tokens.len() >= kv.shared_len() + BLOCK {
             let start = kv.shared_len();
             let parent = kv.shared_hashes.last().copied().unwrap_or(0);
@@ -928,17 +1106,16 @@ impl PrefixPool {
                 Some((b, used)) if b.parent == parent && b.toks == toks => {
                     *used = clock;
                     // identical block already shared: free this session's copy
-                    for x in kv.k.iter_mut().chain(kv.v.iter_mut()) {
-                        x.pop_front(tb);
-                    }
+                    kv.k.iter_mut().for_each(|x| drop(x.pop_front(kb)));
+                    kv.v.iter_mut().for_each(|x| drop(x.pop_front(vb)));
                     b.clone()
                 }
                 // a different block under the same hash: keep this session's KV private
                 Some(_) => break,
                 None => {
                     let b = Arc::new(KvBlock {
-                        k: kv.k.iter_mut().map(|x| x.pop_front(tb)).collect(),
-                        v: kv.v.iter_mut().map(|x| x.pop_front(tb)).collect(),
+                        k: kv.k.iter_mut().map(|x| x.pop_front(kb)).collect(),
+                        v: kv.v.iter_mut().map(|x| x.pop_front(vb)).collect(),
                         parent,
                         toks: toks.to_vec(),
                     });
@@ -1028,7 +1205,7 @@ mod tests {
         let n = ATTENTION_TILE * 2 + 13;
         let head_dim = KG;
         let heads = 4;
-        for mode in [KvMode::F32, KvMode::Q4] {
+        for mode in [KvMode::F32, KvMode::Q4, KvMode::K8V4] {
             let mut cache = KvCache::new(mode, 1, 2 * head_dim, head_dim);
             for t in 0..n {
                 let tile_peak = if t / ATTENTION_TILE == 1 { 0.18 } else { 0.0 };
@@ -1052,32 +1229,33 @@ mod tests {
             let mut got = vec![0.0; q.len()];
             cache.attend(0, &q, heads, n, &mut got);
 
-            let unpack = |bytes: &[u8]| {
+            let unpack = |fmt: Fmt, bytes: &[u8]| {
                 let mut result = vec![0.0; 2 * head_dim];
-                match mode {
-                    KvMode::F32 => {
+                match fmt {
+                    Fmt::F32 => {
                         for (o, b) in result.iter_mut().zip(bytes.chunks_exact(4)) {
                             *o = f32::from_le_bytes(b.try_into().unwrap());
                         }
                     }
-                    KvMode::Q4 => dequant_kv(bytes, &mut result),
+                    Fmt::Q8 => dequant_kv8(bytes, &mut result),
+                    Fmt::Q4 => dequant_kv(bytes, &mut result),
                 }
                 result
             };
-            let tb = cache.tok_bytes();
+            let (kb, vb) = cache.tok_bytes();
             for h in 0..heads {
                 let start = (h / 2) * head_dim;
                 let mut logits = Vec::new();
                 let mut values = Vec::new();
                 for t in 0..n {
-                    let k = unpack(cache.k_at(0, t, tb));
+                    let k = unpack(mode.k(), cache.k_at(0, t, kb));
                     let score: f64 = q[h * head_dim..(h + 1) * head_dim]
                         .iter()
                         .zip(&k[start..start + head_dim])
                         .map(|(&q, &k)| f64::from(q) * f64::from(k))
                         .sum();
                     logits.push(score / (head_dim as f64).sqrt());
-                    values.push(unpack(cache.v_at(0, t, tb)));
+                    values.push(unpack(mode.v(), cache.v_at(0, t, vb)));
                 }
                 let peak = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let weights: Vec<f64> = logits.iter().map(|s| (s - peak).exp()).collect();
@@ -1092,6 +1270,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_run_of_queries_matches_one_query_at_a_time() {
+        // runs that start and end inside, at the edge of and across tiles, and both row counts
+        // of the kernels (whole blocks of 6 or 8 rows, and what is left)
+        let (kvd, hd, heads) = (64, 32, 4);
+        for mode in [KvMode::F32, KvMode::Q4, KvMode::K8V4] {
+            let mut c = cache_with(mode, 1, 2 * ATTENTION_TILE + 40, 7);
+            let toks: Vec<u32> = (0..c.len as u32).collect();
+            let shared = 3 * BLOCK + 5;
+            PrefixPool::new(mode, 64).publish(&mut c, &toks[..shared]);
+            assert_eq!((c.kv_dim, c.shared_len()), (kvd, 3 * BLOCK));
+            for (n0, run) in [
+                (1, RUN),
+                (ATTENTION_TILE - 3, 23),
+                (2 * ATTENTION_TILE, 6),
+                (9, 1),
+            ] {
+                let q: Vec<f32> = (0..run * hd)
+                    .map(|i| ((i * 31 % 101) as f32 - 50.0) / 20.0)
+                    .collect();
+                for h in 0..heads {
+                    let (mut got, mut want) = (vec![0f32; q.len()], vec![0f32; q.len()]);
+                    c.attend_run(0, &q, h, heads, n0, &mut got);
+                    for (i, (q, o)) in q.chunks(hd).zip(want.chunks_mut(hd)).enumerate() {
+                        c.attend_head(0, q, h, heads, n0 + i, o);
+                    }
+                    for (g, w) in got.iter().zip(&want) {
+                        assert!((g - w).abs() < 2e-5, "{mode:?} n0 {n0} run {run}: {g} {w}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_few_large_key_dimensions_do_not_drown_the_rest() {
+        // the shape QK-norm models give their keys: one dimension of a group 40 times the others
+        let x: Vec<f32> = (0..KG)
+            .map(|i| {
+                if i == 5 {
+                    80.0
+                } else {
+                    (i as f32 - 16.0) / 8.0
+                }
+            })
+            .collect();
+        let worst = |y: &[f32]| {
+            x.iter()
+                .zip(y)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max)
+        };
+        let (mut p, mut y) = (vec![0u8; KQ8_GROUP], vec![0f32; KG]);
+        quantize_kv8(&x, &mut p);
+        dequant_kv8(&p, &mut y);
+        assert!(worst(&y) < 0.17, "{}", worst(&y));
+        let mut p = vec![0u8; KQ_GROUP];
+        quantize_kv(&x, &mut p);
+        dequant_kv(&p, &mut y);
+        assert!(worst(&y) > 1.0);
     }
 
     #[test]
@@ -1195,9 +1435,13 @@ mod tests {
         assert_eq!(KvMode::parse("q8"), None);
         let f = KvCache::new(KvMode::F32, 3, 128, 64);
         let q = KvCache::new(KvMode::Q4, 3, 128, 64);
-        assert_eq!(f.tok_bytes(), 512);
+        assert_eq!(f.tok_bytes(), (512, 512));
         // 4 groups of 32 values, each 16 bytes of codes + f16 scale + f16 min
-        assert_eq!(q.tok_bytes(), 4 * 20);
+        assert_eq!(q.tok_bytes(), (4 * 20, 4 * 20));
+        // keys: 32 bytes of codes
+        let m = KvCache::new(KvMode::K8V4, 3, 128, 64);
+        assert_eq!(m.tok_bytes(), (4 * 36, 4 * 20));
+        assert_eq!(m.bytes_per_token(), 3 * (144 + 80));
         assert_eq!(q.bytes_per_token(), 2 * 3 * 80);
     }
 
@@ -1213,6 +1457,10 @@ mod tests {
         quantize_kv(&x, &mut a);
         quantize_kv_scalar(&x, &mut b);
         assert_eq!(a, b);
+        let (mut a, mut b) = (vec![0u8; 40 * KQ8_GROUP], vec![0u8; 40 * KQ8_GROUP]);
+        quantize_kv8(&x, &mut a);
+        quantize_kv8_body(&x, &mut b);
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -1227,7 +1475,7 @@ mod tests {
 
     #[test]
     fn spill_and_restore_round_trip() {
-        for mode in [KvMode::F32, KvMode::Q4] {
+        for mode in [KvMode::F32, KvMode::Q4, KvMode::K8V4] {
             let mut c = cache_with(mode, 2, 21, 5);
             let want = attend_all(&c, 21);
             let path = std::env::temp_dir()
@@ -1258,7 +1506,7 @@ mod tests {
         c.len = 0;
         c.restore(&path).unwrap();
         // grow by 9 positions copied from `full`
-        let tb = c.tok_bytes();
+        let (tb, _) = c.tok_bytes();
         let f32s = |b: &[u8]| -> Vec<f32> {
             b.chunks_exact(4)
                 .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
@@ -1298,8 +1546,8 @@ mod tests {
 
     #[test]
     fn truncate_matches_a_shorter_cache() {
-        let mut long = cache_with(KvMode::Q4, 2, 30, 9);
-        let short = cache_with(KvMode::Q4, 2, 12, 9);
+        let mut long = cache_with(KvMode::K8V4, 2, 30, 9);
+        let short = cache_with(KvMode::K8V4, 2, 12, 9);
         long.truncate(12);
         assert_eq!(long.len, 12);
         assert_eq!(attend_all(&long, 12), attend_all(&short, 12));

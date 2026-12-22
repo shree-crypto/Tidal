@@ -190,7 +190,7 @@ flowchart LR
         B[2-bit base planes<br/>every expert]
         C[Refinement cache<br/>LRU]
         D[Dense weights<br/>attention, embeddings]
-        K[KV cache, 4-bit<br/>shared prompt blocks]
+        K[KV cache, 8-bit keys, 4-bit values<br/>shared prompt blocks]
     end
     S[(SSD<br/>2-bit refinement planes)]
     R[Router, layer L] --> P{Top experts<br/>refined in cache?}

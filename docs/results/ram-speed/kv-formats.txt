@@ -1,0 +1,16 @@
+# tidal ppl --mode full --ctx 512 --prefix 256 --max-tokens 1024 --kv FORMAT, 4 threads: perplexity (tok/s) on two WikiText-2 excerpts
+marco-nano-8b q4    246.407 (42.6)  232.598 (42.1)
+marco-nano-8b k8v4   11.9703 (43.8)  13.6074 (43.7)
+marco-nano-8b f32    11.8498 (27.1)  13.5562 (27.2)
+huihui-moe-0.8b q4   411.358 (51.3)  524.143 (48.0)
+huihui-moe-0.8b k8v4  22.1221 (50.5)  30.1412 (49.5)
+huihui-moe-0.8b f32   22.0832 (31.1)  29.6112 (31.9)
+olmoe-2bit q4         10.1272 (41.1)   9.94632 (42.6)
+olmoe-2bit k8v4       10.0279 (41.5)   9.76683 (45.0)
+olmoe-2bit f32         9.98293 (34.5)   9.73230 (34.8)
+# long prompts, marco-nano-8b: prompt tok/s and first 16 written, one session
+tidal-new 256: 251.5 39.5 ; 4096: 170.9 19.4
+llama.cpp 256: 161.2 ; 4096: 100.3 ; writes 32.0
+tidal-new 256: 351.3 62.1 ; 4096: 184.7 17.4
+llama.cpp 256: 159.8 ; 4096: 99.0 ; writes 31.9
+tidal-before 256: 222.4 46.3 ; 4096: 58.6 19.2
