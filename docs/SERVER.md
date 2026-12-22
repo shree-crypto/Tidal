@@ -158,6 +158,13 @@ agent that loses its connection and retries gets the same reply, with the same t
 and runs each tool once. The same key on a different request gets `422`. Error replies are not
 recorded, so a retry after one runs again. Replies are kept for 10 minutes, at most 1,024.
 
+## Measured
+
+On a small trained Mixtral (TinyMixtral-4x248M) on a 4-vCPU VM: one request 37–39 tok/s, four at
+once 76–82 tok/s in all, and an agent's second turn of 564 tokens in 1.4–1.5 s with its session
+against 6.3 s without. See [RESULTS.md](RESULTS.md#server-december-22);
+`tools/bench/serve_bench.py` measures your own machine.
+
 ## Limits
 
 - One request per connection (every reply closes it); request bodies need `Content-Length`.

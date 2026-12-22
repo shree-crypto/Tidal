@@ -406,6 +406,26 @@ interleaved runs ([examples/attnbench.rs](../crates/tidal-core/examples/attnbenc
 
 Peak attention scratch per call fell from 514 KiB to under 2 KiB with PR #13; this keeps it.
 
+## Server (December 22)
+
+`tidal serve` on Isotonic/TinyMixtral-4x248M-MoE (a small trained Mixtral: 12 layers, 4 experts,
+`--dense bf16` pack), this VM (4 vCPU Xeon 2.1 GHz), `--slots 4 --threads 4`, default Tidal mode,
+greedy, fixed lengths (`ignore_eos`). Script: `tools/bench/serve_bench.py`. Two runs; raw:
+[results/serve_tinymixtral_run1.json](results/serve_tinymixtral_run1.json),
+[results/serve_tinymixtral_run2.json](results/serve_tinymixtral_run2.json).
+
+| | Run 1 | Run 2 |
+|---|---:|---:|
+| One streamed request, 128 tokens | 38.8 tok/s, first token 0.13 s | 37.1 tok/s, 0.14 s |
+| Four at once, 128 tokens each (batched decode) | 76.4 tok/s in all | 82.1 tok/s |
+| Agent's 2nd turn (564-token prompt), with its session | 1.52 s, 515 tokens reused | 1.42 s, 515 |
+| The same turn without a session | 6.37 s | 6.30 s |
+
+Four requests together give about twice one request's throughput. Their first tokens come at
+0.5 s because the four prefills run one after another before batched decoding starts. Resuming the
+parked session reads its KV back from SSD and prefills only the 49 new tokens; the reply is the
+same as the cold run's in both runs.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
