@@ -20,6 +20,7 @@
 //! - [`dio`], [`store`]: unbuffered SSD reads and the refinement-plane cache ([`store::ExpertStore`]).
 //! - [`kv`]: the f32 or 4-bit KV cache and shared prompt-prefix blocks.
 //! - [`profile`]: per-expert base tables and error scores (`profile.bin`, from PagedMoE).
+//! - [`bundles`]: channel bundles, partial refinement of an expert along its channels.
 //! - [`model`]: the forward pass and the per-token refinement policy ([`model::Model`]).
 //! - [`sched`]: several agents on one model, with KV spill and memory lending on pause.
 //! - [`stage`]: one model split into layer-range stages in separate processes or machines,
@@ -30,6 +31,7 @@
 //! Typical use, as in the `tidal` command: [`pack::pack_with`] once, then [`model::Model::load`],
 //! [`model::Model::new_session`] and [`model::Model::forward`] for each step.
 
+pub mod bundles;
 pub mod config;
 pub mod dio;
 #[cfg(any(feature = "gpu-any", feature = "npu"))]

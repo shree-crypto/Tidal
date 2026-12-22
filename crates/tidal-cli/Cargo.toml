@@ -28,6 +28,7 @@ minijinja-contrib = { version = "3", features = ["pycompat"] }
 
 [dev-dependencies]
 half.workspace = true
+memmap2.workspace = true
 safetensors.workspace = true
 
 [features]

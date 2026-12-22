@@ -126,6 +126,40 @@ pub struct RunOpts {
     /// Step size of the price update, as a share of the mean candidate value per unit of
     /// relative overspend.
     pub rate_eta: f32,
+    /// Research hook called at every MoE layer (see [`MoeHook`]). `None` in normal runs.
+    pub hook: Option<Hook>,
+    /// Channel bundles (Tidal mode, bundle packs only): extend a missing or partial refinement
+    /// by this many bundles per read, and run experts on whatever prefix has arrived. 0: read
+    /// whole records, as before.
+    pub bundle_reads: usize,
+}
+
+/// Research hook into the MoE block, for experiments that need the router's choices or want to
+/// run a layer's experts their own way (fixed routing, alternative refinement policies, traces).
+/// The `channel_bundles` example uses it; the engine never sets one.
+pub trait MoeHook: Send + Sync {
+    /// Called at the start of layer `l`'s MoE block with its input `x` (`[n, hidden]`) and the
+    /// router's choices, which the hook may replace. Return `Some(out)` to supply the layer's
+    /// output (`[n, hidden]`) instead of the engine's expert pass, or `None` to let it run.
+    fn layer(
+        &self,
+        model: &Model,
+        l: usize,
+        x: &[f32],
+        n: usize,
+        decode: bool,
+        routes: &mut Vec<Vec<(usize, f32)>>,
+    ) -> Option<Vec<f32>>;
+}
+
+/// A shared [`MoeHook`] in [`RunOpts`].
+#[derive(Clone)]
+pub struct Hook(pub Arc<dyn MoeHook>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 impl Default for RunOpts {
@@ -147,6 +181,8 @@ impl Default for RunOpts {
             prefill_tail: 0,
             rate_reservoir: 0.0,
             rate_eta: 0.2,
+            hook: None,
+            bundle_reads: 0,
         }
     }
 }
@@ -176,6 +212,10 @@ pub struct ModelStats {
     pub forecast_issued: AtomicU64,
     /// Per layer: decode candidate uses, and those that ran refined.
     pub layer_cand: parking_lot::Mutex<Vec<(u64, u64)>>,
+    /// Candidate uses that ran with part of their refinement (some channel bundles).
+    pub cand_partial: AtomicU64,
+    /// Refined bundles over candidate uses (complete records count every bundle).
+    pub cand_bundles: AtomicU64,
 }
 
 impl ModelStats {
@@ -192,6 +232,8 @@ impl ModelStats {
             &self.lookahead_issued,
             &self.hot_issued,
             &self.forecast_issued,
+            &self.cand_partial,
+            &self.cand_bundles,
         ] {
             a.store(0, Relaxed);
         }
@@ -251,8 +293,12 @@ struct PassCtx {
 /// token's chosen experts, 0 = highest weight).
 type ExpertUse = (usize, f32, usize);
 
-/// An expert to run in a layer, its uses, and its low plane if it is in RAM.
-type Planned = (usize, Vec<ExpertUse>, Option<Arc<AlignedBuf>>);
+/// Refinement planes an expert runs with, and how many channel bundles they cover (all of them
+/// for a complete record).
+type Planes = (Arc<AlignedBuf>, usize);
+
+/// An expert to run in a layer, its uses, and its refinement planes if they are in RAM.
+type Planned = (usize, Vec<ExpertUse>, Option<Planes>);
 
 /// Where a dense tensor sits in [`Model::dense`].
 #[derive(Clone, Copy)]
@@ -888,7 +934,8 @@ impl Model {
     }
 
     /// Router: returns per token the chosen (expert, weight) pairs sorted by weight, descending.
-    fn route(&self, l: usize, x: &[f32], n: usize) -> Vec<Vec<(usize, f32)>> {
+    /// The router of layer `l` on `x` (`[n, hidden]`): each token's top-k (expert, gate weight).
+    pub fn route(&self, l: usize, x: &[f32], n: usize) -> Vec<Vec<(usize, f32)>> {
         let cfg = &self.cfg;
         let logits = self.linear(&format!("l{l}.router"), x, n);
         (0..n)
@@ -933,7 +980,12 @@ impl Model {
         pc: &mut PassCtx,
     ) -> Vec<f32> {
         let cfg = &self.cfg;
-        let routes = self.route(l, x, n);
+        let mut routes = self.route(l, x, n);
+        if let Some(h) = &opts.hook {
+            if let Some(y) = h.0.layer(self, l, x, n, decode, &mut routes) {
+                return y;
+            }
+        }
         // routes are sorted by gate weight; the frequency policy votes only for the top few
         let vote = self.store.vote_top();
         self.store
@@ -945,6 +997,35 @@ impl Model {
             }
         }
         let rec = self.store.low_rec;
+        let nb = self.store.nb;
+        // channel bundles: reads extend a refinement by `k` bundles, partial prefixes run
+        let k = if self.store.bundles.is_some() && opts.decode == Precision::Tidal {
+            opts.bundle_reads
+        } else {
+            0
+        };
+        #[cfg(feature = "gpu-any")]
+        let k = if self.gpu.is_some() { 0 } else { k };
+        let step = if k > 0 {
+            k.min(nb) * self.store.unit
+        } else {
+            rec
+        };
+        // queue a read for (layer, expert) charged to bucket `b`; returns true if one was queued
+        let queue = |l: usize, e: usize, b: usize, budget: &mut [usize]| -> bool {
+            if budget[b] < step {
+                return false;
+            }
+            let got = if k > 0 {
+                self.store.request_bundles(l, e, k)
+            } else if self.store.request(l, e) {
+                rec
+            } else {
+                0
+            };
+            budget[b] = budget[b].saturating_sub(got);
+            got > 0
+        };
 
         // candidate order: by gate, or by gate^2 * error score (PagedMoE's pre-I/O allocator)
         let by_profile = opts.refine_rank == RefineRank::Profile;
@@ -972,12 +1053,10 @@ impl Model {
             for (t, p) in pred.iter().enumerate() {
                 let b = pc.bucket[t];
                 for &(e, w) in order(l + 1, p).iter().take(opts.refine_top) {
-                    if pc.budget[b] >= rec
-                        && value(l + 1, e, w) >= pc.price
+                    if value(l + 1, e, w) >= pc.price
                         && self.store.state(l + 1, e) == 0
-                        && self.store.request(l + 1, e)
+                        && queue(l + 1, e, b, &mut pc.budget)
                     {
-                        pc.budget[b] -= rec;
                         self.stats.issued.fetch_add(1, Relaxed);
                         self.stats.lookahead_issued.fetch_add(1, Relaxed);
                     }
@@ -1019,9 +1098,14 @@ impl Model {
                         .fold(0.0, f64::max);
                     pc.vsum += v;
                     pc.vcnt += 1;
-                    match self.store.try_low(l, e) {
-                        Some(b) => Some(b),
-                        None => {
+                    let have = if k > 0 {
+                        self.store.try_low_partial(l, e)
+                    } else {
+                        self.store.try_low(l, e).map(|b| (b, nb))
+                    };
+                    match have {
+                        Some(b) if b.1 == nb => Some(b),
+                        have => {
                             // charge the candidate token's bucket with the most budget left, so
                             // a waited-on agent's share pays for experts it shares with others
                             let b = uses
@@ -1030,17 +1114,19 @@ impl Model {
                                 .map(|u| pc.bucket[u.0])
                                 .max_by_key(|&b| pc.budget[b]);
                             if let Some(b) = b {
-                                if pc.budget[b] >= rec && v >= pc.price && self.store.request(l, e)
-                                {
-                                    pc.budget[b] -= rec;
+                                if v >= pc.price && queue(l, e, b, &mut pc.budget) {
                                     self.stats.issued.fetch_add(1, Relaxed);
                                 }
                             }
-                            None
+                            have
                         }
                     }
                 } else if opts.use_resident {
-                    self.store.try_low(l, e)
+                    if k > 0 {
+                        self.store.try_low_partial(l, e)
+                    } else {
+                        self.store.try_low(l, e).map(|b| (b, nb))
+                    }
                 } else {
                     None
                 }
@@ -1048,10 +1134,12 @@ impl Model {
                 None
             };
             if decode && !blocking {
-                let k = uses.len() as u64;
-                self.stats.all_uses.fetch_add(k, Relaxed);
-                if low.is_some() {
-                    self.stats.all_refined.fetch_add(k, Relaxed);
+                let nu = uses.len() as u64;
+                let got = low.as_ref().map_or(0, |b| b.1);
+                let full = got == nb;
+                self.stats.all_uses.fetch_add(nu, Relaxed);
+                if full {
+                    self.stats.all_refined.fetch_add(nu, Relaxed);
                 }
                 let c = uses.iter().filter(|u| u.2 < opts.refine_top).count() as u64;
                 if c > 0 {
@@ -1065,13 +1153,16 @@ impl Model {
                     }
                 }
                 self.stats.cand_uses.fetch_add(c, Relaxed);
-                if low.is_some() {
+                self.stats.cand_bundles.fetch_add(c * got as u64, Relaxed);
+                if full {
                     self.stats.cand_refined.fetch_add(c, Relaxed);
+                } else if got > 0 {
+                    self.stats.cand_partial.fetch_add(c, Relaxed);
                 }
                 for u in uses.iter().filter(|u| u.2 < opts.refine_top) {
                     let cs = &mut pc.cand[pc.sess[u.0]];
                     cs.0 += 1;
-                    if low.is_some() {
+                    if full {
                         cs.1 += 1;
                     }
                 }
@@ -1133,15 +1224,17 @@ impl Model {
             .collect();
         if blocking {
             for &i in &missing {
-                plan[i].2 = self.store.fetch_blocking(l, plan[i].0);
+                let low = self.store.fetch_blocking(l, plan[i].0);
+                plan[i].2 = low.map(|b| (b, self.store.nb));
             }
         }
         let load = |&i: &usize| match &plan[i].2 {
-            Some(low) => {
+            // complete planes only; a prefix of channel bundles stays on the CPU
+            Some((low, k)) if *k == self.store.nb => {
                 let (base, low) = self.expert_rows(l, plan[i].0, Some(low.clone()));
                 npu.load(l, plan[i].0, &base, low.as_deref())
             }
-            None => Ok(()),
+            _ => Ok(()),
         };
         let loaded = missing.par_iter().map(load).collect::<Result<()>>();
         let (plan, stay): (Vec<_>, _) = plan.into_iter().partition(|p| npu.has(l, p.0));
@@ -1197,16 +1290,17 @@ impl Model {
         opts: &RunOpts,
         pc: &mut PassCtx,
     ) -> Vec<f32> {
-        let h = self.cfg.hidden;
+        let (h, nb) = (self.cfg.hidden, self.store.nb);
         // decode counters for blocking modes, once the planes are known
         let count_blocking = |uses: &[ExpertUse], refined: bool| {
             if decode && blocking {
-                let k = uses.len() as u64;
-                self.stats.all_uses.fetch_add(k, Relaxed);
-                self.stats.cand_uses.fetch_add(k, Relaxed);
+                let nu = uses.len() as u64;
+                self.stats.all_uses.fetch_add(nu, Relaxed);
+                self.stats.cand_uses.fetch_add(nu, Relaxed);
                 if refined {
-                    self.stats.all_refined.fetch_add(k, Relaxed);
-                    self.stats.cand_refined.fetch_add(k, Relaxed);
+                    self.stats.all_refined.fetch_add(nu, Relaxed);
+                    self.stats.cand_refined.fetch_add(nu, Relaxed);
+                    self.stats.cand_bundles.fetch_add(nu * nb as u64, Relaxed);
                 }
             }
         };
@@ -1226,7 +1320,7 @@ impl Model {
             // plane first (no pipelining here)
             if blocking {
                 for p in plan.iter_mut().filter(|p| p.2.is_none()) {
-                    p.2 = self.store.fetch_blocking(l, p.0);
+                    p.2 = self.store.fetch_blocking(l, p.0).map(|b| (b, nb));
                     count_blocking(&p.1, p.2.is_some());
                 }
             }
@@ -1254,7 +1348,7 @@ impl Model {
                             expert: *e,
                             tokens: uses.len(),
                             base: self.store.base(l, *e),
-                            low: low.as_ref().map(|b| b.as_slice()),
+                            low: low.as_ref().map(|b| b.0.as_slice()),
                         })
                         .collect();
                     let mut xs = Vec::with_capacity(acc * h);
@@ -1268,7 +1362,7 @@ impl Model {
                 let cpu: Vec<_> = cpu_part
                     .into_par_iter()
                     .map(|(e, uses, low)| {
-                        let y = self.expert_cpu(l, e, &uses, low.as_deref(), x);
+                        let y = self.expert_cpu(l, e, &uses, low.as_ref().map(|b| (&*b.0, b.1)), x);
                         (uses, y)
                     })
                     .collect();
@@ -1292,7 +1386,9 @@ impl Model {
                     });
                     let ys: Vec<_> = gpu_part
                         .par_iter()
-                        .map(|(e, uses, low)| self.expert_cpu(l, *e, uses, low.as_deref(), x))
+                        .map(|(e, uses, low)| {
+                            self.expert_cpu(l, *e, uses, low.as_ref().map(|b| (&*b.0, b.1)), x)
+                        })
                         .collect();
                     for ((_, uses, _), y) in gpu_part.iter().zip(&ys) {
                         add(&mut out, uses, y);
@@ -1309,6 +1405,11 @@ impl Model {
             };
             let wait = Duration::from_micros(if decode { opts.wait_us } else { 0 });
             let blocking = blocking.then_some(&count_blocking as &dyn Fn(&[ExpertUse], bool));
+            // packs with channel bundles never use panels, so every record here is complete
+            let plan = plan
+                .into_iter()
+                .map(|(e, u, low)| (e, u, low.map(|p| p.0)))
+                .collect();
             for uses in self.experts_panel(l, plan, x, n, blocking, (&late, wait), &mut out) {
                 // refined after all: the planes came while the layer's other experts ran
                 if decode {
@@ -1328,11 +1429,11 @@ impl Model {
                     None if blocking => {
                         let b = self.store.fetch_blocking(l, e);
                         count_blocking(&uses, b.is_some());
-                        b
+                        b.map(|b| (b, nb))
                     }
                     low => low,
                 };
-                let y = self.expert_cpu(l, e, &uses, low.as_deref(), x);
+                let y = self.expert_cpu(l, e, &uses, low.as_ref().map(|b| (&*b.0, b.1)), x);
                 (e, uses, y)
             })
             .collect();
@@ -1501,7 +1602,7 @@ impl Model {
         l: usize,
         e: usize,
         uses: &[ExpertUse],
-        low: Option<&AlignedBuf>,
+        low: Option<(&AlignedBuf, usize)>,
         x: &[f32],
     ) -> Vec<f32> {
         let h = self.cfg.hidden;
@@ -1510,13 +1611,14 @@ impl Model {
         for (i, u) in uses.iter().enumerate() {
             xe[i * h..(i + 1) * h].copy_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
         }
-        expert_ffn(
-            &self.cfg,
-            self.store.base(l, e),
-            low.map(|b| b.as_slice()),
-            &xe,
-            m,
-        )
+        let base = self.store.base(l, e);
+        match (low, &self.store.bundles) {
+            // part of the record: the bundles that arrived run refined, the rest on base
+            (Some((b, n)), Some(lay)) if n < self.store.nb => {
+                crate::bundles::expert_ffn_bundles(&self.cfg, lay, base, b.as_slice(), n, &xe, m)
+            }
+            (low, _) => expert_ffn(&self.cfg, base, low.map(|b| b.0.as_slice()), &xe, m),
+        }
     }
 
     /// Run `tokens` through the model, appending to the session's KV cache.
