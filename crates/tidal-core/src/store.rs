@@ -16,7 +16,7 @@ use parking_lot::{Condvar, Mutex};
 use seismic_io::{CachePolicy, Reader, Want};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// I/O counters (all monotonic).
@@ -290,7 +290,12 @@ pub struct ExpertStore {
     pub nb: usize,
     /// Bytes of one cache unit: a bundle, or a whole record for a pack without bundles.
     pub unit: usize,
-    base: Vec<u8>,
+    base: AlignedBuf,
+    base_len: usize,
+    /// (hidden, inter) of the experts
+    dims: (usize, usize),
+    /// base and low planes in RAM have 16 rows interleaved (see [`crate::panel`])
+    panels: Arc<AtomicBool>,
     cache: Arc<(Mutex<Cache>, Condvar)>,
     tx: Sender<ReadReq>,
     /// I/O counters, shared with the reader threads.
@@ -398,9 +403,13 @@ impl ExpertStore {
         anyhow::ensure!(have == want, "base.bin is {have} bytes, expected {want}");
         // layer-major records: a stage reads one contiguous slice
         let lb = cfg.experts * meta.base_rec;
-        let mut base = vec![0u8; held.len() * lb];
+        let base_len = held.len() * lb;
+        let mut base = AlignedBuf::new(base_len);
         f.seek(SeekFrom::Start((held.start * lb) as u64))?;
-        f.read_exact(&mut base).context("read base.bin")?;
+        f.read_exact(&mut base.as_mut_slice()[..base_len])
+            .context("read base.bin")?;
+        let dims = (cfg.hidden, cfg.inter);
+        let panels = Arc::new(AtomicBool::new(false));
         let low = dir.join("low.bin");
         // A short tail read can leave another expert's bytes in a recycled buffer.
         let size = std::fs::metadata(&low).context("stat low.bin")?.len();
@@ -470,6 +479,7 @@ impl ExpertStore {
             let file = file.clone();
             let stats = stats.clone();
             let rec = meta.low_rec;
+            let panels = panels.clone();
             std::thread::spawn(move || {
                 while let Ok((key, from, to, urgent)) = rx.recv() {
                     let len = (to - from) as usize * unit;
@@ -501,6 +511,9 @@ impl ExpertStore {
                     stats
                         .read_ns
                         .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                    if ok && panels.load(Relaxed) {
+                        crate::panel::expert_low(buf.as_mut_slice(), dims.0, dims.1);
+                    }
                     stats.reads.fetch_add(1, Relaxed);
                     stats.bytes_read.fetch_add(len as u64, Relaxed);
                     // assemble the new planes outside the lock (a bundle record is reordered
@@ -546,6 +559,9 @@ impl ExpertStore {
             nb,
             unit,
             base,
+            base_len,
+            dims,
+            panels,
             cache,
             tx,
             stats,
@@ -564,7 +580,35 @@ impl ExpertStore {
     /// Every held expert's base planes, in key order (layer-major), starting at layer
     /// `held.start`.
     pub fn base_all(&self) -> &[u8] {
-        &self.base
+        &self.base.as_slice()[..self.base_len]
+    }
+
+    /// Whether the planes this store hands out have 16 rows interleaved.
+    pub fn panels(&self) -> bool {
+        self.panels.load(Relaxed)
+    }
+
+    /// Interleave the base planes in place and hand out low planes the same way, or go back to
+    /// rows (the pack's layout, which the GPU code reads). Empties the refinement cache. Returns
+    /// false, changing nothing, if the experts' shape has no interleaved form or the pack has
+    /// channel bundles (their partial records are read row by row).
+    pub fn use_panels(&mut self, on: bool) -> bool {
+        let (h, i) = self.dims;
+        if on == self.panels() {
+            return true;
+        }
+        if !crate::panel::fits(h, i) || self.bundles.is_some() {
+            return false;
+        }
+        self.clear();
+        let pinned: Vec<u32> = self.pinned.drain().map(|(k, _)| k).collect();
+        use rayon::prelude::*;
+        self.base.as_mut_slice()[..self.base_len]
+            .par_chunks_exact_mut(self.base_rec)
+            .for_each(|r| crate::panel::expert_base(r, h, i, on));
+        self.panels.store(on, Relaxed);
+        self.pin(&pinned);
+        true
     }
 
     /// Base planes (gate, up, down) of expert `e` in layer `l`. Panics if `l` is not held.
@@ -574,7 +618,7 @@ impl ExpertStore {
             "layer {l} is not held by this store"
         );
         let k = (l - self.held.start) * self.experts + e;
-        &self.base[k * self.base_rec..(k + 1) * self.base_rec]
+        &self.base.as_slice()[k * self.base_rec..(k + 1) * self.base_rec]
     }
     /// Name of the SSD reader in use.
     pub fn io_name(&self) -> &'static str {
@@ -582,7 +626,7 @@ impl ExpertStore {
     }
     /// Bytes of base planes held in RAM.
     pub fn base_bytes_total(&self) -> usize {
-        self.base.len()
+        self.base_len
     }
 
     /// The complete refinement planes (row-major) if they are in RAM (marks them recently used).
@@ -610,6 +654,24 @@ impl ExpertStore {
             }
             _ => None,
         }
+    }
+
+    /// Like `try_low`, but if the planes are being read, wait for them until `until`.
+    pub fn wait_low(
+        &self,
+        l: usize,
+        e: usize,
+        until: std::time::Instant,
+    ) -> Option<Arc<AlignedBuf>> {
+        {
+            let mut c = self.cache.0.lock();
+            while c.map.get(&self.key(l, e)).is_some_and(|x| x.to > x.n) {
+                if self.cache.1.wait_until(&mut c, until).timed_out() {
+                    break;
+                }
+            }
+        }
+        self.try_low(l, e)
     }
 
     /// Cache state of an expert's low planes: 0 absent (or partial with no read in flight),
@@ -764,7 +826,11 @@ impl ExpertStore {
         self.stats
             .bytes_read
             .fetch_add(self.low_rec as u64, Relaxed);
-        Some(join(self.bundles, self.low_rec, None, 0, buf))
+        let mut buf = join(self.bundles, self.low_rec, None, 0, buf);
+        if self.panels() {
+            crate::panel::expert_low(buf.as_mut_slice(), self.dims.0, self.dims.1);
+        }
+        Some(buf)
     }
 
     /// Change the cache capacity (bytes). Shrinking evicts LRU ready entries.
@@ -892,8 +958,11 @@ impl ExpertStore {
     /// average), so a per-expert sensitivity proxy that needs no calibration pass.
     pub fn base_error_energy(&self, l: usize, e: usize) -> f64 {
         use crate::quant::BASE_GROUP;
+        // a group starts with its scale; an interleaved one with the scales of 16 rows
+        let n = if self.panels() { crate::panel::ROWS } else { 1 };
         self.base(l, e)
-            .chunks_exact(BASE_GROUP)
+            .chunks_exact(n * BASE_GROUP)
+            .flat_map(|g| g[..2 * n].chunks_exact(2))
             .map(|g| {
                 let s = half::f16::from_le_bytes([g[0], g[1]]).to_f32() as f64;
                 s * s

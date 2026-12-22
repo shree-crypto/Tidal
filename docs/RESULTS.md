@@ -453,7 +453,7 @@ same as the cold run's in both runs.
 ## CPU kernel options (December 22)
 
 Same VM, OLMoE with Q8 dense weights, every refinement in RAM, 4 threads
-([raw](results/cpu-kernels/)). The four kernel items open in [DESIGN.md](DESIGN.md#why-llamacpp-is-still-faster-when-everything-fits-in-ram):
+([raw](results/cpu-kernels/)). The four kernel items open in [DESIGN.md](DESIGN.md#speed-against-llamacpp-when-everything-fits-in-ram):
 
 | Item | Result | Kept |
 |---|---|---|
@@ -461,6 +461,9 @@ Same VM, OLMoE with Q8 dense weights, every refinement in RAM, 4 threads
 | Fewer dispatches: no parallel region for a single-token RMSNorm, no tile buffer or transpose for single-token dense matmuls | together with the row above: main 15.7, this branch 16.6 decode tok/s (+5%, medians of six alternating runs; the branch was faster in five of six pairs) | yes |
 | Row-level expert parallelism (llama.cpp's `mul_mat_id` split) | -1% to -3% at top-8, 1 and 4 agents; -2% at top-2 (pack edited to top-2); no gain in a 128-token prefill | no, branch `row-split-experiment` |
 | Reusable scratch buffers | not built: glibc's dynamic mmap threshold already serves the large per-token buffers (logits, the head matmul) from the heap after the first token | no |
+
+**Superseded by the [in-RAM speed work](#in-ram-speed-december-22-ahead-of-llamacpp) below: the
+step was not at the memory limit, and row splits help once threads stay awake.**
 
 Why the gains are small: a decode step here is limited by memory bandwidth, not by thread
 balance or dispatch. A temporary timer (not committed) split one exact 4-bit decode step (about
@@ -799,6 +802,114 @@ data, weighed every weight the same and so clipped a group's largest weights. It
 llama.cpp's k-quants do (group rms + |w|). On OLMoE the change also helps a little: base planes
 10.21 to 10.11, top-2 Tidal (300 MB, 25 MB/token) 8.18 to 8.11, WikiText first 12,000
 characters. On TinyMixtral, a weak model (top-1 about 3%), min/max scales still beat searched ones.
+
+## In-RAM speed (December 22): ahead of llama.cpp
+
+Same kind of VM (Intel Xeon 2.3 GHz, 4 vCPU, AVX-512 VNNI), 4 threads, everything in RAM. Tidal:
+`rambench PACK 4 64 64 3 full` (exact 4-bit, packs made with `--dense q4k --quant search`).
+llama.cpp: commit 927f2a2, Q4_K_M, `llama-bench -p 64 -n 64 -r 3 -t 4` and `llama-batched-bench
+-npp 64 -ntg 64 -npl 4`, built with AVX-512 VNNI, VBMI and BF16 and its default weight repacking.
+"Before" is Tidal commit ced1c3a. Models: OLMoE-1B-7B (8 of 64 experts per token) and
+TinyMixtral-4x248M (2 of 4). Medians of three alternating rounds, tok/s
+([raw and scripts](results/ram-speed/)):
+
+| Model | Work | Before | Now | llama.cpp | Now / llama.cpp |
+|---|---|---:|---:|---:|---:|
+| TinyMixtral | Prompt | 141 | 740 | 266 | 2.8x |
+| | Decode | 34.9 | 121 | 75.8 | 1.6x |
+| | Prompt, 4 agents | 146 | 844 | 323 | 2.6x |
+| | Decode, 4 agents | 72.3 | 231 | 123 | 1.9x |
+| OLMoE | Prompt | 53.1 | 187 | 80.1 | 2.3x |
+| | Decode | 20.1 | 35.9 | 24.1 | 1.5x |
+| | Prompt, 4 agents | 58.1 | 229 | 80.2 | 2.9x |
+| | Decode, 4 agents | 30.8 | 68.3 | 35.0 | 2.0x |
+
+This Xeon also has AMX, which laptops do not. llama.cpp built for exactly this CPU, AMX included,
+two runs ([raw](results/ram-speed/llama-amx.txt)): TinyMixtral prompt 423–446, decode 85–93;
+OLMoE prompt 89–121, decode 21–27, decode with 4 agents 49. Tidal does not use AMX and stays ahead.
+
+### Where the time went
+
+Milliseconds per decode step, TinyMixtral-4x248M, before the change:
+
+| Part | Tidal | llama.cpp |
+|---|---:|---:|
+| Experts | 19.2 | 9.3 |
+| q, k, v projections | 4.4 | 0.7 |
+| Attention | 1.5 | 0.2 |
+| o projection | 1.3 | 0.4 |
+| Output head | 1.5 | 1.1 |
+| Rest | 0.3 | 0.5 |
+| Total | about 28 | about 12 |
+
+The same model, each fix added to the ones above it (two rounds each, tok/s):
+
+| Build | Prompt | Decode | Decode, 4 agents |
+|---|---:|---:|---:|
+| Before | 118–150 | 33–40 | 66–79 |
+| Interleaved kernels, still one thread per expert | 304, 316 | 40, 47 | 80, 94 |
+| + rows of all experts shared over all threads | 369, 389 | 46, 47 | 96, 97 |
+| + AVX-512 | 557, 506 | 59, 48 | 119, 109 |
+| + SIMD activation quantisation and SiLU | 580, 658 | 52, 56 | 118, 121 |
+| + SIMD attention | 710, 644 | 57, 54 | 132, 151 |
+| + threads that stay awake between regions | 798, 813 | 120, 127 | 237, 245 |
+
+Order matters in such a list: the last step gains most because the ones above it had made each
+region so short that waking a thread took longer than the work.
+
+### Quality
+
+Exact 4-bit perplexity, before and now (same weights; the sums are rounded in a different order):
+
+| Model, text | Before | Now |
+|---|---:|---:|
+| OLMoE, WikiText-2 test, first 60,000 characters, 2,048 scored tokens | 7.761 | 7.784 |
+| OLMoE, WikiText-2 test, 60,000 characters from the middle, 2,048 scored tokens | 8.254 | 8.196 |
+
+The two texts move in opposite directions by less than 1%, so this looks like rounding noise.
+TinyMixtral is only used for speed: it is a barely trained merge, with perplexity above 1,000 in
+llama.cpp and Tidal alike.
+
+### Streaming from the SSD
+
+3.2 GB memory cap (cgroup v1, file pages evicted before each run), OLMoE, top 4 refined, 500 MB
+cache, 50 MB per token; llama.cpp with mmap and repacking off, since repacked weights do not fit
+([capped.sh](results/ram-speed/capped.sh)):
+
+| Round | | Before | Now | llama.cpp Q4_K_M |
+|---|---|---:|---:|---:|
+| 1 | `run`, 128 tokens: tok/s | 15.1 | 23.0 | 14.3 |
+| 2 | | 14.1 | 24.2 | 16.1 |
+| 3 | | 16.2 | 23.3 | 15.5 |
+| 1 | `ppl`, 1,280 scored tokens: perplexity (tok/s) | 7.30 (13.4) | 7.35 (20.0) | |
+| 2 | | 7.32 (13.2) | 7.37 (19.9) | |
+| 3 | | 7.30 (13.5) | 7.30 (19.8) | |
+
+Faster compute alone made this worse: a layer finished before its reads did, top experts refined
+in time fell from 85% to 67% and perplexity rose from 7.8 to about 8.1 (12,000 characters,
+uncapped). Now experts whose planes are still loading run last, and a step waits up to 2 ms per
+layer for them (`--wait-us`). Uncapped, 1,024 scored tokens, two runs each:
+
+| `--wait-us` | Top experts refined | Perplexity | Decode tok/s |
+|---:|---:|---:|---:|
+| before this change | 85.0%, 84.9% | 7.81, 7.72 | 13.4, 13.6 |
+| 0 | 70.1%, 71.9% | 8.13, 7.96 | 27.6, 24.7 |
+| 1000 | 82.2%, 82.5% | 7.80, 7.87 | 21.7, 21.5 |
+| 1500 | 84.5%, 83.9% | 7.84, 7.85 | 21.1, 21.1 |
+| 2000 (default) | 87.2%, 86.6% | 7.77, 7.76 | 20.0, 19.9 |
+
+Tried and dropped: predicting two or three layers ahead (+3 to +6 points refined at `--wait-us 0`),
+eight reader threads, and three compute threads.
+
+### Limits
+
+Decode cannot go faster than RAM delivers the weights it reads. Four threads read 35 to 50 GB/s
+here (three runs, [raw](results/ram-speed/memory-read.txt)). An exact 4-bit OLMoE token reads
+about 0.75 GB, so the ceiling is roughly 47 to 67 tok/s, and Tidal is at 36. TinyMixtral reads about
+0.24 GB, a ceiling of roughly 150 to 210 tok/s, and Tidal is at 121. Several agents in one pass
+share the dense weights and any expert they have in common, so their total can go higher. A laptop
+with one DDR5-5600 module has a theoretical 44.8 GB/s, so OLMoE cannot pass about 60 tok/s there
+at exact 4-bit, one token at a time, in any engine.
 
 ## Not measured yet
 

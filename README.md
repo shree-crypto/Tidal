@@ -52,11 +52,17 @@ file pages evicted before each run; December 22, commit d0b18f2; two alternating
 Tidal's speed is from a 256-token `tidal run`; its perplexity run, same settings, decoded at 16.6
 and 17.9 tok/s.
 
-**On this machine, Tidal is not faster than llama.cpp when the model does not fit.** Both run at
+**In that run Tidal was not faster than llama.cpp when the model does not fit.** Both ran at
 about 18 to 19 tok/s under the cap, and llama.cpp's Q4_K_M has about 5% lower perplexity. Tidal
 gives about 17% lower perplexity than Q2_K, which is about 1.7x faster. At tighter caps (single
 runs, 128 tokens) llama.cpp gave 18.5 tok/s at 2.8 GB and 15.9 at 2.5 GB; Tidal gave 18.8 at
 2.8 GB (300 MB cache) and 20.3 at 2.6 GB (150 MB cache, quality not measured).
+
+**With the faster kernels below** (later the same day, another VM of the same kind, same cap and
+settings, three alternating rounds of 128 tokens): Tidal 23.0 to 24.2 tok/s at perplexity 7.30 to
+7.37, the build before them 14.1 to 16.2, llama.cpp Q4_K_M 14.3 to 16.1. So on that VM Tidal was
+about 1.5x faster, at about 6% higher perplexity
+([details](docs/RESULTS.md#in-ram-speed-december-22-ahead-of-llamacpp)).
 
 An earlier comparison (December 21) showed llama.cpp at 9.1 tok/s under this cap. We could not
 reproduce it: with weight repacking on (llama.cpp's default), llama.cpp now runs out of memory
@@ -73,9 +79,23 @@ laptop's NVMe, so laptop numbers may differ; they are not measured yet.
 | Rate control (`--rate-reservoir 3`), top 2, 300 MB cache, equal SSD bytes | perplexity 8.46 to 8.00 at about 12 MB/token; 7.97 at 23.6 MB/token to 7.84 at 21.8 MB/token |
 | Parity with Hugging Face transformers (OLMoE, exact 4-bit) | same next token on 43 of 43 positions |
 
-**Where Tidal is slower:** when the whole model fits in RAM, llama.cpp is about 1.5x faster
-(23.9 vs 16.1 tok/s for one agent; 37.8 vs 27.3 tok/s total for 4 batched agents). If your model
-fits, use llama.cpp. [docs/DESIGN.md](docs/DESIGN.md) explains where the gap comes from.
+**When the whole model fits in RAM** (December 22, same kind of VM, exact 4-bit against Q4_K_M, medians of
+three alternating rounds, tok/s):
+
+| Model | Work | Tidal before | Tidal now | llama.cpp |
+|---|---|---:|---:|---:|
+| TinyMixtral-4x248M | Prompt | 141 | 740 | 266 |
+|  | Decode | 34.9 | 121 | 75.8 |
+|  | Prompt, 4 agents | 146 | 844 | 323 |
+|  | Decode, 4 agents | 72.3 | 231 | 123 |
+| OLMoE-1B-7B | Prompt | 53.1 | 187 | 80.1 |
+|  | Decode | 20.1 | 35.9 | 24.1 |
+|  | Prompt, 4 agents | 58.1 | 229 | 80.2 |
+|  | Decode, 4 agents | 30.8 | 68.3 | 35.0 |
+
+llama.cpp was built for the CPU's AVX-512 VNNI. These are cloud numbers; the gap on a laptop is
+not measured yet. What changed is in
+[docs/DESIGN.md](docs/DESIGN.md#speed-against-llamacpp-when-everything-fits-in-ram).
 
 ## Download
 
@@ -158,8 +178,8 @@ cargo doc --no-deps -p tidal-core --open   # API docs for the library
 - **Optional features (Linux only, untested on real hardware):** `--features pjrt` for TPU and
   Trainium/Inferentia through PJRT plugins, `--features hf3fs` for DeepSeek 3FS reads. Build them
   with `cargo build --release -p tidal-cli --features pjrt,hf3fs`.
-- **Environment variables:** `TIDAL_NO_SIMD=1` forces the portable kernels, `TIDAL_NO_VNNI=1`
-  turns off AVX-VNNI, `TIDAL_IO=direct` uses Tidal's own SSD reader instead of seismic-io, and
+- **Environment variables:** `TIDAL_NO_SIMD=1` forces the portable kernels, `TIDAL_NO_AVX512=1`
+  and `TIDAL_NO_VNNI=1` turn off those instructions, `TIDAL_NO_PANELS=1` the interleaved layout, `TIDAL_IO=direct` uses Tidal's own SSD reader instead of seismic-io, and
   `TIDAL_IO=3fs` selects the 3FS reader (`hf3fs` builds only).
 
 ## How it works
@@ -187,8 +207,8 @@ plus refinement gives the exact 4-bit value, so nothing is stored twice. For eve
 the router's top experts run refined when their refinement plane is already in RAM. Missing planes
 are queued as reads, and the next layer's experts are predicted early so their reads can start in
 time. Reads use [magnitude](https://github.com/magnitudedev/magnitude)'s `seismic-io` engine:
-io_uring with `O_DIRECT` on Linux, unbuffered overlapped reads on Windows. Kernels are AVX2 and
-AVX-VNNI with a portable fallback, and dense weights can use llama.cpp's ggml Q4_K kernels.
+io_uring with `O_DIRECT` on Linux, unbuffered overlapped reads on Windows. Kernels are AVX2,
+AVX-VNNI and AVX-512 VNNI with a portable fallback, and dense weights can use llama.cpp's ggml Q4_K kernels.
 
 Details: [docs/DESIGN.md](docs/DESIGN.md).
 

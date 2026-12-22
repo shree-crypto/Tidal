@@ -1,0 +1,60 @@
+tiny old
+prompt     median   114.6  best   114.6 tok/s
+decode     median    33.3  best    33.3 tok/s
+prompt x4  median   149.9  best   149.9 tok/s
+decode x4  median    71.7  best    71.7 tok/s
+tiny new
+prompt     median   794.3  best   794.3 tok/s
+decode     median   114.2  best   114.2 tok/s
+prompt x4  median   843.0  best   843.0 tok/s
+decode x4  median   188.4  best   188.4 tok/s
+olmoe old
+prompt     median    48.6  best    48.6 tok/s
+decode     median    20.1  best    20.1 tok/s
+prompt x4  median    53.7  best    53.7 tok/s
+decode x4  median    30.8  best    30.8 tok/s
+olmoe new
+prompt     median   215.9  best   215.9 tok/s
+decode     median    35.6  best    35.6 tok/s
+prompt x4  median   247.5  best   247.5 tok/s
+decode x4  median    69.2  best    69.2 tok/s
+tiny old
+prompt     median   141.0  best   141.0 tok/s
+decode     median    40.3  best    40.3 tok/s
+prompt x4  median   146.0  best   146.0 tok/s
+decode x4  median    77.3  best    77.3 tok/s
+tiny new
+prompt     median   793.4  best   793.4 tok/s
+decode     median   101.9  best   101.9 tok/s
+prompt x4  median   942.6  best   942.6 tok/s
+decode x4  median   235.3  best   235.3 tok/s
+olmoe old
+prompt     median    53.1  best    53.1 tok/s
+decode     median    16.4  best    16.4 tok/s
+prompt x4  median    58.1  best    58.1 tok/s
+decode x4  median    30.1  best    30.1 tok/s
+olmoe new
+prompt     median   195.9  best   195.9 tok/s
+decode     median    35.4  best    35.4 tok/s
+prompt x4  median   263.1  best   263.1 tok/s
+decode x4  median    61.1  best    61.1 tok/s
+tiny old
+prompt     median   151.5  best   151.5 tok/s
+decode     median    34.9  best    34.9 tok/s
+prompt x4  median   140.4  best   140.4 tok/s
+decode x4  median    72.3  best    72.3 tok/s
+tiny new
+prompt     median   665.0  best   665.0 tok/s
+decode     median   111.0  best   111.0 tok/s
+prompt x4  median   828.5  best   828.5 tok/s
+decode x4  median   203.4  best   203.4 tok/s
+olmoe old
+prompt     median    66.0  best    66.0 tok/s
+decode     median    20.6  best    20.6 tok/s
+prompt x4  median    59.8  best    59.8 tok/s
+decode x4  median    31.9  best    31.9 tok/s
+olmoe new
+prompt     median   179.5  best   179.5 tok/s
+decode     median    32.4  best    32.4 tok/s
+prompt x4  median   233.7  best   233.7 tok/s
+decode x4  median    66.8  best    66.8 tok/s

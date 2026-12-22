@@ -14,6 +14,8 @@
 //! - [`pack`]: converts a checkpoint into a pack (`base.bin`, `low.bin`, `dense.bin`, `tidal.json`)
 //!   and reads pack metadata.
 //! - [`quant`]: the nested 2+2-bit and Q8 formats and the SIMD matrix-vector kernels.
+//! - [`panel`]: the same weights with 16 rows interleaved, and the kernels most products run on.
+//! - [`pool`]: the thread pool of the forward pass.
 //! - [`ggml`]: llama.cpp's ggml Q4_K / Q8_0 / Q6_K kernels for dense weights.
 //! - [`dio`], [`store`]: unbuffered SSD reads and the refinement-plane cache ([`store::ExpertStore`]).
 //! - [`kv`]: the f32 or 4-bit KV cache and shared prompt-prefix blocks.
@@ -44,8 +46,10 @@ pub mod hf3fs;
 pub mod kv;
 pub mod model;
 pub mod pack;
+pub mod panel;
 #[cfg(all(feature = "pjrt", target_os = "linux"))]
 pub mod pjrt;
+pub mod pool;
 pub mod power;
 pub mod profile;
 pub mod quant;

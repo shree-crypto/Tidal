@@ -1,0 +1,36 @@
+tidal bin/old
+decode 128 tok in 8.48s (15.10 tok/s); top-4 refined 88.4%; SSD 28.7 MB/token in decode
+tidal bin/new
+decode 128 tok in 5.56s (23.03 tok/s); top-4 refined 92.8%; SSD 26.2 MB/token in decode
+tidal-ppl bin/old
+{"mode":"tidal","budget_mb":50.0,"refine_top":4,"kv":"q4","lookahead":true,"cache_mb":500.0,"refine_rank":"Profile","use_resident":true,"profile":true,"tokens_scored":1280,"ppl":7.297909796411984,"top1_acc":0.54921875,"cand_refined_pct":85.08333333333333,"all_refined_pct":68.78982843137256,"decode_ssd_mb_per_token":37.31450217411765,"decode_tok_s":13.38509745458131,"seconds":123.47605797,"prefill":"full","prefill_tok_s":45.37319914244946,"prefill_ssd_mb":7463.23968,"floor_mb":0.0,"forecast_slots":0}
+peak_gb 3.20
+tidal-ppl bin/new
+{"mode":"tidal","budget_mb":50.0,"refine_top":4,"kv":"q4","lookahead":true,"cache_mb":500.0,"refine_rank":"Profile","use_resident":true,"profile":true,"tokens_scored":1280,"ppl":7.345499421360621,"top1_acc":0.5546875,"cand_refined_pct":87.4828431372549,"all_refined_pct":69.91789215686275,"decode_ssd_mb_per_token":37.335473694117645,"decode_tok_s":19.978123831558566,"seconds":71.892277863,"prefill":"full","prefill_tok_s":158.59371947554888,"prefill_ssd_mb":7458.521088,"floor_mb":0.0,"forecast_slots":0}
+peak_gb 3.20
+llama gg/olmoe-q4_k_m.gguf
+tok_s 14.269393 peak_gb 3.20
+tidal bin/old
+decode 128 tok in 9.09s (14.09 tok/s); top-4 refined 85.5%; SSD 40.4 MB/token in decode
+tidal bin/new
+decode 128 tok in 5.29s (24.19 tok/s); top-4 refined 93.4%; SSD 25.2 MB/token in decode
+tidal-ppl bin/old
+{"mode":"tidal","budget_mb":50.0,"refine_top":4,"kv":"q4","lookahead":true,"cache_mb":500.0,"refine_rank":"Profile","use_resident":true,"profile":true,"tokens_scored":1280,"ppl":7.3148027572512175,"top1_acc":0.54921875,"cand_refined_pct":85.24019607843137,"all_refined_pct":68.96752450980392,"decode_ssd_mb_per_token":37.37618311529412,"decode_tok_s":13.22589086748344,"seconds":123.515419557,"prefill":"full","prefill_tok_s":47.222226269109626,"prefill_ssd_mb":7474.249728,"floor_mb":0.0,"forecast_slots":0}
+peak_gb 3.20
+tidal-ppl bin/new
+{"mode":"tidal","budget_mb":50.0,"refine_top":4,"kv":"q4","lookahead":true,"cache_mb":500.0,"refine_rank":"Profile","use_resident":true,"profile":true,"tokens_scored":1280,"ppl":7.372809297127039,"top1_acc":0.54375,"cand_refined_pct":87.77083333333333,"all_refined_pct":70.09497549019608,"decode_ssd_mb_per_token":37.44279853176471,"decode_tok_s":19.87840965154711,"seconds":72.003250785,"prefill":"full","prefill_tok_s":162.8218679094225,"prefill_ssd_mb":7463.23968,"floor_mb":0.0,"forecast_slots":0}
+peak_gb 3.20
+llama gg/olmoe-q4_k_m.gguf
+tok_s 16.063534 peak_gb 3.20
+tidal bin/old
+decode 128 tok in 7.92s (16.16 tok/s); top-4 refined 87.3%; SSD 31.3 MB/token in decode
+tidal bin/new
+decode 128 tok in 5.49s (23.30 tok/s); top-4 refined 93.4%; SSD 26.7 MB/token in decode
+tidal-ppl bin/old
+{"mode":"tidal","budget_mb":50.0,"refine_top":4,"kv":"q4","lookahead":true,"cache_mb":500.0,"refine_rank":"Profile","use_resident":true,"profile":true,"tokens_scored":1280,"ppl":7.29593775201081,"top1_acc":0.54921875,"cand_refined_pct":85.2279411764706,"all_refined_pct":68.94362745098039,"decode_ssd_mb_per_token":37.35397797647059,"decode_tok_s":13.522530329571119,"seconds":121.90939854,"prefill":"full","prefill_tok_s":46.35376745020113,"prefill_ssd_mb":7477.395456,"floor_mb":0.0,"forecast_slots":0}
+peak_gb 3.20
+tidal-ppl bin/new
+{"mode":"tidal","budget_mb":50.0,"refine_top":4,"kv":"q4","lookahead":true,"cache_mb":500.0,"refine_rank":"Profile","use_resident":true,"profile":true,"tokens_scored":1280,"ppl":7.3016332755010325,"top1_acc":0.55,"cand_refined_pct":87.8578431372549,"all_refined_pct":70.08088235294117,"decode_ssd_mb_per_token":37.39592101647059,"decode_tok_s":19.82159801507663,"seconds":72.285966141,"prefill":"full","prefill_tok_s":160.77771967311463,"prefill_ssd_mb":7458.521088,"floor_mb":0.0,"forecast_slots":0}
+peak_gb 3.20
+llama gg/olmoe-q4_k_m.gguf
+tok_s 15.515888 peak_gb 3.20

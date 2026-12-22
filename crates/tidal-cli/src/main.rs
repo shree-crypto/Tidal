@@ -57,6 +57,8 @@
 //!   --floor-mb 0               pin the most sensitive refinements in RAM (needs --floor-calib
 //!                              FILE; --floor-score energy|mass; --floor-calib-tokens 2048)
 //!   --budget-mb 25             SSD MB that may be queued per decode token (tidal)
+//!   --wait-us 2000             longest wait per layer for refinements being read, after the
+//!                              layer's other experts ran (tidal decode; 0: never wait)
 //!   --refine-top 2             refinement candidates per token per layer (tidal)
 //!   --bundles K                bundle packs only: extend a missing refinement K channel bundles
 //!                              per read and run experts on the bundles that have arrived (tidal);
@@ -182,6 +184,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         prefill_full,
         refine_top: a.n("refine-top", 2usize)?,
         budget_bytes: (a.n("budget-mb", 25.0f64)? * 1e6) as usize,
+        wait_us: a.n("wait-us", 2000u64)?,
         lookahead: a.on("lookahead", true),
         prefetch_hot: a.on("prefetch-hot", true),
         refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))

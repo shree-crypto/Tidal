@@ -63,11 +63,13 @@ fn bundle_layout_alone_changes_nothing() {
     let root = temp_dir("bundles-layout");
     let plain = pack_to(&root, "plain", 0, None);
     let bun = pack_to(&root, "bun", 4, None);
-    let (a, b) = (
+    let (mut a, b) = (
         Model::load(&plain, 64 << 20, 1, false).unwrap(),
         Model::load(&bun, 64 << 20, 1, false).unwrap(),
     );
     assert_eq!((b.store.nb, b.meta.bundles), (4, 4));
+    // bundles run on the row kernels; the panel kernels add in another order
+    assert!(!b.store.panels() && a.store.use_panels(false));
     assert_eq!(
         decode(&a, &full()),
         decode(&b, &full()),

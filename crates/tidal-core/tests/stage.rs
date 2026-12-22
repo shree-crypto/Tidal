@@ -163,16 +163,23 @@ fn three_stages_match_one_process() {
     );
 
     // f16 on the wire: half the bytes, rounding at each boundary
+    // (fed the reference's tokens: after one flipped near-tie, free-running text of a random
+    // model has nothing left to compare)
     let mut p = driver(&pack, rs(), Wire::F16, 2);
-    let (toks, last) = generate(&mut p, Want::Logits);
-    let agree = toks.iter().zip(&want_toks).filter(|(x, y)| x == y).count();
+    let mut o = p.step(&prompt(), Want::Logits).unwrap();
+    let mut agree = 0;
+    for &t in &want_toks {
+        agree += usize::from(o.token() == t);
+        o = p.step(&[t], Want::Logits).unwrap();
+    }
+    let StepOut::Logits(l) = o else { panic!() };
+    let d = common::max_rel_diff(&l, &want_logits);
+    eprintln!("f16 wire: {agree}/{GEN} tokens agree, logits max rel diff {d:.2e}");
     assert!(
         agree >= GEN - 2,
         "f16 wire agreed on {agree}/{GEN} greedy tokens"
     );
-    let StepOut::Logits(l) = last else { panic!() };
-    let d = common::max_rel_diff(&l, &want_logits);
-    eprintln!("f16 wire: {agree}/{GEN} tokens agree, logits max rel diff {d:.2e}");
+    assert!(d < 0.1, "f16 wire moved the logits by {d:.2e}");
 
     // top-1 only: a token and its log-probability come back instead of the logits
     let mut p = driver(&pack, rs(), Wire::F32, 3);

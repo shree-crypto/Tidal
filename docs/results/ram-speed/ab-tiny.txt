@@ -1,0 +1,21 @@
+llama prompt 279.0 266.0 208.8
+llama decode 81.6 75.8 68.7
+llama x4 prompt    323.10   decode    105.06 
+tidal prompt     median   741.5  best   856.0 tok/s
+tidal decode     median   121.1  best   131.4 tok/s
+tidal prompt x4  median   879.4  best   895.3 tok/s
+tidal decode x4  median   230.6  best   241.0 tok/s
+llama prompt 297.2 298.4 279.6
+llama decode 70.2 68.6 73.4
+llama x4 prompt    346.39   decode    126.38 
+tidal prompt     median   739.7  best   777.2 tok/s
+tidal decode     median   118.2  best   131.9 tok/s
+tidal prompt x4  median   830.9  best  1053.2 tok/s
+tidal decode x4  median   233.6  best   250.3 tok/s
+llama prompt 194.8 202.4 202.7
+llama decode 83.2 80.1 75.4
+llama x4 prompt    289.40   decode    122.82 
+tidal prompt     median   666.4  best   806.1 tok/s
+tidal decode     median   122.6  best   122.7 tok/s
+tidal prompt x4  median   844.2  best   893.6 tok/s
+tidal decode x4  median   228.4  best   234.2 tok/s
