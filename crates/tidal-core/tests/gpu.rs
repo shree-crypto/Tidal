@@ -80,59 +80,66 @@ fn gpu_graph_matches_cpu() {
         eprintln!("skipped: no GPU adapter");
         return;
     }
-    for fam in [Family::Olmoe, Family::Mixtral, Family::Qwen3Moe] {
-        let root = temp_dir("gpu-graph");
-        let (src, out) = (root.join("src"), root.join("pack"));
-        std::fs::create_dir_all(&src).unwrap();
-        let t = Tiny::new(fam);
-        write_checkpoint(&src, &t, 7);
-        pack(&src, &out, DType::F32).unwrap();
-        let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
-        let more: Vec<u32> = vec![5, 99, 200];
-        for decode in [Precision::Full, Precision::Base] {
-            let opts = RunOpts {
-                decode,
-                prefill_full: decode == Precision::Full,
-                ..Default::default()
-            };
-            let cpu = Model::load(&out, 64 << 20, 1, false).unwrap();
-            let mut gpu = Model::load(&out, 64 << 20, 1, false).unwrap();
-            let info = gpu.enable_gpu_graph(64, 1).unwrap();
-            eprintln!("{fam:?} {decode:?} on {info}");
-            let mut a = cpu.new_session(KvMode::F32);
-            let mut b = gpu.new_session(KvMode::F32);
-            let mut la = cpu.forward(&mut a, &toks, &opts, true);
-            let mut lb = gpu.forward(&mut b, &toks, &opts, true);
-            // a second session takes the GPU's only KV cache; the first is replayed after it
-            let mut b2 = gpu.new_session(KvMode::F32);
-            gpu.forward(&mut b2, &toks[..4], &opts, false);
-            for &t in &more {
-                la.extend(cpu.forward(&mut a, &[t], &opts, false));
-                lb.extend(gpu.forward(&mut b, &[t], &opts, false));
+    // attention with and without flash attention; every case prints before any assert fails
+    let mut failed: Vec<String> = Vec::new();
+    for fa in ["1", "0"] {
+        std::env::set_var("TIDAL_GPU_FLASH_ATTN", fa);
+        for fam in [Family::Olmoe, Family::Mixtral, Family::Qwen3Moe] {
+            let root = temp_dir("gpu-graph");
+            let (src, out) = (root.join("src"), root.join("pack"));
+            std::fs::create_dir_all(&src).unwrap();
+            let t = Tiny::new(fam);
+            write_checkpoint(&src, &t, 7);
+            pack(&src, &out, DType::F32).unwrap();
+            let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
+            let more: Vec<u32> = vec![5, 99, 200];
+            for decode in [Precision::Full, Precision::Base] {
+                let opts = RunOpts {
+                    decode,
+                    prefill_full: decode == Precision::Full,
+                    ..Default::default()
+                };
+                let cpu = Model::load(&out, 64 << 20, 1, false).unwrap();
+                let mut gpu = Model::load(&out, 64 << 20, 1, false).unwrap();
+                let info = gpu.enable_gpu_graph(64, 1).unwrap();
+                eprintln!("{fam:?} {decode:?} on {info}");
+                let mut a = cpu.new_session(KvMode::F32);
+                let mut b = gpu.new_session(KvMode::F32);
+                let mut la = cpu.forward(&mut a, &toks, &opts, true);
+                let mut lb = gpu.forward(&mut b, &toks, &opts, true);
+                // a second session takes the GPU's only KV cache; the first is replayed after it
+                let mut b2 = gpu.new_session(KvMode::F32);
+                gpu.forward(&mut b2, &toks[..4], &opts, false);
+                for &t in &more {
+                    la.extend(cpu.forward(&mut a, &[t], &opts, false));
+                    lb.extend(gpu.forward(&mut b, &[t], &opts, false));
+                }
+                let n = toks.len() + more.len();
+                let v = la.len() / n;
+                let rows: Vec<String> = (0..n)
+                    .map(|i| {
+                        format!(
+                            "{:.3}",
+                            max_rel_diff(&la[i * v..(i + 1) * v], &lb[i * v..(i + 1) * v])
+                        )
+                    })
+                    .collect();
+                eprintln!(
+                    "flash {fa} {fam:?} {decode:?}: per-token diff {}",
+                    rows.join(" ")
+                );
+                let d = max_rel_diff(&la, &lb);
+                let same = (0..n)
+                    .filter(|&i| argmax(&la[i * v..(i + 1) * v]) == argmax(&lb[i * v..(i + 1) * v]))
+                    .count();
+                if d >= 0.05 || same + 1 < n {
+                    failed.push(format!(
+                        "flash {fa} {fam:?} {decode:?}: differ by {d}, top-1 agreed on {same}/{n}"
+                    ));
+                }
             }
-            let n = toks.len() + more.len();
-            let v = la.len() / n;
-            let rows: Vec<String> = (0..n)
-                .map(|i| {
-                    format!(
-                        "{:.3}",
-                        max_rel_diff(&la[i * v..(i + 1) * v], &lb[i * v..(i + 1) * v])
-                    )
-                })
-                .collect();
-            eprintln!("{fam:?} {decode:?}: per-token diff {}", rows.join(" "));
-            let d = max_rel_diff(&la, &lb);
-            assert!(
-                d < 0.05,
-                "{fam:?} {decode:?}: GPU vs CPU logits differ by {d}"
-            );
-            let same = (0..n)
-                .filter(|&i| argmax(&la[i * v..(i + 1) * v]) == argmax(&lb[i * v..(i + 1) * v]))
-                .count();
-            assert!(
-                same + 1 >= n,
-                "{fam:?} {decode:?}: top-1 agreed on {same}/{n}"
-            );
         }
     }
+    std::env::remove_var("TIDAL_GPU_FLASH_ATTN");
+    assert!(failed.is_empty(), "GPU vs CPU: {failed:#?}");
 }

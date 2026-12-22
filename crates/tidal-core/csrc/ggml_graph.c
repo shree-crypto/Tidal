@@ -23,6 +23,7 @@ typedef struct tt_cfg {
     int32_t qk_norm;        // 0 none, 1 whole row, 2 per head
     int32_t routing;        // 0 softmax then top-k, 1 top-k then softmax
     int32_t renorm;         // softmax-then-top-k: renormalise the chosen weights
+    int32_t flash_attn;     // 1: ggml_flash_attn_ext; 0: q.k, softmax, v as separate ops
 } tt_cfg;
 
 typedef struct tt_ctx {
@@ -157,9 +158,19 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         struct ggml_tensor * qp = ggml_permute(g, q, 0, 2, 1, 3);  // [hd, n, nh]
         kk = ggml_permute(g, kk, 0, 2, 1, 3);                      // [hd, n_kv, nkh]
         vv = ggml_permute(g, vv, 0, 2, 1, 3);
-        struct ggml_tensor * att = ggml_flash_attn_ext(g, qp, kk, vv, tmask, kq_scale, 0.0f, 0.0f);
-        ggml_prec_set_acc(att, GGML_PREC_F32);
-        att = ggml_reshape_2d(g, att, qd, n);                      // result is [hd, nh, n]
+        struct ggml_tensor * att;
+        if (f->flash_attn) {
+            att = ggml_flash_attn_ext(g, qp, kk, vv, tmask, kq_scale, 0.0f, 0.0f);
+            ggml_prec_set_acc(att, GGML_PREC_F32);
+            att = ggml_reshape_2d(g, att, qd, n);                  // result is [hd, nh, n]
+        } else {
+            // llama.cpp's path without flash attention
+            struct ggml_tensor * kq = ggml_mul_mat(g, kk, qp);    // [n_kv, n, nh]
+            kq = ggml_soft_max_ext(g, kq, tmask, kq_scale, 0.0f);
+            struct ggml_tensor * vt = ggml_cont(g, ggml_permute(g, vv, 1, 0, 2, 3)); // [n_kv, hd, nkh]
+            struct ggml_tensor * kqv = ggml_mul_mat(g, vt, kq);   // [hd, n, nh]
+            att = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, kqv, 0, 2, 1, 3)), qd, n);
+        }
         hs = ggml_add(g, hs, ggml_mul_mat(g, W(c, l, K_WO), att));
 
         cur = ggml_mul(g, ggml_rms_norm(g, hs, f->eps), W(c, l, K_FFN_NORM));
@@ -179,6 +190,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             struct ggml_tensor * w2 = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, lg, 1, E, n), s), K, n);
             wsel = ggml_reshape_3d(g, ggml_soft_max(g, w2), 1, K, n);
         }
+        s = ggml_cont(g, s); // ids as a plain [K, n] tensor
         struct ggml_tensor * c3 = ggml_reshape_3d(g, cur, H, 1, n);
         struct ggml_tensor * gt = ggml_mul_mat_id(g, W(c, l, K_GATE), c3, s); // [inter, K, n]
         struct ggml_tensor * ut = ggml_mul_mat_id(g, W(c, l, K_UP), c3, s);
@@ -189,7 +201,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             moe = ggml_add(g, moe, ggml_view_2d(g, y, H, n, y->nb[2], j * y->nb[1]));
         if (K == 1) moe = ggml_cont(g, moe);
         hs = ggml_add(g, hs, moe);
-        osel[l] = ggml_cont(g, s); ggml_set_output(osel[l]); ggml_build_forward_expand(gf, osel[l]);
+        osel[l] = s; ggml_set_output(osel[l]); ggml_build_forward_expand(gf, osel[l]);
         ow[l] = ggml_cont(g, wsel); ggml_set_output(ow[l]); ggml_build_forward_expand(gf, ow[l]);
     }
     struct ggml_tensor * out = NULL;

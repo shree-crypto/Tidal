@@ -31,6 +31,7 @@ struct TtCfg {
     qk_norm: i32,
     routing: i32,
     renorm: i32,
+    flash_attn: i32,
 }
 
 extern "C" {
@@ -200,6 +201,8 @@ impl GraphGpu {
                 Routing::TopKSoftmax => 1,
             },
             renorm: matches!(s.routing, Routing::SoftmaxTopK { renorm: true }) as i32,
+            // TIDAL_GPU_FLASH_ATTN=0 runs attention as separate ops, as llama.cpp does without -fa
+            flash_attn: (std::env::var("TIDAL_GPU_FLASH_ATTN").as_deref() != Ok("0")) as i32,
         };
         let mut err = vec![0u8; 512];
         let ctx = unsafe { tt_open(&cfg, err.as_mut_ptr() as *mut c_char, err.len()) };
