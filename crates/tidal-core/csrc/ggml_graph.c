@@ -147,11 +147,13 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         // "rotate half" pairs (i, i + hd/2) = ggml's NEOX mode
         q = ggml_rope_ext(g, q, tpos, NULL, (int)hd, GGML_ROPE_TYPE_NEOX, 0, f->rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
         k = ggml_rope_ext(g, k, tpos, NULL, (int)hd, GGML_ROPE_TYPE_NEOX, 0, f->rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        ggml_build_forward_expand(gf, ggml_set_rows(g, c->kc[l], ggml_reshape_2d(g, k, kvd, n), trow));
-        ggml_build_forward_expand(gf, ggml_set_rows(g, c->vc[l], v, trow));
+        // attention reads views of the set_rows results, not of the caches, so the graph itself
+        // says the writes come first (a backend may reorder nodes that look independent)
+        struct ggml_tensor * ks = ggml_set_rows(g, c->kc[l], ggml_reshape_2d(g, k, kvd, n), trow);
+        struct ggml_tensor * vs = ggml_set_rows(g, c->vc[l], v, trow);
         size_t es = ggml_element_size(c->kc[l]);
-        struct ggml_tensor * kk = ggml_view_3d(g, c->kc[l], hd, nkh, n_kv, hd * es, kvd * es, kv_off * kvd * es);
-        struct ggml_tensor * vv = ggml_view_3d(g, c->vc[l], hd, nkh, n_kv, hd * es, kvd * es, kv_off * kvd * es);
+        struct ggml_tensor * kk = ggml_view_3d(g, ks, hd, nkh, n_kv, hd * es, kvd * es, kv_off * kvd * es);
+        struct ggml_tensor * vv = ggml_view_3d(g, vs, hd, nkh, n_kv, hd * es, kvd * es, kv_off * kvd * es);
         struct ggml_tensor * qp = ggml_permute(g, q, 0, 2, 1, 3);  // [hd, n, nh]
         kk = ggml_permute(g, kk, 0, 2, 1, 3);                      // [hd, n_kv, nkh]
         vv = ggml_permute(g, vv, 0, 2, 1, 3);
