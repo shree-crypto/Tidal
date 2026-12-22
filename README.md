@@ -8,7 +8,6 @@
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange.svg">
   <img alt="Linux and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg">
-  <a href="https://github.com/shree-crypto/Tidal/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shree-crypto/Tidal/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Status: research prototype" src="https://img.shields.io/badge/status-research%20prototype-yellow.svg">
 </p>
 
