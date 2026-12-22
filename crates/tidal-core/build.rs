@@ -51,7 +51,9 @@ fn main() {
     let mut b = cc::Build::new();
     common(&mut b);
     if full {
-        b.define("TIDAL_FULL_GGML", None).file("csrc/ggml_gpu.c");
+        b.define("TIDAL_FULL_GGML", None)
+            .file("csrc/ggml_gpu.c")
+            .file("csrc/ggml_graph.c");
     } else {
         b.file(v.join("src/ggml-quants.c"));
     }
@@ -98,6 +100,7 @@ fn build_ggml_gpu(v: &std::path::Path) {
         None => dir,
     };
     println!("cargo:rerun-if-changed=csrc/ggml_gpu.c");
+    println!("cargo:rerun-if-changed=csrc/ggml_graph.c");
     println!("cargo:rerun-if-env-changed=GGML_VULKAN_SHADERC_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=TIDAL_CUDA_ARCH");
     let mut c = cmake::Config::new("csrc/ggml-gpu");
