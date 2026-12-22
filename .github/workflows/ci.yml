@@ -79,13 +79,16 @@ jobs:
         run: cargo build --release -p tidal-cli --features vulkan --locked
       - name: Test GPU experts on ggml Vulkan (Mesa lavapipe)
         if: runner.os == 'Linux'
-        run: cargo test --release -p tidal-core --features vulkan --no-fail-fast -- --test-threads=1 gpu q4_1
+        # The graph test runs in the next step: lavapipe's emulated matrix cores
+        # (warp size 8) get rows 8+ of a batch matmul wrong, which real GPUs and
+        # lavapipe without matrix cores do not. The laptop kit checks real hardware.
+        run: cargo test --release -p tidal-core --features vulkan --no-fail-fast -- --test-threads=1 gpu q4_1 --skip gpu_graph
         env:
           TIDAL_REQUIRE_GPU: "1"
           # ggml hides CPU-type Vulkan devices unless asked
           GGML_VK_VISIBLE_DEVICES: "0"
       - name: Test the whole-pass GPU graph without matrix cores (lavapipe)
-        if: always() && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: cargo test --release -p tidal-core --features vulkan --no-fail-fast -- --test-threads=1 gpu_graph
         env:
           TIDAL_REQUIRE_GPU: "1"
