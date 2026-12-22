@@ -666,6 +666,11 @@ fn blocking_prefill_from_a_cold_cache_matches_a_warm_one() {
                 Some(w) => assert_eq!(w, &got, "cache={cache}"),
             }
         }
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn per_session_counters_and_priority_split() {
     let t = Tiny::new(Family::Qwen3Moe);
     let root = temp_dir("priority");
