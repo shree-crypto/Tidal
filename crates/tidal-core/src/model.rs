@@ -699,8 +699,12 @@ impl Model {
                 return None;
             }
             let (d, rows, cols) = self.mat(name);
+            let vector = rows == 1 || cols == 1;
             let (ty, data) = match d {
-                Dense::F32(w) => (
+                // norm vectors stay f32; f32 matrices go to the GPU as f16 like Tidal's own
+                // formats (suspected: ggml's cooperative-matrix f32 matmul gave wrong rows past
+                // the eighth token on a lavapipe that has cooperative matrices)
+                Dense::F32(w) if vector => (
                     ty::F32,
                     Cow::Borrowed(unsafe {
                         // SAFETY: plain f32 data reinterpreted as bytes
@@ -725,7 +729,7 @@ impl Model {
                     (ty::F16, Cow::Owned(b))
                 }
             };
-            let vec1 = ty == ty::F32 && (rows == 1 || cols == 1);
+            let vec1 = ty == ty::F32 && vector;
             Some(GpuWeight {
                 ty,
                 cols: if vec1 { rows * cols } else { cols },
