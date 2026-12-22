@@ -16,11 +16,20 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn packed(root: &Path) -> PathBuf {
+    packed_with(root, None)
+}
+
+/// A pack, with `template` as the chat template in its `tokenizer_config.json`.
+fn packed_with(root: &Path, template: Option<&str>) -> PathBuf {
     let t = Tiny::new(Family::Qwen3Moe);
     let (src, out) = (root.join("src"), root.join("pack"));
     std::fs::create_dir_all(&src).unwrap();
     write_checkpoint(&src, &t, 5);
     write_tokenizer(&src, t.vocab);
+    if let Some(tpl) = template {
+        let cfg = json!({"chat_template": tpl, "eos_token": "w254"});
+        std::fs::write(src.join("tokenizer_config.json"), cfg.to_string()).unwrap();
+    }
     let o = Command::new(env!("CARGO_BIN_EXE_tidal"))
         .args([
             "pack",
@@ -108,13 +117,14 @@ fn call(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, Valu
     (code, serde_json::from_str(&s).unwrap())
 }
 
-/// Read server-sent events until the stream ends; returns every `data:` payload.
+/// Read server-sent events until the stream ends; returns every `data:` payload (`[DONE]` as
+/// a JSON string).
 fn events(mut r: BufReader<TcpStream>) -> Vec<Value> {
     let mut out = Vec::new();
     let mut line = String::new();
     while r.read_line(&mut line).unwrap() > 0 {
         if let Some(d) = line.trim_end().strip_prefix("data: ") {
-            out.push(serde_json::from_str(d).unwrap());
+            out.push(serde_json::from_str(d).unwrap_or_else(|_| Value::String(d.into())));
         }
         line.clear();
     }
@@ -304,6 +314,113 @@ fn queue_bound_deadline_and_disconnect_cleanup() {
     assert!(made > 0 && made < 2000, "{made}");
     let h = wait_for(p, "idle", |h| h["slots_busy"] == 0 && h["connections"] == 1);
     assert_eq!(h["queued"], 0);
+    drop(srv);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A chat template over the tiny tokenizer's words: role markers are words it knows.
+const TEMPLATE: &str = "{% for m in messages %}{{ 'w1' if m.role == 'user' else 'w2' }} {{ m.content }} {% endfor %}{% if tools %}w3 {% endif %}{% if add_generation_prompt %}w4{% endif %}";
+
+#[test]
+fn openai_chat_completions() {
+    let root = temp_dir("serve-chat");
+    let pack = packed_with(&root, Some(TEMPLATE));
+    let srv = serve(&root, &pack, &["--alias", "tiny-moe"]);
+    let p = srv.port;
+    let (code, m) = call(p, "GET", "/v1/models", None);
+    assert_eq!(code, 200);
+    assert_eq!(m["data"][0]["id"], "tiny-moe");
+
+    let msgs = json!([
+        {"role": "user", "content": "w10 w11"},
+        {"role": "assistant", "content": "w12"},
+        {"role": "user", "content": [{"type": "text", "text": "w13"}]},
+    ]);
+    let body = json!({"model": "tiny-moe", "messages": msgs, "max_tokens": 12,
+                      "temperature": 0, "ignore_eos": true});
+    let (code, j) = call(p, "POST", "/v1/chat/completions", Some(&body));
+    assert_eq!(code, 200, "{j}");
+    assert_eq!(j["object"], "chat.completion");
+    assert!(j["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    let msg = &j["choices"][0]["message"];
+    assert_eq!(msg["role"], "assistant");
+    assert_eq!(j["choices"][0]["finish_reason"], "length");
+    assert_eq!(j["usage"]["completion_tokens"], 12);
+    // the template's prompt, sent as a plain completion, gives the same text
+    let (_, c) = call(
+        p,
+        "POST",
+        "/completion",
+        Some(
+            &json!({"prompt": "w1 w10 w11 w2 w12 w1 w13 w4", "n_predict": 12, "ignore_eos": true}),
+        ),
+    );
+    assert_eq!(c["content"], msg["content"]);
+    assert_eq!(j["usage"]["prompt_tokens"], c["tokens_evaluated"]);
+
+    // streamed: a role chunk, content chunks, a finish chunk, usage, [DONE]
+    let mut sb = body.clone();
+    sb["stream"] = true.into();
+    sb["stream_options"] = json!({"include_usage": true});
+    let (code, r) = send(p, "POST", "/v1/chat/completions", Some(&sb));
+    assert_eq!(code, 200);
+    let ev = events(r);
+    assert_eq!(ev.last().unwrap(), "[DONE]");
+    assert_eq!(ev[0]["choices"][0]["delta"]["role"], "assistant");
+    let text: String = ev
+        .iter()
+        .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, msg["content"].as_str().unwrap());
+    let fin = &ev[ev.len() - 3];
+    assert_eq!(fin["choices"][0]["finish_reason"], "length");
+    assert_eq!(
+        ev[ev.len() - 2]["usage"]["total_tokens"],
+        j["usage"]["total_tokens"]
+    );
+    assert!(ev.iter().all(|e| e == "[DONE]" || e["id"] == ev[0]["id"]));
+
+    // tools reach the template; with no tool call in the output the reply is plain content
+    let mut tb = body.clone();
+    tb["tools"] = json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]);
+    let (_, t) = call(p, "POST", "/v1/chat/completions", Some(&tb));
+    assert_eq!(
+        t["usage"]["prompt_tokens"].as_u64().unwrap(),
+        j["usage"]["prompt_tokens"].as_u64().unwrap() + 1
+    );
+    assert!(t["choices"][0]["message"].get("tool_calls").is_none());
+
+    for bad in [
+        json!({"messages": []}),
+        json!({"messages": msgs, "n": 2}),
+        json!({"messages": [{"content": "x"}]}),
+    ] {
+        assert_eq!(
+            call(p, "POST", "/v1/chat/completions", Some(&bad)).0,
+            400,
+            "{bad}"
+        );
+    }
+    drop(srv);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn chat_needs_a_template() {
+    let root = temp_dir("serve-notpl");
+    let pack = packed(&root);
+    let srv = serve(&root, &pack, &[]);
+    let (code, j) = call(
+        srv.port,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({"messages": [{"role": "user", "content": "w1"}]})),
+    );
+    assert_eq!(code, 400);
+    assert!(j["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--chat-template"));
     drop(srv);
     std::fs::remove_dir_all(&root).ok();
 }

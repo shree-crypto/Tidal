@@ -11,7 +11,10 @@
 //! requests.
 //!
 //! The native endpoint follows llama.cpp's server (`POST /completion` with `prompt`,
-//! `n_predict`, `stream`; `GET /health`), so its clients work unchanged.
+//! `n_predict`, `stream`; `GET /health`), so its clients work unchanged. `POST
+//! /v1/chat/completions` and `GET /v1/models` follow OpenAI's API (see [`chat`]).
+
+mod chat;
 
 use crate::http::{self, Request};
 use crate::{default_spill_dir, kv_mode, load_model, run_opts, tokenizer, Args};
@@ -110,6 +113,10 @@ struct Shared {
     family: String,
     max_deadline: Duration,
     default_max_tokens: usize,
+    /// the pack's chat template, for `/v1/chat/completions`
+    chat: Option<chat::Template>,
+    /// the model id reported by the OpenAI endpoints
+    model_name: String,
 }
 
 /// `tidal serve`: load the model, bind, and serve until killed.
@@ -130,7 +137,20 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
     anyhow::ensure!(slots > 0 && ctx > 1, "--slots and --ctx must be positive");
     let opts = run_opts(a)?;
     let kv = kv_mode(a)?;
-    let tk = Arc::new(tokenizer(&PathBuf::from(a.req("pack")?))?);
+    let pack = PathBuf::from(a.req("pack")?);
+    let tk = Arc::new(tokenizer(&pack)?);
+    let chat = chat::Template::load(&pack, a.get("chat-template"))?;
+    if chat.is_none() {
+        eprintln!("note: the pack has no chat template, so /v1/chat/completions needs --chat-template FILE");
+    }
+    let model_name = a.s(
+        "alias",
+        &pack
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "tidal".into()),
+    );
     let st = Arc::new(Status::default());
     st.slots.store(slots, Relaxed);
     let (jobs, rx) = mpsc::sync_channel::<Job>(queue);
@@ -178,6 +198,8 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
         family,
         max_deadline: Duration::from_secs_f64(a.n("deadline-s", 600.0f64)?),
         default_max_tokens: a.n("max-tokens", 512usize)?,
+        chat,
+        model_name,
     });
     let max_conns = slots + queue + 16;
     for conn in listener.incoming() {
@@ -243,7 +265,9 @@ fn handle(s: &TcpStream, sh: &Shared) {
     let r = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => http::json(s, 200, &health(sh)),
         ("POST", "/completion") | ("POST", "/completions") => completion(s, sh, &req),
-        (_, "/health" | "/completion" | "/completions") => {
+        ("POST", "/v1/chat/completions") => chat::chat(s, sh, &req),
+        ("GET", "/v1/models") => chat::models(s, sh),
+        (_, "/health" | "/completion" | "/completions" | "/v1/chat/completions" | "/v1/models") => {
             http::error(s, 405, "method not allowed")
         }
         _ => http::error(s, 404, &format!("no route {} {}", req.method, req.path)),

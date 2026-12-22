@@ -102,7 +102,7 @@ Other commands:
 | `tidal profile` | score every expert's base-plane error into `profile.bin` (after PagedMoE) |
 | `tidal run` | generate text for one prompt |
 | `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
-| `tidal serve` | local HTTP server with streaming, see [docs/SERVER.md](docs/SERVER.md) |
+| `tidal serve` | local HTTP server: llama.cpp-style `/completion` and OpenAI-style `/v1/chat/completions`, streaming; see [docs/SERVER.md](docs/SERVER.md) |
 | `tidal ppl` | perplexity on a text file through the real decode path |
 | `tidal logits` | dump logits for parity checks |
 | `tidal info`, `tidal devices` | pack details, accelerator plugins |
@@ -226,7 +226,9 @@ listed in [NOTICE](NOTICE):
 - Shared-prefix KV blocks follow [vLLM](https://github.com/vllm-project/vllm)'s design,
   Apache-2.0.
 - `tidal serve` speaks [llama.cpp](https://github.com/ggml-org/llama.cpp)'s server format for
-  `/completion` and `/health` (the API only; no code is copied).
+  `/completion` and `/health` and OpenAI's chat completions format, and renders chat templates
+  as Hugging Face transformers does, with [minijinja](https://github.com/mitsuhiko/minijinja)
+  (Apache-2.0). APIs only; no code is copied.
 
 ## Contributing
 

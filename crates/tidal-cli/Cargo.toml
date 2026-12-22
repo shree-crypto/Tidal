@@ -20,8 +20,11 @@ path = "src/main.rs"
 tidal-core = { path = "../tidal-core" }
 anyhow.workspace = true
 rayon.workspace = true
-serde_json.workspace = true
+# keys in the order given, as Python's json.dumps writes them in chat templates
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokenizers.workspace = true
+minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
 
 [dev-dependencies]
 half.workspace = true

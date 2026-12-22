@@ -31,6 +31,8 @@ over to the next request in that slot.
 | `--max-tokens` | `512` | token limit when a request gives none |
 | `--deadline-s` | `600` | longest a request may take, queue time included |
 | `--mem-gb`, `--reserve-mb`, `--cache-mb` | | RAM budget, as for `tidal bench` |
+| `--chat-template` | the pack's | a Jinja chat template file for `/v1/chat/completions` |
+| `--alias` | pack folder name | the model id the OpenAI endpoints report |
 
 All run options (`--mode`, `--budget-mb`, `--kv`, ...) apply to every request.
 
@@ -77,9 +79,53 @@ Text can lag tokens by a partial character or by a held-back piece that might be
 Errors use OpenAI's shape: `{"error": {"code": 400, "message": "...", "type": "..."}}`. A job
 whose deadline passes while it is still queued gets `504`.
 
+## `POST /v1/chat/completions`
+
+OpenAI's chat completions API, so OpenAI client libraries work with `base_url` set to
+`http://127.0.0.1:8080/v1`.
+
+```sh
+curl -N localhost:8080/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hi"}], "stream": true}'
+```
+
+The messages become a prompt through the model's own chat template: `chat_template.jinja` in the
+pack, else `chat_template` in its `tokenizer_config.json` (`tidal pack` copies both from the
+checkpoint), else `--chat-template FILE`. Templates render as in Hugging Face transformers'
+`apply_chat_template`: the same Jinja settings, `raise_exception`, `strftime_now`, a `tojson` that
+writes what Python's `json.dumps` writes, and `{% generation %}` blocks. The test
+`real_templates_match_transformers` checks the Qwen3-MoE, Mixtral-Instruct and OLMoE-Instruct
+templates against transformers' output, character for character.
+
+| Field | Default | |
+|---|---|---|
+| `messages` | required | `content` may be a string or text parts |
+| `max_completion_tokens` (or `max_tokens`) | `--max-tokens` | |
+| `stream`, `stream_options.include_usage` | `false` | |
+| `temperature` | `1` | as OpenAI |
+| `top_p`, `seed`, `stop` | | as for `/completion` |
+| `tools`, `tool_choice` | | tools are passed to the template; `tool_choice: "none"` leaves them out |
+| `chat_template_kwargs` | | extra template variables, as in vLLM, for example `{"enable_thinking": false}` for Qwen3 |
+| `deadline_ms`, `ignore_eos` | | as for `/completion` |
+
+`n` must be 1; `model` is accepted and ignored. The reply has `choices[0].message`, `usage`, and
+`tidal_finish` with the engine's own reason (`deadline` shows as `length` in `finish_reason`).
+
+Tool calls are read from the two common output formats: Hermes/Qwen
+(`<tool_call>{"name": ..., "arguments": {...}}</tool_call>`) and Mistral
+(`[TOOL_CALLS] [{"name": ..., "arguments": {...}}]`). Found calls are returned as
+`message.tool_calls` with ids `call_...` and `finish_reason: "tool_calls"`. When streaming with
+tools, text that may start a tool call is held back; the calls come in one delta at the end.
+Assistant `tool_calls` in the request may carry `arguments` as a JSON string, as OpenAI sends them;
+it is parsed into an object for the template.
+
+`GET /v1/models` lists the one model.
+
 ## Limits
 
 - One request per connection (every reply closes it); request bodies need `Content-Length`.
 - Prefill is not split into chunks, so a long prompt holds up decoding for the other slots
   while it runs, and its job can only be cancelled after the prefill.
 - A client that disconnects is noticed at its next token, or within 100 ms while it waits.
+- Chat content is text only. Tool-call markers that the tokenizer treats as special tokens are
+  dropped when decoding, so such calls are not found.
+- `<think>` blocks from reasoning models stay in `content`.
