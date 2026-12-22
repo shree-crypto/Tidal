@@ -15,6 +15,7 @@ typedef struct tg_ctx {
     struct ggml_context * bank_ctx;
     struct ggml_tensor * gate, * up, * down; // [cols, rows, slots] Q4_1
     ggml_gallocr_t alloc;
+    ggml_backend_buffer_t pin; // pinned host staging for one layer's inputs and output (may be NULL)
     int64_t hidden, inter;
     int32_t slots;
     char name[256];
@@ -61,8 +62,8 @@ tg_ctx * tg_open(int64_t hidden, int64_t inter, int32_t slots, char * err, size_
 const char * tg_name(const tg_ctx * c) { return c->name; }
 size_t tg_slot_bytes(const tg_ctx * c) { return c->gate->nb[2] + c->up->nb[2] + c->down->nb[2]; }
 
-// Queue one expert's three matrices (Q4_1 blocks, row-major) for a slot. The copy is queued, not
-// waited for: the caller keeps the three buffers alive until the next tg_moe returns.
+// Queue one expert's three matrices (Q4_1 blocks, row-major) for a slot. The caller keeps the three
+// buffers alive until the next tg_moe returns (ggml's Vulkan backend waits on these copies anyway).
 int tg_upload(tg_ctx * c, int32_t slot, const void * gate, const void * up, const void * down) {
     if (slot < 0 || slot >= c->slots) return -1;
     ggml_backend_tensor_set_async(c->backend, c->gate, gate, slot * c->gate->nb[2], c->gate->nb[2]);
@@ -95,14 +96,31 @@ int tg_moe(tg_ctx * c, const float * x, int32_t n_tokens, const int32_t * ids, c
     ggml_build_forward_expand(gf, sum);
     int rc = 0;
     if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { rc = -2; goto done; }
-    // queue the inputs, the graph and the read-back, then wait once (llama.cpp's scheduler does
-    // the same); a blocking copy each would be five GPU round trips per layer
-    ggml_backend_tensor_set_async(c->backend, tx, x, 0, ggml_nbytes(tx));
-    ggml_backend_tensor_set_async(c->backend, tid, ids, 0, ggml_nbytes(tid));
-    ggml_backend_tensor_set_async(c->backend, tw, w, 0, ggml_nbytes(tw));
-    if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) { rc = -3; goto done; }
-    ggml_backend_tensor_get_async(c->backend, sum, out, 0, ggml_nbytes(sum));
-    ggml_backend_synchronize(c->backend);
+    {
+        // queue the inputs, the graph and the read-back, then wait once (llama.cpp's scheduler
+        // does the same). ggml's Vulkan backend waits on each copy from ordinary memory, so the
+        // copies go through pinned host memory.
+        size_t o_id = ggml_nbytes(tx), o_w = o_id + ggml_nbytes(tid), o_out = GGML_PAD(o_w + ggml_nbytes(tw), 64),
+               total = o_out + ggml_nbytes(sum);
+        if (!c->pin || ggml_backend_buffer_get_size(c->pin) < total) {
+            if (c->pin) ggml_backend_buffer_free(c->pin);
+            ggml_backend_buffer_type_t ht = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(c->backend));
+            c->pin = ht ? ggml_backend_buft_alloc_buffer(ht, total + total / 2) : NULL;
+        }
+        uint8_t * heap = NULL;
+        uint8_t * b = c->pin ? (uint8_t *)ggml_backend_buffer_get_base(c->pin) : (heap = malloc(total));
+        memcpy(b, x, ggml_nbytes(tx));
+        memcpy(b + o_id, ids, ggml_nbytes(tid));
+        memcpy(b + o_w, w, ggml_nbytes(tw));
+        ggml_backend_tensor_set_async(c->backend, tx, b, 0, ggml_nbytes(tx));
+        ggml_backend_tensor_set_async(c->backend, tid, b + o_id, 0, ggml_nbytes(tid));
+        ggml_backend_tensor_set_async(c->backend, tw, b + o_w, 0, ggml_nbytes(tw));
+        if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) { free(heap); rc = -3; goto done; }
+        ggml_backend_tensor_get_async(c->backend, sum, b + o_out, 0, ggml_nbytes(sum));
+        ggml_backend_synchronize(c->backend);
+        memcpy(out, b + o_out, ggml_nbytes(sum));
+        free(heap);
+    }
 done:
     if (rc) ggml_backend_synchronize(c->backend); // queued uploads still read the caller's buffers
     ggml_free(g);
@@ -114,6 +132,7 @@ void tg_sync(tg_ctx * c) { ggml_backend_synchronize(c->backend); }
 void tg_close(tg_ctx * c) {
     if (!c) return;
     ggml_gallocr_free(c->alloc);
+    if (c->pin) ggml_backend_buffer_free(c->pin);
     ggml_backend_buffer_free(c->bank_buf);
     ggml_free(c->bank_ctx);
     ggml_backend_free(c->backend);
