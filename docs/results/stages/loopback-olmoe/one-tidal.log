@@ -1,0 +1,2 @@
+stage: layers 0..16 of 16: dense 0.329 GB, base planes 2.013 GB in RAM
+driver: TTFT 1.06s, gap p50 77.9 ms p95 85.1 ms, 0 wire bytes/token, driver RSS 2.68 GB, stages RSS [] GB, reconnects 0, replayed 0

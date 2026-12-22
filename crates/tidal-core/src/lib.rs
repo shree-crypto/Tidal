@@ -20,6 +20,8 @@
 //! - [`profile`]: per-expert base tables and error scores (`profile.bin`, from PagedMoE).
 //! - [`model`]: the forward pass and the per-token refinement policy ([`model::Model`]).
 //! - [`sched`]: several agents on one model, with KV spill and memory lending on pause.
+//! - [`stage`]: one model split into layer-range stages in separate processes or machines,
+//!   with per-stage KV, checkpoints, replay on peer loss and an at-most-once action journal.
 //! - `pjrt`, `hf3fs` (Linux, behind the `pjrt` and `hf3fs` features): accelerator plugins and the
 //!   DeepSeek 3FS reader; both untested on real devices.
 //!
@@ -46,4 +48,5 @@ pub mod power;
 pub mod profile;
 pub mod quant;
 pub mod sched;
+pub mod stage;
 pub mod store;
