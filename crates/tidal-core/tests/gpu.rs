@@ -114,7 +114,22 @@ fn gpu_graph_matches_cpu() {
                     la.extend(cpu.forward(&mut a, &[t], &opts, false));
                     lb.extend(gpu.forward(&mut b, &[t], &opts, false));
                 }
-                let n = toks.len() + more.len();
+                // speculative decoding: check 3 guesses in one pass, keep 1, go on from there
+                let guess = [17u32, 230, 64];
+                let ga = cpu.forward(&mut a, &guess, &opts, true);
+                let gb = gpu.forward(&mut b, &guess, &opts, true);
+                let keep = a.kv.len - 2;
+                a.rollback(keep);
+                b.rollback(keep);
+                la.extend(cpu.forward(&mut a, &[3], &opts, false));
+                lb.extend(gpu.forward(&mut b, &[3], &opts, false));
+                let dg = max_rel_diff(&ga, &gb);
+                if dg >= 0.08 {
+                    failed.push(format!(
+                        "flash {fa} {fam:?} {decode:?}: guess check differs by {dg}"
+                    ));
+                }
+                let n = toks.len() + more.len() + 1;
                 let v = la.len() / n;
                 let rows: Vec<String> = (0..n)
                     .map(|i| {
