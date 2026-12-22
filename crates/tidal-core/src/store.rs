@@ -489,6 +489,24 @@ impl ExpertStore {
         }
     }
 
+    /// Like `try_low`, but if the planes are being read, wait for them until `until`.
+    pub fn wait_low(
+        &self,
+        l: usize,
+        e: usize,
+        until: std::time::Instant,
+    ) -> Option<Arc<AlignedBuf>> {
+        {
+            let mut c = self.cache.0.lock();
+            while matches!(c.map.get(&self.key(l, e)), Some(Entry::Loading)) {
+                if self.cache.1.wait_until(&mut c, until).timed_out() {
+                    break;
+                }
+            }
+        }
+        self.try_low(l, e)
+    }
+
     /// Cache state of an expert's low planes: 0 absent, 1 loading, 2 ready.
     pub fn state(&self, l: usize, e: usize) -> u8 {
         if self.pinned.contains_key(&self.key(l, e)) {

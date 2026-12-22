@@ -19,6 +19,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// How experts run: base plane only, always refined, or refined within a budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +84,11 @@ pub struct RunOpts {
     pub refine_top: usize,
     /// SSD bytes that may be queued per decode token (Tidal mode)
     pub budget_bytes: usize,
+    /// Tidal mode: the longest a decode step waits per layer, in microseconds, for refinements
+    /// already being read, after the layer's other experts have run. 0: never wait. The CPU
+    /// kernels are fast enough that a layer can finish before its reads do; this bounds what a
+    /// slow disk can cost (layers x this) and keeps most of the refinements.
+    pub wait_us: u64,
     /// predict the next layer's experts with its router on the current hidden state and queue
     /// their refinements one layer early (pre-gating; prior art, used here to hide read latency)
     pub lookahead: bool,
@@ -118,6 +124,7 @@ impl Default for RunOpts {
             prefill_full: true,
             refine_top: 2,
             budget_bytes: 25_000_000,
+            wait_us: 1000,
             lookahead: true,
             prefetch_hot: true,
             refine_rank: RefineRank::Profile,
@@ -988,7 +995,14 @@ impl Model {
             return out;
         }
         if self.store.panels() {
-            for uses in self.experts_panel(l, plan, x, n, blocking, &count_blocking, &mut out) {
+            // a plane still being read may be used if the decode rule would use it from RAM
+            let late = |uses: &[ExpertUse]| {
+                opts.decode == Precision::Tidal
+                    && (opts.use_resident || uses.iter().any(|u| u.2 < opts.refine_top))
+            };
+            let wait = Duration::from_micros(if decode { opts.wait_us } else { 0 });
+            let blocking = blocking.then_some(&count_blocking as &dyn Fn(&[ExpertUse], bool));
+            for uses in self.experts_panel(l, plan, x, n, blocking, (&late, wait), &mut out) {
                 // refined after all: the planes came while the layer's other experts ran
                 if decode {
                     self.stats.all_refined.fetch_add(uses.len() as u64, Relaxed);
@@ -1027,8 +1041,8 @@ impl Model {
     /// Run the planned experts on the panel kernels and add their outputs to `out`. All threads
     /// share the rows of all experts, so two chosen experts keep four threads busy. In blocking
     /// modes the experts whose planes are in RAM run first, while the rest load. Otherwise the
-    /// experts whose planes are being read run last and use them if they have arrived by then;
-    /// nothing waits. Returns the uses of the experts refined that way.
+    /// experts whose planes are being read run last and use them if they arrive within `wait`
+    /// of the others finishing. Returns the uses of the experts refined that way.
     #[allow(clippy::too_many_arguments)]
     fn experts_panel(
         &self,
@@ -1036,8 +1050,8 @@ impl Model {
         mut plan: Vec<(usize, Vec<ExpertUse>, Option<Arc<AlignedBuf>>)>,
         x: &[f32],
         n: usize,
-        blocking: bool,
-        count_blocking: &dyn Fn(&[ExpertUse], bool),
+        blocking: Option<&dyn Fn(&[ExpertUse], bool)>,
+        (may_late, wait): (&dyn Fn(&[ExpertUse]) -> bool, Duration),
         out: &mut [f32],
     ) -> Vec<Vec<ExpertUse>> {
         let (h, inter) = (self.cfg.hidden, self.cfg.inter);
@@ -1066,7 +1080,7 @@ impl Model {
         while !todo.is_empty() {
             round += 1;
             let mut now = std::mem::take(&mut todo);
-            if blocking {
+            if let Some(count_blocking) = blocking {
                 (now, todo) = now
                     .into_iter()
                     .partition(|&i| plan[i].2.is_some() || self.store.state(l, plan[i].0) == 2);
@@ -1079,16 +1093,18 @@ impl Model {
                     count_blocking(&p.1, p.2.is_some());
                 }
             } else if round == 1 {
-                (now, todo) = now
-                    .into_iter()
-                    .partition(|&i| plan[i].2.is_some() || self.store.state(l, plan[i].0) == 0);
+                (now, todo) = now.into_iter().partition(|&i| {
+                    let (e, uses, low) = &plan[i];
+                    low.is_some() || !may_late(uses) || self.store.state(l, *e) != 1
+                });
                 if now.is_empty() {
                     std::mem::swap(&mut now, &mut todo);
                 }
             } else {
+                let until = std::time::Instant::now() + wait;
                 for &i in &now {
                     let p = &mut plan[i];
-                    p.2 = self.store.try_low(l, p.0);
+                    p.2 = self.store.wait_low(l, p.0, until);
                     if p.2.is_some() {
                         late.push(p.1.clone());
                     }
