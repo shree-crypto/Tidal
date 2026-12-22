@@ -12,6 +12,7 @@
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
 //!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
+//!                [--lend-min-pause N]  (lend only pauses predicted to last N+ steps; 0: always lend)
 //!                [--spill incremental|full]  (incremental: a pause writes only the KV added since the last one)
 //!                [--kv-account reserve|used]  (used: charge each agent its KV pages, not --ctx; the cache
 //!                                             gets the rest and shrinks as sessions grow)
@@ -907,6 +908,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         a.n("guard", 0.25f64)?,
         spill,
     )?;
+    eng.lend_min_pause = a.n("lend-min-pause", 0.0f64)?;
     eng.incremental_spill = match a.s("spill", "incremental").as_str() {
         "incremental" => true,
         "full" => false,
@@ -1014,6 +1016,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
             opts.budget_bytes = g.budget(0);
         }
         // resume agents whose pause is over; restore working sets of those about to resume
+        eng.clock = step as u64;
         for i in 0..n_agents {
             if restore && eng.agents[i].paused && step + restore_lead == expect_at[i] {
                 eng.prepare_resume(i);
@@ -1203,6 +1206,9 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "refused_reads": eng.model.store.stats.refused.load(Relaxed),
         "pauses": ls.pauses, "kv_spill_mb": ls.spill_bytes as f64 / 1e6, "kv_restore_mb": ls.restore_bytes as f64 / 1e6,
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,
+        "lend_min_pause": eng.lend_min_pause,
+        "lend_skipped": ls.lend_skipped, "resume_wait_s": ls.resume_wait_s, "resume_wait_max_s": ls.resume_wait_max_s,
+        "spill": a.s("spill", "incremental"),
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
         "threads": rayon::current_num_threads(),
         "gpu": gpu_info(&eng.model), "gpu_uploads": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),

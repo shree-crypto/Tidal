@@ -298,6 +298,13 @@ files when it is dropped. On Linux each spill is written through to the device a
 page cache (`fdatasync` + `POSIX_FADV_DONTNEED`), since its RAM was lent to the refinement cache;
 other systems keep or drop the pages as they like.
 
+### Adaptive lending (`bench --lend-min-pause N`)
+
+Each agent keeps a running estimate of its pause length in engine steps (`Agent::pause_est`, the
+average of the last estimate and the latest pause). A pause predicted shorter than `N` steps is
+not lent: the KV stays in RAM, so nothing is written, read back or waited for, and the cache does
+not churn for a few steps. The first pause of an agent is always lent.
+
 ### Charging KV by the pages it holds (`bench --kv-account used`)
 
 By default each active agent is charged a fixed reservation of `--ctx` positions, whatever its

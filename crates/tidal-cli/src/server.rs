@@ -234,8 +234,10 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
             Ok(mut eng) => {
                 eng.restore_slots = restore_slots;
                 let info = (eng.model.cfg.vocab, eng.model.cfg.family.clone());
-                ready_tx.send(Ok(info)).ok();
+                // ready before the main thread hears of it, so /health never says "loading" after
+                // the address is printed
                 st2.ready.store(true, Relaxed);
+                ready_tx.send(Ok(info)).ok();
                 let lim = Limits { kv, ctx, park_ttl };
                 run_engine(eng, &tk2, &opts, &lim, rx, crx, &st2);
             }

@@ -348,3 +348,27 @@ fn incremental_spill_writes_only_new_kv_on_the_second_pause() {
     );
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn adaptive_lending_keeps_short_pauses_in_ram() {
+    let (root, mut e) = engine("sched-adaptive", true, 0.25);
+    e.lend_min_pause = 4.0;
+    paused_agent_matches(&mut e, |e| {
+        // first pause: nothing known yet, so it is lent; it lasts one step
+        e.clock = 10;
+        e.pause(0).unwrap();
+        assert!(e.agents[0].spilled);
+        e.clock = 11;
+        e.resume(0).unwrap();
+        assert_eq!(e.agents[0].pause_est, 1.0);
+        // second pause is predicted short: KV stays in RAM, nothing is written
+        let written = e.stats.spill_bytes;
+        e.pause(0).unwrap();
+        assert!(e.agents[0].paused && !e.agents[0].spilled);
+        assert_eq!(e.stats.spill_bytes, written);
+        assert_eq!(e.stats.lend_skipped, 1);
+        e.clock = 12;
+        e.resume(0).unwrap();
+    });
+    std::fs::remove_dir_all(&root).ok();
+}
