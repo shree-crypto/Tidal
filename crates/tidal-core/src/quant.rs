@@ -18,6 +18,7 @@
 
 use half::f16;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 /// Weights per quantisation group (all Tidal formats).
@@ -395,6 +396,39 @@ fn has_avx2() -> bool {
 fn token_reuse() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| std::env::var_os("TIDAL_NO_TOKEN_REUSE").is_none())
+}
+
+/// Attention's q, k and v share one activation quantisation and one parallel region, unless
+/// `TIDAL_NO_FUSED_QKV` is set.
+pub fn fused_qkv() -> bool {
+    toggle(&FUSED_QKV, "TIDAL_NO_FUSED_QKV")
+}
+
+/// Experts' rows are split over threads (as llama.cpp's `mul_mat_id` does) instead of one
+/// expert per thread, unless `TIDAL_NO_ROW_SPLIT` is set.
+pub fn row_split() -> bool {
+    toggle(&ROW_SPLIT, "TIDAL_NO_ROW_SPLIT")
+}
+
+static FUSED_QKV: AtomicU8 = AtomicU8::new(UNSET);
+static ROW_SPLIT: AtomicU8 = AtomicU8::new(UNSET);
+const UNSET: u8 = 2;
+
+fn toggle(f: &AtomicU8, off_var: &str) -> bool {
+    match f.load(Relaxed) {
+        UNSET => {
+            let on = std::env::var_os(off_var).is_none();
+            f.store(on as u8, Relaxed);
+            on
+        }
+        v => v == 1,
+    }
+}
+
+/// Switch the kernel options in a running process (for in-process A/B benchmarks).
+pub fn set_kernel_options(fused_qkv: bool, row_split: bool) {
+    FUSED_QKV.store(fused_qkv as u8, Relaxed);
+    ROW_SPLIT.store(row_split as u8, Relaxed);
 }
 
 /// True if the AVX-VNNI kernels may run: AVX2, FMA and F16C (unless `TIDAL_NO_SIMD`) plus
@@ -1073,113 +1107,196 @@ pub enum Dense<'a> {
     Gg(crate::ggml::GgType, &'a [u8]),
 }
 
+/// True if `w` multiplies int8-quantised activations (an [`Xq`]), so several matrices with the
+/// same input can share one quantisation.
+pub fn dense_uses_xq(w: &Dense) -> bool {
+    matches!(w, Dense::Q4(..) | Dense::Q8(_))
+}
+
+/// Rows per parallel work item in the dense matmuls.
+const CH: usize = 16;
+
+/// Rows `r0..r0 + o.len() / n` of `W . x`, written as a `[rows][n]` tile into `o`.
+fn dense_tile(w: &Dense, cols: usize, x: &[f32], xq: Option<&Xq>, n: usize, r0: usize, o: &mut [f32]) {
+    let rn = o.len() / n;
+    match w {
+        Dense::Q4(base, low) => {
+            let xq = xq.expect("Q4 needs quantised activations");
+            let bpr = (cols / G) * BASE_GROUP;
+            let lpr = (cols / G) * LOW_GROUP;
+            let (b, l) = (
+                &base[r0 * bpr..(r0 + rn) * bpr],
+                Some(&low[r0 * lpr..(r0 + rn) * lpr]),
+            );
+            if n == 1 {
+                // a [1][rn] tile is already [rn][1]
+                matmul_nested(b, l, rn, cols, xq, o);
+                return;
+            }
+            let mut t = vec![0f32; rn * n];
+            matmul_nested(b, l, rn, cols, xq, &mut t);
+            for bb in 0..n {
+                for i in 0..rn {
+                    o[i * n + bb] = t[bb * rn + i];
+                }
+            }
+        }
+        Dense::Q8(wq) => {
+            let xq = xq.expect("Q8 needs quantised activations");
+            let bpr = (cols / G) * Q8_GROUP;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() && rn.is_multiple_of(4) {
+                for i in (0..rn).step_by(4) {
+                    let wp: [*const u8; 4] =
+                        std::array::from_fn(|k| wq[(r0 + i + k) * bpr..].as_ptr());
+                    for b in 0..n {
+                        let (qs, d, _) = xq.row(b);
+                        // SAFETY: CPU features checked; each pointer starts a full row of
+                        // `wq` (length asserted by the caller) and `xq` has `cols` codes per row.
+                        let v = unsafe {
+                            if has_vnni() {
+                                avx2::dot_q8_rows_vnni::<4>(wp, qs, d)
+                            } else {
+                                avx2::dot_q8_rows::<4>(wp, qs, d)
+                            }
+                        };
+                        for k in 0..4 {
+                            o[(i + k) * n + b] = v[k];
+                        }
+                    }
+                }
+                return;
+            }
+            for i in 0..rn {
+                let wr = &wq[(r0 + i) * bpr..(r0 + i + 1) * bpr];
+                for b in 0..n {
+                    let (qs, d, _) = xq.row(b);
+                    o[i * n + b] = dot_q8(wr, qs, d);
+                }
+            }
+        }
+        Dense::Bf16(wb) => {
+            for i in 0..rn {
+                let wr = &wb[(r0 + i) * cols..(r0 + i + 1) * cols];
+                for b in 0..n {
+                    o[i * n + b] = dot_bf16(wr, &x[b * cols..(b + 1) * cols]);
+                }
+            }
+        }
+        Dense::F32(wf) => {
+            for i in 0..rn {
+                let wr = &wf[(r0 + i) * cols..(r0 + i + 1) * cols];
+                for b in 0..n {
+                    let xb = &x[b * cols..(b + 1) * cols];
+                    o[i * n + b] = wr.iter().zip(xb).map(|(a, c)| a * c).sum();
+                }
+            }
+        }
+        Dense::Gg(..) => unreachable!("ggml matrices go through ggml::matmul"),
+    }
+}
+
+fn check_dense(w: &Dense, rows: usize, cols: usize) {
+    if let Dense::Q8(wq) = w {
+        assert!(
+            wq.len() >= rows * (cols / G) * Q8_GROUP,
+            "Q8 matrix shorter than {rows}x{cols}"
+        );
+    }
+}
+
 /// `y[b][r] = W[r] . x[b]`, parallel over rows. x is f32 [n, cols].
 pub fn matmul_dense(w: &Dense, rows: usize, cols: usize, x: &[f32], n: usize, out: &mut [f32]) {
+    matmul_dense_xq(w, rows, cols, x, None, n, out)
+}
+
+/// As [`matmul_dense`], reusing `xq` (the int8 quantisation of `x`) if given.
+pub fn matmul_dense_xq(
+    w: &Dense,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    xq: Option<&Xq>,
+    n: usize,
+    out: &mut [f32],
+) {
     if let Dense::Gg(t, data) = w {
         crate::ggml::matmul(*t, data, rows, cols, x, n, out);
         return;
     }
-    const CH: usize = 16;
-    let mut tmp = vec![0f32; rows * n];
-    match w {
-        Dense::Q4(base, low) => {
-            let xq = Xq::new(x, n, cols);
-            let bpr = (cols / G) * BASE_GROUP;
-            let lpr = (cols / G) * LOW_GROUP;
-            // out is [n][rows]; compute per chunk of rows into a [rows_chunk][n] tile via matmul_nested
-            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
-                let r0 = c * CH;
-                let rn = o.len() / n;
-                let mut t = vec![0f32; rn * n];
-                matmul_nested(
-                    &base[r0 * bpr..(r0 + rn) * bpr],
-                    Some(&low[r0 * lpr..(r0 + rn) * lpr]),
-                    rn,
-                    cols,
-                    &xq,
-                    &mut t,
-                );
-                for b in 0..n {
-                    for i in 0..rn {
-                        o[i * n + b] = t[b * rn + i];
-                    }
-                }
-            });
+    check_dense(w, rows, cols);
+    let own;
+    let xq = match xq {
+        Some(q) => Some(q),
+        None if dense_uses_xq(w) => {
+            own = Xq::new(x, n, cols);
+            Some(&own)
         }
-        Dense::Q8(wq) => {
-            let xq = Xq::new(x, n, cols);
-            let bpr = (cols / G) * Q8_GROUP;
-            assert!(
-                wq.len() >= rows * bpr,
-                "Q8 matrix shorter than {rows}x{cols}"
-            );
-            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
-                let r0 = c * CH;
-                let rn = o.len() / n;
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2() && rn.is_multiple_of(4) {
-                    for i in (0..rn).step_by(4) {
-                        let wp: [*const u8; 4] =
-                            std::array::from_fn(|k| wq[(r0 + i + k) * bpr..].as_ptr());
-                        for b in 0..n {
-                            let (qs, d, _) = xq.row(b);
-                            // SAFETY: CPU features checked; each pointer starts a full row of
-                            // `wq` (length asserted above) and `xq` has `cols` codes per row.
-                            let v = unsafe {
-                                if has_vnni() {
-                                    avx2::dot_q8_rows_vnni::<4>(wp, qs, d)
-                                } else {
-                                    avx2::dot_q8_rows::<4>(wp, qs, d)
-                                }
-                            };
-                            for k in 0..4 {
-                                o[(i + k) * n + b] = v[k];
-                            }
-                        }
-                    }
-                    return;
-                }
-                for i in 0..rn {
-                    let wr = &wq[(r0 + i) * bpr..(r0 + i + 1) * bpr];
-                    for b in 0..n {
-                        let (qs, d, _) = xq.row(b);
-                        o[i * n + b] = dot_q8(wr, qs, d);
-                    }
-                }
-            });
-        }
-        Dense::Bf16(wb) => {
-            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
-                let r0 = c * CH;
-                let rn = o.len() / n;
-                for i in 0..rn {
-                    let wr = &wb[(r0 + i) * cols..(r0 + i + 1) * cols];
-                    for b in 0..n {
-                        o[i * n + b] = dot_bf16(wr, &x[b * cols..(b + 1) * cols]);
-                    }
-                }
-            });
-        }
-        Dense::F32(wf) => {
-            tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
-                let r0 = c * CH;
-                let rn = o.len() / n;
-                for i in 0..rn {
-                    let wr = &wf[(r0 + i) * cols..(r0 + i + 1) * cols];
-                    for b in 0..n {
-                        let xb = &x[b * cols..(b + 1) * cols];
-                        o[i * n + b] = wr.iter().zip(xb).map(|(a, c)| a * c).sum();
-                    }
-                }
-            });
-        }
-        Dense::Gg(..) => unreachable!(),
+        None => None,
+    };
+    if n == 1 {
+        // [rows][1] is already the output layout: no tile buffer and no transpose
+        out.par_chunks_mut(CH)
+            .enumerate()
+            .for_each(|(c, o)| dense_tile(w, cols, x, xq, 1, c * CH, o));
+        return;
     }
+    let mut tmp = vec![0f32; rows * n];
+    tmp.par_chunks_mut(CH * n)
+        .enumerate()
+        .for_each(|(c, o)| dense_tile(w, cols, x, xq, n, c * CH, o));
     // tmp is [rows][n]; transpose to [n][rows]
     for r in 0..rows {
         for b in 0..n {
             out[b * rows + r] = tmp[r * n + b];
         }
+    }
+}
+
+/// Several matrices with the same input (attention's q, k and v): the input is quantised once
+/// and all their rows run in one parallel region. Each `outs[i]` is `[n][ws[i].1]`. Falls back
+/// to one [`matmul_dense`] per matrix for ggml matrices or row counts that are not a multiple of
+/// the work-item size.
+pub fn matmul_dense_multi(ws: &[(Dense, usize)], cols: usize, x: &[f32], n: usize, outs: &mut [&mut [f32]]) {
+    assert_eq!(ws.len(), outs.len());
+    let fused = ws.iter().all(|(w, r)| !matches!(w, Dense::Gg(..)) && r.is_multiple_of(CH));
+    let share = ws.iter().any(|(w, _)| dense_uses_xq(w));
+    let xq = share.then(|| Xq::new(x, n, cols));
+    if !fused {
+        for ((w, rows), o) in ws.iter().zip(outs.iter_mut()) {
+            let q = xq.as_ref().filter(|_| dense_uses_xq(w));
+            matmul_dense_xq(w, *rows, cols, x, q, n, o);
+        }
+        return;
+    }
+    for (w, rows) in ws {
+        check_dense(w, *rows, cols);
+    }
+    // one work list over the rows of every matrix, each item a CH-row tile of one matrix
+    let total: usize = ws.iter().map(|(_, r)| r * n).sum();
+    let mut tmp = vec![0f32; total];
+    let mut items: Vec<(usize, usize, &mut [f32])> = Vec::with_capacity(total / (CH * n) + 1);
+    let mut rest: &mut [f32] = &mut tmp;
+    for (i, (_, rows)) in ws.iter().enumerate() {
+        let (mine, tail) = rest.split_at_mut(rows * n);
+        rest = tail;
+        for (c, o) in mine.chunks_mut(CH * n).enumerate() {
+            items.push((i, c * CH, o));
+        }
+    }
+    items.into_par_iter().for_each(|(i, r0, o)| {
+        let w = &ws[i].0;
+        dense_tile(w, cols, x, xq.as_ref().filter(|_| dense_uses_xq(w)), n, r0, o)
+    });
+    let mut off = 0;
+    for ((_, rows), out) in ws.iter().zip(outs.iter_mut()) {
+        let t = &tmp[off..off + rows * n];
+        for r in 0..*rows {
+            for b in 0..n {
+                out[b * rows + r] = t[r * n + b];
+            }
+        }
+        off += rows * n;
     }
 }
 

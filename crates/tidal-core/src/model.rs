@@ -463,6 +463,22 @@ impl Model {
         out
     }
 
+    /// Several matrices applied to the same input (attention's q, k and v): one activation
+    /// quantisation and one parallel region on the CPU. With a dense offload each runs alone.
+    fn linear_multi(&self, names: &[&str], x: &[f32], n: usize) -> Vec<Vec<f32>> {
+        if self.offload.is_some() {
+            return names.iter().map(|nm| self.linear(nm, x, n)).collect();
+        }
+        let mats: Vec<(Dense<'_>, usize, usize)> = names.iter().map(|nm| self.mat(nm)).collect();
+        let cols = mats[0].2;
+        assert!(mats.iter().all(|m| m.2 == cols), "matrices take inputs of different lengths");
+        let mut outs: Vec<Vec<f32>> = mats.iter().map(|m| vec![0f32; n * m.1]).collect();
+        let ws: Vec<(Dense<'_>, usize)> = mats.into_iter().map(|(d, r, _)| (d, r)).collect();
+        let mut refs: Vec<&mut [f32]> = outs.iter_mut().map(|o| o.as_mut_slice()).collect();
+        quant::matmul_dense_multi(&ws, cols, x, n, &mut refs);
+        outs
+    }
+
     /// Names of the dense weight matrices used in matmuls (not the embedding table).
     pub fn dense_matrices(&self) -> Vec<String> {
         self.names
@@ -723,8 +739,10 @@ impl Model {
             plan.push((e, uses, low));
         }
         if blocking {
-            // ready experts first, so the first threads compute while the rest load
-            plan.sort_by_key(|p| self.store.state(l, p.0) != 2);
+            // ready experts first, so the first threads compute while the rest load. Each key is
+            // read once: reads finish during the sort, and a key that changes mid-sort breaks
+            // the total order (the standard library then panics)
+            plan.sort_by_cached_key(|p| self.store.state(l, p.0) != 2);
         }
 
         // decode counters for blocking modes, once the planes are known
@@ -829,6 +847,12 @@ impl Model {
             }
             return out;
         }
+        // row split needs every expert's planes decided up front; a blocking fetch still pending
+        // keeps the per-expert path, where each expert starts as soon as its own planes arrive
+        if quant::row_split() && !(blocking && plan.iter().any(|p| p.2.is_none())) {
+            self.experts_row_split(l, &plan, x, &mut out);
+            return out;
+        }
         let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
             .into_par_iter()
             .map(|(e, uses, low)| {
@@ -848,6 +872,154 @@ impl Model {
             add(&mut out, uses, y);
         }
         out
+    }
+
+    /// A layer's experts with their rows split over threads, as llama.cpp's `mul_mat_id` does,
+    /// instead of one expert per thread. With top-2 routing on 4 threads, or one expert holding
+    /// most of a batch's tokens, one expert per thread leaves threads idle. Two parallel
+    /// regions: gate, up and SiLU together, then down. Adds `gate x y` into `out` ([n, hidden]).
+    fn experts_row_split(
+        &self,
+        l: usize,
+        plan: &[(usize, Vec<ExpertUse>, Option<Arc<AlignedBuf>>)],
+        x: &[f32],
+        out: &mut [f32],
+    ) {
+        // rows per work item; a multiple of the kernels' 4 rows
+        const RC: usize = 64;
+        let (h, inter) = (self.cfg.hidden, self.cfg.inter);
+        let (bo, lo) = PackMeta::expert_offsets(&self.cfg);
+        let (bg, lg) = (quant::base_bytes(inter, h), quant::low_bytes(inter, h));
+        let (bd, ld) = (quant::base_bytes(h, inter), quant::low_bytes(h, inter));
+        let (gbpr, glpr) = (bg / inter, lg / inter);
+        let (dbpr, dlpr) = (bd / h, ld / h);
+        let planes = |i: usize, k: usize, nb: usize, nl: usize| {
+            let (e, _, low) = &plan[i];
+            let base = self.store.base(l, *e);
+            (
+                &base[bo[k]..bo[k] + nb],
+                low.as_ref().map(|p| &p.as_slice()[lo[k]..lo[k] + nl]),
+            )
+        };
+        let small = plan.iter().map(|p| p.1.len()).sum::<usize>() <= 8;
+        let quantize = |i: usize| {
+            let uses = &plan[i].1;
+            let mut xe = Vec::with_capacity(uses.len() * h);
+            for u in uses {
+                xe.extend_from_slice(&x[u.0 * h..(u.0 + 1) * h]);
+            }
+            Xq::new(&xe, uses.len(), h)
+        };
+        // a few tokens: quantising inline is cheaper than another parallel region
+        let xqs: Vec<Xq> = if small {
+            (0..plan.len()).map(quantize).collect()
+        } else {
+            (0..plan.len()).into_par_iter().map(quantize).collect()
+        };
+        // gate, up and SiLU: expert i's activations, as one [m][rc] tile per RC rows of `inter`
+        let mut act = vec![0f32; plan.iter().map(|p| p.1.len() * inter).sum()];
+        {
+            let mut items: Vec<(usize, usize, &mut [f32])> = Vec::new();
+            let mut rest: &mut [f32] = &mut act;
+            for (i, p) in plan.iter().enumerate() {
+                let (mine, tail) = rest.split_at_mut(p.1.len() * inter);
+                rest = tail;
+                for (c, o) in mine.chunks_mut(RC * p.1.len()).enumerate() {
+                    items.push((i, c * RC, o));
+                }
+            }
+            items.into_par_iter().for_each(|(i, r0, o)| {
+                let rn = o.len() / plan[i].1.len();
+                let (b0, l0) = planes(i, 0, bg, lg);
+                let (b1, l1) = planes(i, 1, bg, lg);
+                let mut u = vec![0f32; o.len()];
+                quant::matmul_nested(
+                    &b0[r0 * gbpr..(r0 + rn) * gbpr],
+                    l0.map(|p| &p[r0 * glpr..(r0 + rn) * glpr]),
+                    rn,
+                    h,
+                    &xqs[i],
+                    o,
+                );
+                quant::matmul_nested(
+                    &b1[r0 * gbpr..(r0 + rn) * gbpr],
+                    l1.map(|p| &p[r0 * glpr..(r0 + rn) * glpr]),
+                    rn,
+                    h,
+                    &xqs[i],
+                    &mut u,
+                );
+                for (g, u) in o.iter_mut().zip(&u) {
+                    *g = silu(*g) * u;
+                }
+            });
+        }
+        // the down projection's input: each expert's [m][inter], quantised
+        let requant = |(i, a): (usize, &[f32])| {
+            let m = plan[i].1.len();
+            if m == 1 {
+                return Xq::new(a, 1, inter);
+            }
+            let mut r = vec![0f32; m * inter];
+            for (c, tile) in a.chunks(RC * m).enumerate() {
+                let rn = tile.len() / m;
+                for t in 0..m {
+                    r[t * inter + c * RC..t * inter + c * RC + rn]
+                        .copy_from_slice(&tile[t * rn..(t + 1) * rn]);
+                }
+            }
+            Xq::new(&r, m, inter)
+        };
+        let mut spans = Vec::with_capacity(plan.len());
+        let mut off = 0;
+        for (i, p) in plan.iter().enumerate() {
+            spans.push((i, &act[off..off + p.1.len() * inter]));
+            off += p.1.len() * inter;
+        }
+        let aqs: Vec<Xq> = if small {
+            spans.into_iter().map(requant).collect()
+        } else {
+            spans.into_par_iter().map(requant).collect()
+        };
+        // down: [m][rc] tiles over the rows of `hidden`
+        let mut ys = vec![0f32; plan.iter().map(|p| p.1.len() * h).sum()];
+        {
+            let mut items: Vec<(usize, usize, &mut [f32])> = Vec::new();
+            let mut rest: &mut [f32] = &mut ys;
+            for (i, p) in plan.iter().enumerate() {
+                let (mine, tail) = rest.split_at_mut(p.1.len() * h);
+                rest = tail;
+                for (c, o) in mine.chunks_mut(RC * p.1.len()).enumerate() {
+                    items.push((i, c * RC, o));
+                }
+            }
+            items.into_par_iter().for_each(|(i, r0, o)| {
+                let rn = o.len() / plan[i].1.len();
+                let (b2, l2) = planes(i, 2, bd, ld);
+                quant::matmul_nested(
+                    &b2[r0 * dbpr..(r0 + rn) * dbpr],
+                    l2.map(|p| &p[r0 * dlpr..(r0 + rn) * dlpr]),
+                    rn,
+                    inter,
+                    &aqs[i],
+                    o,
+                );
+            });
+        }
+        let mut off = 0;
+        for (_, uses, _) in plan {
+            let m = uses.len();
+            for (c, tile) in ys[off..off + m * h].chunks(RC * m).enumerate() {
+                let rn = tile.len() / m;
+                for (t, u) in uses.iter().enumerate() {
+                    let o = &mut out[u.0 * h + c * RC..u.0 * h + c * RC + rn];
+                    for (oj, yj) in o.iter_mut().zip(&tile[t * rn..(t + 1) * rn]) {
+                        *oj += u.1 * yj;
+                    }
+                }
+            }
+            off += m * h;
+        }
     }
 
     /// One expert (gate, up, SiLU, down) on the CPU for the tokens in `uses`; returns their rows.
@@ -985,9 +1157,15 @@ impl Model {
             let an = self.vecf(&format!("l{l}.attn_norm"));
             x.par_chunks_mut(hdim)
                 .for_each(|r| rmsnorm(r, an, cfg.rms_eps));
-            let mut q = self.linear(&format!("l{l}.q_proj"), &x, n);
-            let mut k = self.linear(&format!("l{l}.k_proj"), &x, n);
-            let v = self.linear(&format!("l{l}.v_proj"), &x, n);
+            let (qn, kn, vn) = (format!("l{l}.q_proj"), format!("l{l}.k_proj"), format!("l{l}.v_proj"));
+            let mut qkv = if quant::fused_qkv() {
+                self.linear_multi(&[&qn, &kn, &vn], &x, n)
+            } else {
+                vec![self.linear(&qn, &x, n), self.linear(&kn, &x, n), self.linear(&vn, &x, n)]
+            };
+            let v = qkv.pop().unwrap();
+            let mut k = qkv.pop().unwrap();
+            let mut q = qkv.pop().unwrap();
             match cfg.qk_norm {
                 QkNorm::None => {}
                 QkNorm::Full => {
