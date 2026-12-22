@@ -12,7 +12,9 @@ use std::path::PathBuf;
 
 /// One agent's session and pause state.
 pub struct Agent {
+    /// The agent's session (KV cache and tokens).
     pub sess: Session,
+    /// The agent is paused and not decoding.
     pub paused: bool,
     /// its KV cache is on SSD (paused with lending on)
     pub spilled: bool,
@@ -21,16 +23,23 @@ pub struct Agent {
 /// Totals for pause, spill and restore.
 #[derive(Default, Debug, Clone)]
 pub struct LendStats {
+    /// Pauses of agents that were active.
     pub pauses: u64,
+    /// Private KV bytes written to spill files.
     pub spill_bytes: u64,
+    /// Private KV bytes read back from spill files.
     pub restore_bytes: u64,
+    /// Seconds spent writing spill files.
     pub spill_s: f64,
+    /// Seconds spent reading spill files.
     pub restore_s: f64,
 }
 
 /// A model shared by several agents under one RAM budget.
 pub struct Engine {
+    /// The shared model.
     pub model: Model,
+    /// The agents, indexed by the `i` passed to [`Engine::pause`] and [`Engine::resume`].
     pub agents: Vec<Agent>,
     /// total RAM budget for the engine (bytes)
     pub budget: usize,
@@ -38,10 +47,13 @@ pub struct Engine {
     pub runtime_reserve: usize,
     /// KV reservation per active agent (context length x bytes per token)
     pub kv_reserve: usize,
+    /// Lend paused agents' KV reservations to the refinement cache.
     pub lending: bool,
     /// fraction of a paused agent's reservation that is NOT lent
     pub guard: f64,
+    /// Directory for spill files (`agent{i}.kv`).
     pub spill_dir: PathBuf,
+    /// Pause and spill totals.
     pub stats: LendStats,
 }
 

@@ -6,8 +6,9 @@
   f16 min and 64 two-bit high codes = 2.5 bits per weight. Loaded whole into RAM.
 * `low.bin`: per (layer, expert), the 64 two-bit low codes per group = 2.0 bits per weight, one
   4096-aligned record per expert, read unbuffered.
-* `dense.bin`: attention, embeddings and head as bf16 (exact), Q8 or nested 4-bit (both planes in
-  RAM); norms and routers in f32.
+* `dense.bin`: attention, embeddings and head as bf16 (exact), Q8, nested 4-bit (both planes in
+  RAM) or llama.cpp's Q4_K, Q8_0 or Q6_K blocks (`--dense q4k|q8_0|q6k`, multiplied with ggml's
+  kernels); norms and routers in f32.
 * Reconstruction: base only, `w = min + (4*hi + 1.5) * scale` (midpoint of the four codes the low
   plane could add). Base + low: the exact asymmetric 4-bit value `min + (4*hi + lo) * scale`.
 * Inside a 16-byte plane, byte j holds the codes of elements j, j+16, j+32, j+48, so AVX2 unpacks
@@ -20,20 +21,22 @@ run refined if their low planes are in RAM. If not, a read is queued if the toke
 (`--budget-mb`) still allows it, and the expert runs on its base plane now. With lookahead (default
 on), the next layer's router is applied to the current hidden state and the predicted experts'
 reads are queued one layer early. Prefill reads every used expert's low planes and runs exact
-4-bit. `--mode full` refines every expert and waits for the SSD; `--mode base` never refines.
+4-bit (`--prefill base` runs it on base planes instead). `--mode full` refines every expert and
+waits for the SSD; `--mode base` never refines.
 
 ## SSD reads
 
 Reads go through magnitude's `seismic-io` engine (vendored): io_uring + O_DIRECT on Linux,
 overlapped `ReadFile` with `FILE_FLAG_NO_BUFFERING` on Windows. A blocking fetch is submitted as
 due now; a decode refinement is submitted as read-ahead, which the engine orders behind due reads.
-`TIDAL_IO=direct` switches to Tidal's own positional direct reader.
+`TIDAL_IO=direct` switches to Tidal's own positional direct reader, and `TIDAL_IO=3fs` to the DeepSeek
+3FS reader (builds with `--features hf3fs` only; untested without a 3FS cluster).
 
 ## Memory lending (`sched.rs`)
 
 Each active agent holds a KV reservation (context length x bytes per token). When an agent pauses,
-its KV is written once to a file and 75% of its reservation (`--guard 0.25` keeps the rest back) is
-added to the refinement cache. On resume, the cache shrinks first (least recently used entries are
+its KV is written once to a file (in `--spill-dir`, default the system temp folder) and 75% of its
+reservation (`tidal bench --guard 0.25` keeps the rest back) is added to the refinement cache. On resume, the cache shrinks first (least recently used entries are
 evicted), then the KV is read back.
 
 ## Kernels
@@ -45,14 +48,20 @@ evicted), then the KV is read back.
 * Several agents' decode tokens can run in one forward pass (`forward_batch`, `bench --batch on`),
   so dense weights are read once per step instead of once per agent.
 
-## 4-bit KV cache
+## KV cache
 
-Asymmetric 4-bit with f16 scale and min per 32 values (5 bits per value). Attention reads the packed
-form directly.
+`--kv q4` (default): asymmetric 4-bit with f16 scale and min per 32 values (5 bits per value).
+Attention reads the packed form directly. `--kv f32` keeps exact values.
+
+Shared prompt prefixes (`tidal bench --prefix-cache on`, after vLLM's prefix caching): full
+16-token blocks of KV get a chained hash (the parent block's hash plus the block's token ids, as in
+vLLM), are kept read-only in a pool (`--prefix-blocks`, default 4096 blocks, least recently used
+blocks that no session holds are evicted) and are attached to any session whose prompt starts with
+the same tokens. Positions after the shared blocks are private to each session.
 
 ## Why llama.cpp is still faster when everything fits in RAM
 
-Measured with perf on the same VM. In order of likely size:
+Measured with perf on the same VM (the profiles were not saved). In order of likely size:
 
 1. Expert parallelism. Tidal runs each expert's three matrix products on one thread and spreads
    experts over threads; llama.cpp's `mul_mat_id` splits the rows of all experts over all threads,
@@ -70,5 +79,5 @@ weights, batched decoding. Gap at one agent went from about 2.4x to about 1.5x.
 
 vLLM is built for GPUs: PagedAttention kernels, CUDA graphs and FlashAttention do not apply on a
 CPU. Continuous batching does, and Tidal now batches concurrent agents (1.4x more total tokens/s at
-4 agents). Paged KV blocks would help memory when agents share prompt prefixes; that is not built
-yet.
+4 agents). Block-based prefix sharing also applies and is built (see KV cache above); the private
+part of each session's KV is still one growing buffer per layer, not paged.

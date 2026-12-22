@@ -12,8 +12,9 @@
 //! Inside a 16-byte plane, byte j holds the codes of elements j, j+16, j+32, j+48 at bit offsets
 //! 0, 2, 4, 6. This makes the AVX2 unpack two shifts and a mask.
 //!
-//! Dense weights are stored either as bf16 (exact, for parity) or as Q8 (f16 scale + 64 x i8 per
-//! group of 64). Activations for the integer kernels are quantised per group of 64 to i8.
+//! Dense weights are stored as bf16 (exact, for parity), Q8 (f16 scale + 64 x i8 per group of 64),
+//! nested 4-bit with both planes in RAM, or ggml blocks (see [`Dense`]). Activations for the
+//! integer kernels are quantised per group of 64 to i8.
 
 use half::f16;
 use rayon::prelude::*;
@@ -28,7 +29,14 @@ pub const LOW_GROUP: usize = 16;
 /// Bytes per group of Q8 dense weights: f16 scale and 64 x i8.
 pub const Q8_GROUP: usize = 66;
 
-/// Bytes of the base planes of a [rows, cols] matrix.
+/// Bytes of the base planes of a `[rows, cols]` matrix.
+///
+/// ```
+/// use tidal_core::quant::{base_bytes, low_bytes};
+/// // 2 rows x 128 columns = 4 groups: 20 bytes each in the base plane, 16 in the low plane
+/// assert_eq!(base_bytes(2, 128), 80);
+/// assert_eq!(low_bytes(2, 128), 64);
+/// ```
 pub fn base_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / G) * BASE_GROUP
 }
@@ -382,7 +390,8 @@ fn has_avx2() -> bool {
     })
 }
 
-/// True if the AVX-VNNI kernels may run (on top of [`has_avx2`]; `TIDAL_NO_VNNI` turns them off).
+/// True if the AVX-VNNI kernels may run: AVX2, FMA and F16C (unless `TIDAL_NO_SIMD`) plus
+/// AVX-VNNI, and `TIDAL_NO_VNNI` unset. Checked once and cached.
 pub fn has_vnni() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| {
@@ -904,7 +913,7 @@ pub fn dot_bf16(w: &[u16], x: &[f32]) -> f32 {
 
 // ---------------------------------------------------------------- matrix kernels
 
-/// y[b][r] = W[r] . x[b] for a nested matrix, single-threaded (callers parallelise over experts).
+/// `y[b][r] = W[r] . x[b]` for a nested matrix, single-threaded (callers parallelise over experts).
 pub fn matmul_nested(
     base: &[u8],
     low: Option<&[u8]>,
@@ -956,14 +965,17 @@ pub fn matmul_nested(
 pub enum Dense<'a> {
     /// nested 4-bit: base planes, low planes
     Q4(&'a [u8], &'a [u8]),
+    /// bf16 bit patterns, row-major.
     Bf16(&'a [u16]),
+    /// Q8 groups (66 bytes per 64 weights), row-major.
     Q8(&'a [u8]),
+    /// f32, row-major.
     F32(&'a [f32]),
     /// llama.cpp/ggml blocks, multiplied with ggml's kernels
     Gg(crate::ggml::GgType, &'a [u8]),
 }
 
-/// y[b][r] = W[r] . x[b], parallel over rows. x is f32 [n, cols].
+/// `y[b][r] = W[r] . x[b]`, parallel over rows. x is f32 [n, cols].
 pub fn matmul_dense(w: &Dense, rows: usize, cols: usize, x: &[f32], n: usize, out: &mut [f32]) {
     if let Dense::Gg(t, data) = w {
         crate::ggml::matmul(*t, data, rows, cols, x, n, out);

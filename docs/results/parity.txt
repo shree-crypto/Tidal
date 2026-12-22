@@ -1,0 +1,11 @@
+# Parity with Hugging Face transformers, OLMoE-1B-7B, 43 positions (December 21 2026).
+# Each line: python3 tools/parity/compare.py A.json B.json on logits files written by
+# 'tidal logits' (eng_*) and tools/parity/reference.py (ref_*). The logits files themselves
+# (about 1 MB each) are not committed. top1_agree is a fraction of the 43 positions.
+exact 4-bit, f32 KV: Tidal vs reference (eng_full_f32.json ref_full.json): {"positions": 43, "top1_agree": 1.0, "top10_overlap": 0.9837209302325581, "last_max_abs_logit_diff": 0.17642593383789062, "last_kl": 0.00021885257901880457}
+base planes, f32 KV: Tidal vs reference (eng_base_f32.json ref_base.json): {"positions": 43, "top1_agree": 0.9767441860465116, "top10_overlap": 0.9837209302325581, "last_max_abs_logit_diff": 0.1790471076965332, "last_kl": 0.00014837265494482602}
+token-by-token decode vs prefill (Tidal, exact 4-bit) (eng_full_f32_step.json eng_full_f32.json): {"positions": 43, "top1_agree": 1.0, "top10_overlap": 1.0, "last_max_abs_logit_diff": 0.0, "last_kl": 0.0}
+Q8 dense: Tidal vs reference (eng_full_f32_olmoe-q8.json ref_full.json): {"positions": 43, "top1_agree": 0.9767441860465116, "top10_overlap": 0.9674418604651163, "last_max_abs_logit_diff": 0.22419309616088867, "last_kl": 0.00012449763723562895}
+4-bit KV: Tidal vs reference (f32 KV) (eng_full_q4.json ref_full.json): {"positions": 43, "top1_agree": 0.9302325581395349, "top10_overlap": 0.9511627906976744, "last_max_abs_logit_diff": 1.2138872146606445, "last_kl": 0.004807740907315789}
+reference exact 4-bit vs original bf16 (ref_full.json ref_bf16.json): {"positions": 43, "top1_agree": 0.9302325581395349, "top10_overlap": 0.9162790697674419, "last_max_abs_logit_diff": 1.481172800064087, "last_kl": 0.01427368457664904}
+reference base planes vs original bf16 (ref_base.json ref_bf16.json): {"positions": 43, "top1_agree": 0.7674418604651163, "top10_overlap": 0.7162790697674418, "last_max_abs_logit_diff": 4.946692943572998, "last_kl": 0.13039615065461632}

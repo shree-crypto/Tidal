@@ -18,12 +18,21 @@ const KQ_GROUP: usize = 4 + KG / 2;
 /// Storage format of a KV cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvMode {
+    /// f32 per value (exact).
     F32,
+    /// Asymmetric 4-bit per value, groups of [`KG`] with f16 scale and min (5 bits per value).
     Q4,
 }
 
 impl KvMode {
-    /// Parse a CLI value: `f32` or `q4`.
+    /// Parse a CLI value: `f32` or `q4`. Returns `None` for anything else.
+    ///
+    /// ```
+    /// use tidal_core::kv::KvMode;
+    /// assert_eq!(KvMode::parse("q4"), Some(KvMode::Q4));
+    /// assert_eq!(KvMode::parse("f32"), Some(KvMode::F32));
+    /// assert_eq!(KvMode::parse("fp16"), None);
+    /// ```
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "f32" => Some(Self::F32),
@@ -35,9 +44,13 @@ impl KvMode {
 
 /// Per-session K and V for every layer, optionally starting with shared prefix blocks.
 pub struct KvCache {
+    /// Storage format.
     pub mode: KvMode,
+    /// Number of layers.
     pub layers: usize,
+    /// Width of K (and of V) per token: `kv_heads * head_dim`.
     pub kv_dim: usize,
+    /// Size of one head; a multiple of [`KG`].
     pub head_dim: usize,
     /// positions held; the caller advances it after pushing a token to every layer
     pub len: usize,
@@ -129,7 +142,7 @@ impl KvCache {
             .sum()
     }
 
-    /// Append K and V of the next position to `layer`'s private storage.
+    /// Append K and V of the next position to `layer`'s private storage. Does not change `len`.
     pub fn push(&mut self, layer: usize, k: &[f32], v: &[f32]) {
         let tb = self.tok_bytes();
         for (store, x) in [(&mut self.k[layer], k), (&mut self.v[layer], v)] {
@@ -368,8 +381,11 @@ pub struct PrefixPool {
     clock: u64,
     /// most blocks kept, held or not
     pub cap_blocks: usize,
+    /// Calls to [`PrefixPool::attach`] that reused at least one block.
     pub hits: u64,
+    /// Calls to [`PrefixPool::attach`].
     pub lookups: u64,
+    /// Positions reused across all hits (prefill skipped for them).
     pub reused_tokens: u64,
 }
 

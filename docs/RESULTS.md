@@ -3,7 +3,9 @@
 All numbers are **measured** on a 4 vCPU Intel Xeon cloud VM (2.1 GHz, AVX2, AVX-VNNI, Linux),
 cloud block storage with direct I/O on, December 21 2026. This VM's speed drifts by about 10%
 between runs, so speed comparisons use alternating runs and medians. No laptop or Windows
-measurements yet. Raw files are in [results/](results/).
+measurements yet. Raw files are in [results/](results/); [results/README.md](results/README.md)
+says which file backs which table. A few numbers have no raw file because the output was not
+saved; they are marked as such below.
 
 Model: OLMoE-1B-7B-0924 (16 layers, 64 experts, top-8). Base planes 2.01 GB, refinement planes
 1.61 GB, dense weights 0.96 GB (bf16) / 0.50 GB (Q8) / 0.28 GB (nested 4-bit).
@@ -11,22 +13,25 @@ Model: OLMoE-1B-7B-0924 (16 layers, 64 experts, top-8). Base planes 2.01 GB, ref
 ## Parity with Hugging Face transformers
 
 `tools/parity/reference.py` runs transformers' own `OlmoeDecoderLayer` with the expert weights
-quantized the same way. 43 positions, f32 KV.
+quantized the same way. 43 positions, f32 KV unless noted. Raw: [results/parity.txt](results/parity.txt)
+(except the Qwen3-MoE row, whose output was not saved).
 
 | Comparison | Same top-1 | KL (last position) |
 |---|---:|---:|
-| Tidal exact 4-bit vs reference exact 4-bit | 43/43 | 0.00003 to 0.0002 |
-| Tidal base planes vs reference base planes | 42/43 | 0.0002 |
+| Tidal exact 4-bit vs reference exact 4-bit | 43/43 | 0.0002 |
+| Tidal base planes vs reference base planes | 42/43 | 0.00015 |
 | Tidal token-by-token decode vs Tidal prefill | identical | |
 | Tidal with Q8 dense vs reference | 42/43 | 0.0001 |
 | Tidal with 4-bit KV vs reference (f32 KV) | 40/43 | 0.005 |
 | Tiny random Qwen3-MoE, exact 4-bit and base | 40/40 each | 0.00004 |
 | For scale: reference exact 4-bit vs original bf16 | 40/43 | 0.014 |
-| For scale: reference base planes vs original bf16 | 33/43 | 0.107 |
+| For scale: reference base planes vs original bf16 | 33/43 | 0.13 |
 
 ## Quality (WikiText-2 test, 1,792 scored tokens, context 512, 4-bit KV unless noted)
 
 Each token is scored through the decode path, so the budget and cache rules apply as in real use.
+Raw: [ppl.jsonl](results/ppl.jsonl), [ppl2.jsonl](results/ppl2.jsonl) (unlimited-cache ceilings and
+top-4 rows) and [ppl3.jsonl](results/ppl3.jsonl) (Q8 and 4-bit dense rows).
 
 | Setting | Perplexity | Change vs exact | Top uses refined |
 |---|---:|---:|---:|
@@ -62,8 +67,10 @@ commit 927f2a2 built from source, allenai's Q4_K_M GGUF.
 | Tidal, 200 MB cache, 25 MB/token, top-2 | 17.7 (18 MB SSD/token) |
 | Tidal exact 4-bit, 200 MB cache, waits on SSD | 7.1 (201 MB SSD/token) |
 
-Before the optimization round the gap at one agent was about 2.4x (10.5 vs 25.6 tok/s); after, about
-1.5x. Changes, each measured in isolation on this VM (single runs, so treat as approximate):
+Before the optimization round the gap at one agent was about 2.4x (10.5 vs 25.6 tok/s, llama.cpp
+from [llama_bench.txt](results/llama_bench.txt)); after, about 1.5x. Changes, each measured in
+isolation on this VM. These were single runs whose raw output was not saved, so treat them as
+approximate:
 
 | Change | Source of the idea | Decode tok/s (1 agent, all in RAM) |
 |---|---|---|
@@ -78,7 +85,8 @@ Before the optimization round the gap at one agent was about 2.4x (10.5 vs 25.6 
 ## Memory lending, 4 agents with tool-call pauses
 
 Budget 3.85 GB (refinement cache 366 MB with all agents active), 48 tokens per agent, pauses of
-12 steps every 12 tokens, Q8 dense.
+12 steps every 12 tokens, Q8 dense. Raw: the last four lines of
+[bench_v2.jsonl](results/bench_v2.jsonl).
 
 | Refine top | Lending | Average cache | Top uses refined | SSD MB/token |
 |---:|---|---:|---:|---:|
@@ -100,8 +108,8 @@ scoring the second half of each window (1,280 tokens), which matches `llama-perp
 | Tidal exact 4-bit, Q8 dense (min/max scales) | 7.29 |
 | Tidal exact 4-bit, ggml Q4_K dense | 7.42 |
 | Tidal exact 4-bit, Q4_K dense, searched scales | 7.50 |
-| Tidal top-4 refined, 500 MB cache, 50 MB/token (searched) | 7.85 |
-| Tidal top-2 refined, 500 MB cache, 25 MB/token (searched) | 8.32 |
+| Tidal top-4 refined, 500 MB cache, 50 MB/token (searched) | 7.85 (raw output not saved) |
+| Tidal top-2 refined, 500 MB cache, 25 MB/token (searched) | 8.32 (raw output not saved) |
 | Tidal top-2, 300 MB cache: min/max scales → searched | 8.97 → 8.51 |
 | Tidal base planes only: min/max → searched | 10.71 → 10.18 |
 
@@ -109,15 +117,25 @@ Searched scales (`--quant search`) pick each group's scale and min to lower the 
 and the 2-bit base reconstructions together. The base gets 5% better, exact 4-bit 1% worse.
 
 Dense weights in llama.cpp's Q4_K format, multiplied with ggml's kernels, raise single-agent
-decode from 13.9 to 16.9 tok/s (medians of 3) over Tidal's own Q8 dense path, for +1.8% perplexity.
+decode from 13.9 to 16.9 tok/s (medians of 3, alternating; last six lines of
+[new_round.jsonl](results/new_round.jsonl)) over Tidal's own Q8 dense path, for +1.8% perplexity.
 
-Shared-prefix KV caching (vLLM's design), 4 agents with the same 340-token system prompt, exact
+With that pack (Q4_K dense, searched scales), the in-RAM comparison against llama.cpp Q4_K_M,
+alternating runs, medians of 3 (first twelve lines of [ab2.txt](results/ab2.txt)):
+
+| Setting | Tidal tok/s | llama.cpp tok/s |
+|---|---:|---:|
+| 1 agent | 16.1 | 23.9 |
+| 4 agents batched, total | 27.3 | 37.8 |
+
+Shared-prefix KV caching (vLLM's design, raw: first three lines of
+[new_round.jsonl](results/new_round.jsonl)), 4 agents with the same 340-token system prompt, exact
 4-bit, batched decode: prefill 39.7 s → 13.8 s (1,008 of 1,489 prompt tokens reused), private KV
 84 MB → 29 MB plus 24 MB shared, identical output tokens. With 8 agents, 2,352 of 2,984 prompt
 tokens were reused.
 
 Bigger than RAM, process in a 3.2 GB memory cgroup, file pages evicted before each run
-(median of 2):
+(median of 2, raw: [cg2.txt](results/cg2.txt)):
 
 | Setting | tok/s | SSD MB/token |
 |---|---:|---:|
@@ -127,12 +145,14 @@ Bigger than RAM, process in a 3.2 GB memory cgroup, file pages evicted before ea
 | Tidal top-2, 500 MB cache, 25 MB/token | 16.2 | 16.9 |
 
 An earlier run of this test gave llama.cpp Q4_K_M 22.8 tok/s because the GGUF's pages were already
-cached and charged to the parent cgroup; those numbers are discarded.
+cached and charged to the parent cgroup; those numbers are discarded (they are the `cg-` lines in
+[ab2.txt](results/ab2.txt)).
 
 ## Not measured yet
 
-- GPU, NPU, TPU, Trainium/Inferentia and 3FS paths: built, never run on that hardware.
-
-Real laptop NVMe, Windows, a model bigger than RAM (for example Qwen3-30B-A3B), a task benchmark
-against the 88% bar, energy, magnitude itself (it does not run OLMoE or Qwen3-MoE), and StrataFlux or
-RapidMoE (not compared).
+- TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
+  hardware. There is no GPU or NPU backend yet.
+- Real laptop NVMe and Windows.
+- A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
+- A task benchmark against the 88% quality bar, and energy per token.
+- magnitude itself as a baseline (it does not run OLMoE or Qwen3-MoE), and StrataFlux or RapidMoE.
