@@ -157,6 +157,8 @@ Shared-prefix KV caching (vLLM's design, raw: first three lines of
 84 MB → 29 MB plus 24 MB shared, identical output tokens. With 8 agents, 2,352 of 2,984 prompt
 tokens were reused.
 
+**Superseded by the December 22 rerun below: llama.cpp's 9.1 tok/s did not reproduce.**
+
 Bigger than RAM, process in a 3.2 GB memory cgroup, file pages evicted before each run
 (median of 2, raw: [cg2.txt](results/cg2.txt)):
 
@@ -545,3 +547,31 @@ the SSD, sets the token rate.
 - A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
 - A task benchmark against the 88% quality bar, and energy per token.
 - magnitude itself as a baseline (it does not run OLMoE or Qwen3-MoE), and StrataFlux or RapidMoE.
+
+## Launch rerun, bigger than RAM (December 22)
+
+Commit d0b18f2, same kind of 4-core VM (Intel Xeon 2.30 GHz, AVX2, AVX-VNNI), 4 threads. Pack
+`--dense q4k --quant search` plus `tidal profile`. llama.cpp commit 927f2a2 built from source,
+allenai's Q4_K_M and Q2_K GGUFs. Each run in a 3.2 GB (3.2e9 bytes) cgroup v1 memory limit, the
+file's pages evicted (`posix_fadvise` DONTNEED) before each run, peak usage confirmed at the cap.
+Two alternating rounds. Text: first 12,000 characters of llama.cpp's `wiki.test.raw`, context 512,
+second half of each window scored (1,280 tokens). Raw: [results/launch-dec22/](results/launch-dec22/).
+
+| Run | Round 1 | Round 2 |
+|---|---:|---:|
+| Tidal `ppl`, top-4, 500 MB cache, 50 MB/token: perplexity | 7.278 | 7.352 |
+| same run: decode tok/s, SSD MB/token | 16.6, 37.3 | 17.9, 37.4 |
+| Tidal `run`, 256 tokens, same settings: tok/s | 19.29 | 18.39 |
+| llama.cpp Q4_K_M, `llama-bench -n 256 --repack 0 -lm mmap`: tok/s | 18.71 | 19.18 |
+| llama.cpp Q2_K, same: tok/s | 31.81 | 30.97 |
+
+llama.cpp perplexity, same text, in RAM: Q4_K_M 6.9145, Q2_K 8.7916. With `--repack 1` (the
+default), llama-bench was killed by the cgroup's OOM killer (3.1 GB anonymous memory).
+
+Tighter caps, one run each, 128 tokens: llama.cpp Q4_K_M 18.49 tok/s at 3.2 GB, 18.49 at 2.8 GB,
+15.93 at 2.5 GB; Tidal top-4 18.77 at 2.8 GB (300 MB cache), 20.29 at 2.6 GB (150 MB cache,
+perplexity not measured).
+
+Result: on this VM, under a memory cap, Tidal and llama.cpp Q4_K_M decode at about the same
+speed, and llama.cpp's perplexity is about 5% lower. The December 21 figure of 9.1 tok/s for
+llama.cpp under the cap did not reproduce.
