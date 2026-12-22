@@ -178,10 +178,25 @@ dropped before each run (2 runs each):
 Token-pair kernel, one 1024x2048 expert matrix, exact 4-bit, single thread, medians of 6
 alternating runs: 1.11x faster per token at 2 and 8 tokens, 1.18x at 32. One token is unchanged.
 
+## GPU experts (December 22, software Vulkan only)
+
+Experts on the GPU through wgpu (`--features gpu`, `--gpu on`), run here on Mesa's lavapipe, a
+Vulkan driver that runs on the CPU. These rows check correctness; the speed is not a GPU's.
+
+| OLMoE, 43 positions vs transformers (exact 4-bit, f32 KV) | top-1 agree | KL |
+|---|---|---|
+| CPU experts (int8 activations) | 0.977 | 2.7e-4 |
+| GPU experts (f32 activations) | 1.000 | 9.7e-5 |
+
+Tidal mode (cache 300 MB, 25 MB/token, 128 tokens of WikiText-2, context 128): perplexity 12.06 on
+the CPU, 11.85 with GPU experts, with the same 22.3 MB/token of SSD reads. The kernel test checks
+every expert output against an f32 reference to 1e-3.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
-  hardware. There is no GPU or NPU backend yet.
+  hardware. The GPU backend has run only on a software Vulkan driver (speed unknown on real
+  GPUs). There is no NPU backend yet.
 - Real laptop NVMe and Windows.
 - A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
 - A task benchmark against the 88% quality bar, and energy per token.

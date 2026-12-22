@@ -357,6 +357,11 @@ impl ExpertStore {
         (l * self.experts + e) as u32
     }
 
+    /// Every expert's base planes, in key order (layer-major).
+    pub fn base_all(&self) -> &[u8] {
+        &self.base
+    }
+
     /// Base planes (gate, up, down) of expert `e` in layer `l`.
     pub fn base(&self, l: usize, e: usize) -> &[u8] {
         let k = self.key(l, e) as usize;

@@ -33,6 +33,17 @@ ggml = []
 pjrt = []
 # read packs from a DeepSeek 3FS cluster with its user-space ring I/O (Linux; TIDAL_IO=3fs)
 hf3fs = []
+# GPU expert kernels through wgpu (Vulkan, DirectX 12, Metal). Weights stay in Tidal's nested
+# format; shaders are WGSL, compiled at run time, so no GPU SDK is needed to build.
+gpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies.wgpu]
+version = "31"
+optional = true
+
+[dependencies.pollster]
+version = "0.4"
+optional = true
 
 [build-dependencies]
 cc = "1"

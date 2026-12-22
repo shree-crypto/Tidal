@@ -6,14 +6,15 @@ the results folder.
 
 Run in PowerShell from the folder holding this file and tidal.exe:
   powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all
-Steps: check | setup | pack | bench | quality | llama | glimmer | summary | all
-  all = check, setup, pack, bench, llama, summary   (quality is slower; run it after)
+Steps: check | setup | pack | bench | gpu | quality | llama | glimmer | summary | all
+  all = check, setup, pack, bench, gpu, llama, summary
+  gpu = the same benches with experts on the GPU (Vulkan/DirectX 12; needs a tidal.exe built with --features gpu)   (quality is slower; run it after)
   glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
 Disk: about 25 GB free (14 GB checkpoint, 3.7 GB pack, 6.6 GB GGUF files, 0.2 GB llama.cpp),
 plus 11 GB for the optional glimmer step.
 #>
 param(
-  [ValidateSet('check','setup','pack','bench','quality','llama','glimmer','summary','all')][string]$Step = 'all',
+  [ValidateSet('check','setup','pack','bench','gpu','quality','llama','glimmer','summary','all')][string]$Step = 'all',
   [string]$Work = "$env:USERPROFILE\tidal-kit",
   [int]$Threads = 4,
   [int]$Tokens = 64
@@ -141,6 +142,24 @@ function Step-Bench {
   Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, top-2 refined {3:N0}%, peak RAM {4} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.cand_refined_pct,$j.peak_ram_GB) }
 }
 
+function Step-Gpu {
+  & $Tidal devices --gpu 2>&1 | Set-Content (Join-Path $Res 'gpu-devices.txt')
+  if($LASTEXITCODE -ne 0){ Log "  GPU step skipped: $(Get-Content (Join-Path $Res 'gpu-devices.txt') -Raw)"; return }
+  Log "GPUs: $((Get-Content (Join-Path $Res 'gpu-devices.txt')) -join '; ')"
+  $c = @('--pack',$Pack,'--threads',"$Threads",'--tokens',"$Tokens",'--spill-dir',$Spill,'--gpu','on','--gpu-slots','128')
+  Log 'GPU bench: 1 agent, exact 4-bit, every refinement plane in RAM'
+  Run-Tidal ($c + @('--agents','1','--mode','full','--cache-mb','1700','--pause-every','0')) 'g1-full-allram' | Out-Null
+  Log 'GPU bench: 1 agent, Tidal, cache 200 MB, SSD budget 25 MB/token'
+  Run-Tidal ($c + @('--agents','1','--mode','tidal','--cache-mb','200','--budget-mb','25','--pause-every','0')) 'g4-tidal-25' | Out-Null
+  Log 'GPU bench: 4 agents at once, exact 4-bit in RAM, batching on'
+  Run-Tidal ($c + @('--agents','4','--mode','full','--cache-mb','1700','--pause-every','0','--batch','on')) 'g6-agents4-batch-on' | Out-Null
+  Log 'GPU check: perplexity, mode tidal, cache 300 MB (several minutes)'
+  $out = Join-Path $Res 'ppl-gpu-tidal-300-25.json'
+  & $Tidal ppl --pack $Pack --threads $Threads --text $Text --ctx 512 --prefix 256 --max-tokens 1536 --mode tidal --cache-mb 300 --budget-mb 25 --gpu on 2> "$out.err" | Set-Content $out
+  Log "  $(Get-Content $out -Raw)"
+  Get-Content (Join-Path $Res 'tidal.jsonl') | ForEach-Object { $j = $_ | ConvertFrom-Json; if($j.run -like 'g*'){ Log ("  {0}: {1:N2} tok/s, SSD {2:N1} MB/token, peak RAM {3} GB" -f $j.run,$j.decode_tok_s,$j.ssd_mb_per_token,$j.peak_ram_GB) } }
+}
+
 function Step-Quality {
   # same scoring as llama-perplexity --chunks 3: three 512-token windows, second half of each
   $c = @('--pack',$Pack,'--threads',"$Threads",'--text',$Text,'--ctx','512','--prefix','256','--max-tokens','1536')
@@ -194,7 +213,7 @@ function Step-Glimmer {
 function Step-Summary {
   $out = Join-Path $Res 'tidal-results.txt'
   "Tidal laptop kit results $(Get-Date -Format s)" | Set-Content $out
-  foreach($f in 'hardware.json','tidal.jsonl'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
+  foreach($f in 'hardware.json','gpu-devices.txt','tidal.jsonl'){ $p = Join-Path $Res $f; if(Test-Path $p){ "`n== $f ==" | Add-Content $out; Get-Content $p | Add-Content $out } }
   foreach($f in Get-ChildItem $Res -Filter 'ppl-*.json'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
   foreach($f in Get-ChildItem $Res -Filter 'llama-bench-*.csv'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Add-Content $out }
   foreach($f in Get-ChildItem $Res -Filter 'llama-batched-*.txt'){ "`n== $($f.Name) ==" | Add-Content $out; Get-Content $f.FullName | Select-String '^\|' | ForEach-Object { $_.Line } | Add-Content $out }
@@ -204,8 +223,8 @@ function Step-Summary {
 }
 
 switch($Step){
-  'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench }
+  'check' { Step-Check } 'setup' { Step-Setup } 'pack' { Step-Pack } 'bench' { Step-Bench } 'gpu' { Step-Gpu; Step-Summary }
   'quality' { Step-Quality; Step-Summary } 'llama' { Step-Llama } 'summary' { Step-Summary }
   'glimmer' { Step-Glimmer }
-  'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Llama; Step-Summary }
+  'all' { Step-Check; Step-Setup; Step-Pack; Step-Bench; Step-Gpu; Step-Llama; Step-Summary }
 }

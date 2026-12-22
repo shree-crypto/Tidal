@@ -28,6 +28,8 @@
 pub mod config;
 pub mod dio;
 pub mod ggml;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 #[cfg(all(feature = "hf3fs", target_os = "linux"))]
 pub mod hf3fs;
 pub mod kv;

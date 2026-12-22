@@ -30,6 +30,16 @@ jobs:
       - name: Build optional accelerator and 3FS backends (Linux)
         if: runner.os == 'Linux'
         run: cargo build --release -p tidal-cli --features pjrt,hf3fs
+      - name: Build GPU backend (Vulkan / DirectX 12)
+        run: cargo build --release -p tidal-cli --features gpu --locked
+      - name: Test GPU experts on software Vulkan (Mesa lavapipe, Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q mesa-vulkan-drivers
+          cargo test --release -p tidal-core --features gpu --no-fail-fast -- --test-threads=2 gpu
+        env:
+          TIDAL_REQUIRE_GPU: "1"
       - name: Test (AVX2 kernels where the runner has them)
         shell: bash
         run: cargo test --release --workspace --no-fail-fast -- --test-threads=2 $SKIP_ENV_TESTS

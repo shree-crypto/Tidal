@@ -11,6 +11,7 @@
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
 //!   tidal info   --pack DIR
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
+//!   tidal devices --gpu              (GPUs that --gpu on can use; builds with --features gpu)
 //!
 //! run options:
 //!   --mode tidal|base|full     decode precision (default tidal)
@@ -29,6 +30,9 @@
 //!   --direct on|off            unbuffered SSD reads (default on)
 //!   --threads N                compute threads (default: all cores)
 //!   --pjrt PLUGIN.so           run dense matmuls on a PJRT accelerator (builds with --features pjrt)
+//!   --gpu on|off               run experts on the GPU through Vulkan/DirectX 12/Metal (builds with
+//!                              --features gpu); base planes are copied to GPU memory
+//!   --gpu-slots 128            refinement planes kept on the GPU (OLMoE: about 1.5 MB each)
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
 #![recursion_limit = "256"]
@@ -133,6 +137,12 @@ fn load_model(a: &Args) -> Result<Model> {
         "mass" => m.store.track_mass(a.n("half-life", 1024.0f64)?),
         "lru" => {}
         o => bail!("--cache-policy {o}: use mass or lru"),
+    }
+    if a.on("gpu", false) {
+        #[cfg(feature = "gpu")]
+        eprintln!("gpu: {}", m.enable_gpu(a.n("gpu-slots", 128usize)?)?);
+        #[cfg(not(feature = "gpu"))]
+        bail!("--gpu on: this build has no GPU support (build with --features gpu)");
     }
     if let Some(p) = a.get("pjrt") {
         #[cfg(all(feature = "pjrt", target_os = "linux"))]
@@ -387,8 +397,27 @@ const PROMPTS: [&str; 8] = [
     "Compare TCP and UDP for a multiplayer game server, and recommend one for player position updates and one for chat messages.",
 ];
 
-#[cfg(all(feature = "pjrt", target_os = "linux"))]
 fn cmd_devices(a: &Args) -> Result<()> {
+    if a.on("gpu", false) {
+        #[cfg(feature = "gpu")]
+        {
+            let list = tidal_core::gpu::adapters();
+            if list.is_empty() {
+                bail!("no GPU found (a Vulkan, DirectX 12 or Metal driver is needed)");
+            }
+            for d in list {
+                println!("{d}");
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "gpu"))]
+        bail!("this build has no GPU support (build with --features gpu)");
+    }
+    cmd_devices_pjrt(a)
+}
+
+#[cfg(all(feature = "pjrt", target_os = "linux"))]
+fn cmd_devices_pjrt(a: &Args) -> Result<()> {
     let p = a.req("pjrt")?;
     let d = tidal_core::pjrt::Device::open(&p)?;
     println!("{}", d.info);
@@ -396,7 +425,7 @@ fn cmd_devices(a: &Args) -> Result<()> {
 }
 
 #[cfg(not(all(feature = "pjrt", target_os = "linux")))]
-fn cmd_devices(_a: &Args) -> Result<()> {
+fn cmd_devices_pjrt(_a: &Args) -> Result<()> {
     bail!("this build has no accelerator plugins; build with --features pjrt on Linux")
 }
 
@@ -601,6 +630,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "kv_spill_s": ls.spill_s, "kv_restore_s": ls.restore_s,
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
         "threads": rayon::current_num_threads(),
+        "gpu": gpu_info(&eng.model), "gpu_slot_misses": gpu_misses(&eng.model),
     });
     println!("{}", res);
     if let Some(p) = a.get("outs") {
@@ -622,4 +652,21 @@ fn cmd_bench(a: &Args) -> Result<()> {
 fn default_spill_dir() -> PathBuf {
     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME"));
     std::env::temp_dir().join(format!("tidal-spill-{}", user.unwrap_or_default()))
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_info(m: &Model) -> Option<String> {
+    m.gpu.as_ref().map(|g| g.info.clone())
+}
+#[cfg(not(feature = "gpu"))]
+fn gpu_info(_m: &Model) -> Option<String> {
+    None
+}
+#[cfg(feature = "gpu")]
+fn gpu_misses(m: &Model) -> u64 {
+    m.gpu.as_ref().map_or(0, |g| g.slot_misses.load(Relaxed))
+}
+#[cfg(not(feature = "gpu"))]
+fn gpu_misses(_m: &Model) -> u64 {
+    0
 }

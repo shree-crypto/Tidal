@@ -1,7 +1,7 @@
 # CPU, GPU and NPU
 
-Status: CPU is built and measured. GPU and NPU paths are a plan, checked against what exists
-today; nothing here has been run on a GPU or NPU yet.
+Status: CPU is built and measured. GPU experts are built and checked on a software Vulkan driver,
+not yet on a real GPU. The NPU path is a plan.
 
 ## The first target laptop
 
@@ -36,12 +36,39 @@ So for this laptop:
 | NPU | llama.cpp-xdna2 fork | Linux only; prompt matmuls on the NPU |
 | Data-center GPU | ggml CUDA backend | same op set as Vulkan |
 
+## GPU experts (built, checked on software Vulkan only)
+
+    cargo build --release -p tidal-cli --features gpu
+    tidal devices --gpu
+    tidal run --pack olmoe.tidal --gpu on --prompt "..."
+
+`--gpu on` runs every expert matmul (gate, up, SiLU, down) on the GPU through wgpu, which talks to
+Vulkan on Linux and Windows, DirectX 12 on Windows and Metal on macOS. The shaders are WGSL compiled
+at run time, so no GPU SDK is needed to build. Each layer's experts go in one GPU submission.
+
+- Base planes are uploaded once (2 GB for OLMoE) and stay on the GPU.
+- Refinement planes still come from Tidal's RAM cache and the SSD, under the same per-token budget,
+  and are copied into `--gpu-slots` slots on the GPU (default 128, about 1.5 MB each for OLMoE).
+  When every slot is in use, an expert runs on its base plane, as on the CPU.
+- Activations stay f32 on the GPU (the CPU uses int8), so GPU results are slightly closer to the
+  original model. Attention, norms and dense weights stay on the CPU.
+- If the GPU fails, Tidal prints one warning and uses the CPU.
+
+Checked here: a kernel test against an f32 reference, a model test (GPU vs CPU on a tiny model),
+and OLMoE parity (see RESULTS.md), all on Mesa's lavapipe. CI runs the same tests on lavapipe and
+builds the Windows binary with the GPU backend.
+
+Not known yet: the speed on a real GPU. On the Radeon 820M the GPU shares memory with the CPU, so
+the base planes are held twice (about 2 GB more RAM), and decode may not beat the CPU, since both
+read the same memory. The PC kit's `gpu` step measures this. Per-call GPU buffers are created for
+each layer; reusing them is the first speed fix if the 820M is close.
+
 ## Plan
 
 1. Measure first (in the PC kit): llama.cpp CPU vs llama.cpp Vulkan on the 820M for the same
    OLMoE model. If the iGPU does not beat the CPU on prompts, the GPU path is not worth building
    for this laptop. On larger iGPUs (880M/890M) and discrete GPUs it will be.
-2. GPU prefill through ggml: Tidal already calls ggml's CPU kernels for dense weights
+2. (Partly done: experts run on the GPU, above.) GPU prefill through ggml: Tidal already calls ggml's CPU kernels for dense weights
    (`crates/tidal-core/src/ggml.rs`). The next step is to hand prefill matmuls to a ggml backend
    (Vulkan, CUDA) and keep decode on the CPU, with the CPU path as the fallback when no device
    is found.
@@ -50,7 +77,7 @@ So for this laptop:
 4. Data-center GPUs: the same split, with the base planes in VRAM and refinement planes streamed
    from host RAM or NVMe. This is where Tidal's byte savings should matter most.
 
-None of steps 2–4 is done. They will be labelled untested until run on real hardware.
+Steps 2–4 are not done beyond the GPU experts above. They will be labelled untested until run on real hardware.
 
 ## TPU, Trainium and Inferentia (built, untested)
 
