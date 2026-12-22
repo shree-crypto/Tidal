@@ -4,7 +4,8 @@ Licensed under the GNU Affero General Public License, version 3 only (see LICENS
 
 This project includes or builds on third-party work:
 
-1. magnitude (https://github.com/magnitudedev/magnitude), Apache License 2.0.
+1. magnitude (https://github.com/magnitudedev/magnitude, commit 653e41e1), Apache License 2.0,
+   Copyright 2026 Magnitude AI Inc.
    Vendored, with the changes listed in vendor/magnitude/README.md:
      vendor/magnitude/seismic-io       (SSD read engine)
      vendor/magnitude/seismic-threads  (thread ownership)
@@ -13,7 +14,8 @@ This project includes or builds on third-party work:
    with AGPL-3.0 code; the vendored files keep their Apache-2.0 terms.
 
 2. ggml from llama.cpp (https://github.com/ggml-org/llama.cpp, commit 927f2a29), MIT.
-   Vendored unchanged in vendor/ggml (quantization formats and CPU kernels for Q8_0, Q4_K, Q6_K),
+   Vendored unchanged in vendor/ggml (quantization formats and CPU kernels for Q8_0, Q4_K, Q6_K;
+   file list in vendor/ggml/README.md),
    compiled with the cc crate and called from crates/tidal-core/src/ggml.rs. MIT text in
    vendor/ggml/LICENSE.
 
@@ -23,11 +25,13 @@ This project includes or builds on third-party work:
    reference-counted sharing and LRU eviction of free blocks. Written in Rust; no Python copied.
 
 4. OpenXLA PJRT C API header (https://github.com/openxla/xla, xla/pjrt/c/pjrt_c_api.h),
-   Apache License 2.0. Vendored unchanged in vendor/pjrt; used by the optional `pjrt` feature
-   (TPU, Trainium/Inferentia plugins loaded at run time).
+   Apache License 2.0, Copyright 2022 The OpenXLA Authors. Vendored unchanged in vendor/pjrt with
+   the Apache-2.0 text; used by the optional `pjrt` feature (TPU, Trainium/Inferentia plugins
+   loaded at run time).
 
 5. DeepSeek 3FS USRBIO header (https://github.com/deepseek-ai/3FS, src/lib/api/hf3fs_usrbio.h),
-   MIT. Vendored unchanged in vendor/3fs with its LICENSE; used by the optional `hf3fs` feature.
+   MIT, Copyright (c) 2025 DeepSeek. Vendored unchanged in vendor/3fs with its LICENSE; used by
+   the optional `hf3fs` feature.
 
 6. Rust crates used as dependencies (not vendored), all under licenses compatible with
    AGPL-3.0 (MIT, Apache-2.0, BSD-2-Clause, Zlib, BSL-1.0, Unlicense, Unicode-3.0), including:

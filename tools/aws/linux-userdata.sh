@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Tidal AWS test, Linux (c6id.2xlarge: 8 vCPU, 16 GB RAM, local NVMe). Filled in by launch.py.
 # The instance terminates itself when done (shutdown behaviour = terminate), at the latest after 5 h.
 set -x

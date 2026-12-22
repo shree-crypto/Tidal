@@ -10,3 +10,10 @@ tools/aws/kit.zip
 tools/aws/aws-results/
 __pycache__/
 *.pyc
+# local results and editor files
+SEND-ME-*.txt
+*.log
+.vscode/
+.idea/
+.DS_Store
+.env
