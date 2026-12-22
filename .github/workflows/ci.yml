@@ -84,6 +84,13 @@ jobs:
           TIDAL_REQUIRE_GPU: "1"
           # ggml hides CPU-type Vulkan devices unless asked
           GGML_VK_VISIBLE_DEVICES: "0"
+      - name: Test the whole-pass GPU graph without matrix cores (lavapipe)
+        if: always() && runner.os == 'Linux'
+        run: cargo test --release -p tidal-core --features vulkan --no-fail-fast -- --test-threads=1 gpu_graph
+        env:
+          TIDAL_REQUIRE_GPU: "1"
+          GGML_VK_VISIBLE_DEVICES: "0"
+          GGML_VK_DISABLE_COOPMAT: "1"
 
   ggml-cuda:
     runs-on: ubuntu-24.04
