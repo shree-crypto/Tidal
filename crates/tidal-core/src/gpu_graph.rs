@@ -61,6 +61,9 @@ extern "C" {
 }
 
 /// ggml type ids (ggml.h `enum ggml_type`)
+/// KV positions are attended in multiples of this (llama.cpp's flash-attention padding)
+pub const KV_PAD: usize = 256;
+
 pub mod ty {
     pub const F32: i32 = 0;
     pub const F16: i32 = 1;
@@ -172,6 +175,7 @@ impl GraphGpu {
             s.hidden.is_multiple_of(32) && s.inter.is_multiple_of(32),
             "hidden and inter must be multiples of 32"
         );
+        let ctx_len = ctx_len.max(1).next_multiple_of(KV_PAD);
         let cfg = TtCfg {
             vocab: s.vocab as i64,
             hidden: s.hidden as i64,
@@ -423,7 +427,10 @@ impl GraphGpu {
             self.ctx_len
         );
         let kv_off = slot * self.ctx_len;
-        let n_kv = start + n;
+        // attend over a multiple of 256 positions, the rest masked, as llama.cpp pads its KV
+        // cache for flash attention: some of ggml's attention shaders read whole tiles of K, V
+        // and mask, and gave wrong rows on a ragged length (seen on Mesa's lavapipe)
+        let n_kv = (start + n).next_multiple_of(KV_PAD).min(self.ctx_len);
         let rows: Vec<i32> = (0..n).map(|i| (kv_off + start + i) as i32).collect();
         // causal mask, f16 0 or -inf
         let mut mask = vec![0u16; n * n_kv];
