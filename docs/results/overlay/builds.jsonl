@@ -1,0 +1,10 @@
+{"run": "b_gain", "calib_tokens": 4096, "corrections": [0, 0, 0], "gain_max": 1.5275592803955078, "gain_min": 0.5, "mb": 0.004096, "overlay": "res/ov_gain.bin", "seconds": 120.864022029}
+{"run": "b_s16a", "calib_tokens": 4096, "corrections": [888205, 888205, 888205], "gain_max": null, "gain_min": null, "mb": 15.99999, "overlay": "res/ov_s16a.bin", "seconds": 120.482035513}
+{"run": "b_s64", "calib_tokens": 4096, "corrections": [10665983, 0, 0], "gain_max": null, "gain_min": null, "mb": 63.999998, "overlay": "res/ov_s64.bin", "seconds": 114.220526206}
+{"run": "b_s64a", "calib_tokens": 4096, "corrections": [3554872, 3554872, 3554872], "gain_max": null, "gain_min": null, "mb": 63.999996, "overlay": "res/ov_s64a.bin", "seconds": 153.868207084}
+{"run": "b_s64am", "calib_tokens": 4096, "corrections": [3554872, 3554872, 3554872], "gain_max": null, "gain_min": null, "mb": 63.999996, "overlay": "res/ov_s64am.bin", "seconds": 190.555138635}
+{"run": "b_s64d", "calib_tokens": 4096, "corrections": [0, 0, 10665983], "gain_max": null, "gain_min": null, "mb": 63.999998, "overlay": "res/ov_s64d.bin", "seconds": 115.674109504}
+{"run": "b_s64m", "calib_tokens": 4096, "corrections": [10665983, 0, 0], "gain_max": null, "gain_min": null, "mb": 63.999998, "overlay": "res/ov_s64m.bin", "seconds": 113.981242031}
+{"run": "b_s64r", "calib_tokens": 4096, "corrections": [10665983, 0, 0], "gain_max": null, "gain_min": null, "mb": 63.999998, "overlay": "res/ov_s64r.bin", "seconds": 120.76678582}
+{"run": "b_s8", "calib_tokens": 4096, "corrections": [1332650, 0, 0], "gain_max": null, "gain_min": null, "mb": 8.0, "overlay": "res/ov_s8.bin", "seconds": 130.944935675}
+{"run": "b_s8g", "calib_tokens": 4096, "corrections": [1332650, 0, 0], "gain_max": 1.3314353227615356, "gain_min": 0.5, "mb": 8.004096, "overlay": "res/ov_s8g.bin", "seconds": 220.221458167}

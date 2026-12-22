@@ -169,7 +169,9 @@ From section 4 of the Tidal lab's feature-gap audit (their pilot: sparse gate co
 174M Mixtral, Q2 perplexity 95.34 -> 94.13). An overlay holds small corrections that run only when
 an expert runs on its base plane, and are skipped when its refinement plane is in RAM, so it
 repairs exactly the cases the cache misses and never changes an exact 4-bit result. Measurements
-are in [RESULTS.md](RESULTS.md#weight-repair-overlays-december-22).
+are in [RESULTS.md](RESULTS.md#weight-repair-overlays-december-22). In short: on base-plane runs a
+64 MB overlay lowers OLMoE perplexity 3%, but at the same RAM refinement planes (cache or floor) do
+as well or better, so nothing changes unless someone builds an `overlay.bin`.
 
 - **Format.** `TIDALOV1`, a format version, a JSON header, then 8-byte aligned sections (layout
   in `overlay.rs`). The header binds the overlay to one pack: FNV-1a hashes of `tidal.json` and of
