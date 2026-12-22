@@ -102,6 +102,9 @@ pub struct PackMeta {
     /// how expert group scales were chosen
     #[serde(default)]
     pub quant: quant::QuantMethod,
+    /// channel bundles per expert (see [`crate::bundles`]); 0: low records are row-major
+    #[serde(default)]
+    pub bundles: usize,
 }
 
 /// Packing options.
@@ -113,6 +116,11 @@ pub struct PackOpts {
     pub quant: quant::QuantMethod,
     /// weight of the 4-bit error against the base-plane error in `QuantMethod::Search`
     pub alpha: f32,
+    /// store low records as this many channel bundles (0: row-major, as before)
+    pub bundles: usize,
+    /// per-expert channel order applied before quantisation (from `tidal bundle-order`), most
+    /// important channel first; `None` keeps the checkpoint's order
+    pub channel_order: Option<Vec<Vec<u16>>>,
 }
 
 /// The only pack format this build reads and writes.
@@ -175,10 +183,12 @@ impl PackMeta {
         let (h, i) = (c.hidden, c.inter);
         let base_rec = 2 * quant::base_bytes(i, h) + quant::base_bytes(h, i);
         let low_payload = 2 * quant::low_bytes(i, h) + quant::low_bytes(h, i);
-        if self.base_rec != base_rec
-            || self.low_payload != low_payload
-            || self.low_rec != align_up(low_payload)
-        {
+        let low_rec = if self.bundles == 0 {
+            align_up(low_payload)
+        } else {
+            crate::bundles::Layout::new(c, self.bundles)?.record()
+        };
+        if self.base_rec != base_rec || self.low_payload != low_payload || self.low_rec != low_rec {
             bail!("expert record sizes do not match the model config");
         }
         c.layers
@@ -447,6 +457,8 @@ pub fn pack(src: &Path, out: &Path, dense_dtype: DType) -> Result<()> {
             dense: dense_dtype,
             quant: quant::QuantMethod::Rtn,
             alpha: 0.5,
+            bundles: 0,
+            channel_order: None,
         },
     )
 }
@@ -559,7 +571,19 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
     let (h, i) = (cfg.hidden, cfg.inter);
     let base_rec = 2 * quant::base_bytes(i, h) + quant::base_bytes(h, i);
     let low_payload = 2 * quant::low_bytes(i, h) + quant::low_bytes(h, i);
-    let low_rec = align_up(low_payload);
+    let lay = match opts.bundles {
+        0 => None,
+        n => Some(crate::bundles::Layout::new(&cfg, n)?),
+    };
+    if let Some(o) = &opts.channel_order {
+        if o.len() != cfg.layers * cfg.experts || o.iter().any(|v| v.len() != i) {
+            bail!(
+                "channel order does not match {} experts of {i} channels",
+                cfg.layers * cfg.experts
+            );
+        }
+    }
+    let low_rec = lay.map_or(align_up(low_payload), |l| l.record());
     let mut bw = BufWriter::with_capacity(1 << 22, File::create(out.join("base.bin"))?);
     let mut lw = BufWriter::with_capacity(1 << 22, File::create(out.join("low.bin"))?);
     for l in 0..cfg.layers {
@@ -569,6 +593,7 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
                 let names = cfg.expert_names(l, e);
                 let mut base = Vec::with_capacity(base_rec);
                 let mut low = Vec::with_capacity(low_rec);
+                let mut ws = Vec::with_capacity(3);
                 for (k, n) in names.iter().enumerate() {
                     let (w, shape) = ck.f32(n)?;
                     let (rows, cols) = dims2(n, &shape)?;
@@ -576,13 +601,35 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
                     if (rows, cols) != want {
                         bail!("{n}: shape {:?}, expected {:?}", shape, want);
                     }
+                    ws.push((w, rows, cols));
+                }
+                if let Some(o) = &opts.channel_order {
+                    // most important channels first: a prefix of bundles is the best partial
+                    // refinement. The float expert is unchanged; down's 64-column groups change.
+                    let (g, rest) = ws.split_at_mut(1);
+                    let (u, d) = rest.split_at_mut(1);
+                    crate::bundles::permute_expert(
+                        &o[l * cfg.experts + e],
+                        &mut g[0].0,
+                        &mut u[0].0,
+                        &mut d[0].0,
+                        h,
+                    );
+                }
+                for (w, rows, cols) in &ws {
                     let (b, lo) = quant::quantize_matrix_nested_with(
-                        &w, rows, cols, opts.quant, None, opts.alpha,
+                        w, *rows, *cols, opts.quant, None, opts.alpha,
                     );
                     base.extend_from_slice(&b);
                     low.extend_from_slice(&lo);
                 }
-                low.resize(low_rec, 0);
+                let low = match &lay {
+                    Some(lay) => lay.bundle(&low),
+                    None => {
+                        low.resize(low_rec, 0);
+                        low
+                    }
+                };
                 Ok((base, low))
             })
             .collect();
@@ -622,6 +669,7 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
         low_rec,
         source: src.display().to_string(),
         quant: opts.quant,
+        bundles: opts.bundles,
     };
     std::fs::write(out.join("tidal.json"), serde_json::to_string_pretty(&meta)?)?;
     let nexp = cfg.layers * cfg.experts;
