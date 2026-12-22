@@ -92,6 +92,11 @@ fn build_ggml_gpu(v: &std::path::Path) {
     let windows = target.contains("windows");
     let msvc = target.contains("msvc");
     let dir = std::fs::canonicalize(v).expect("vendor/ggml");
+    // Windows canonical paths start with \\?\, which CMake's ExternalProject cannot use
+    let dir = match dir.to_str().and_then(|d| d.strip_prefix(r"\\?\")) {
+        Some(d) => std::path::PathBuf::from(d),
+        None => dir,
+    };
     println!("cargo:rerun-if-changed=csrc/ggml_gpu.c");
     println!("cargo:rerun-if-env-changed=GGML_VULKAN_SHADERC_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=TIDAL_CUDA_ARCH");
