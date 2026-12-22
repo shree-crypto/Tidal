@@ -109,10 +109,6 @@ impl Pages {
     fn capacity(&self) -> usize {
         self.pages.iter().map(|p| p.capacity()).sum()
     }
-    /// The bytes in use, page by page.
-    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-        self.pages.iter().map(|p| p.as_slice())
-    }
     /// Pages holding a copy of `b` (a whole number of tokens).
     fn from_bytes(b: &[u8], tb: usize) -> Self {
         let pages: Vec<Vec<u8>> = b

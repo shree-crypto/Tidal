@@ -51,6 +51,7 @@ fn opts() -> RunOpts {
 #[test]
 fn lending_grows_the_cache_and_restores_kv_exactly() {
     let (root, mut e) = engine("sched-lend", true, 0.25);
+    e.incremental_spill = false;
     assert_eq!(
         e.model.store.capacity() / e.model.store.low_rec,
         e.cache_capacity() / e.model.store.low_rec
@@ -181,4 +182,53 @@ fn used_kv_accounting_gives_the_cache_unused_kv_and_applies_backpressure() {
     assert!(!e.reserve_for(1, 1 << 20));
     assert_eq!(e.model.store.capacity(), cap);
     std::fs::remove_dir_all(root).ok();
+}
+
+/// Two agents run the same prompt; agent 0 pauses and resumes through `f`, agent 1 never
+/// pauses. Their next logits must match exactly.
+fn paused_agent_matches(e: &mut Engine, f: impl FnOnce(&mut Engine)) {
+    let prompt: Vec<u32> = (0..10).map(|i| i * 7).collect();
+    for i in 0..2 {
+        let Engine { model, agents, .. } = &mut *e;
+        model.forward(&mut agents[i].sess, &prompt, &opts(), false);
+    }
+    f(e);
+    let Engine { model, agents, .. } = e;
+    let (a, b) = agents.split_at_mut(1);
+    let la = model.forward(&mut a[0].sess, &[3], &opts(), false);
+    let lb = model.forward(&mut b[0].sess, &[3], &opts(), false);
+    assert_eq!(la, lb);
+}
+
+#[test]
+fn incremental_spill_writes_only_new_kv_on_the_second_pause() {
+    let (root, mut e) = engine("sched-incr", true, 0.25);
+    paused_agent_matches(&mut e, |e| {
+        e.pause(0).unwrap();
+        let first = e.stats.spill_bytes;
+        e.resume(0).unwrap();
+        assert!(
+            root.join("spill").join("agent0.kv").exists(),
+            "kept for the next pause"
+        );
+        {
+            let Engine { model, agents, .. } = &mut *e;
+            model.forward(&mut agents[0].sess, &[5], &opts(), false);
+            model.forward(&mut agents[1].sess, &[5], &opts(), false);
+        }
+        e.pause(0).unwrap();
+        let bpt = e.agents[0].sess.kv.bytes_per_token() as u64;
+        assert_eq!(
+            e.stats.spill_bytes - first,
+            bpt,
+            "one new position appended"
+        );
+        e.resume(0).unwrap();
+    });
+    drop(e);
+    assert!(
+        !root.join("spill").join("agent0.kv").exists(),
+        "removed with the engine"
+    );
+    std::fs::remove_dir_all(&root).ok();
 }
