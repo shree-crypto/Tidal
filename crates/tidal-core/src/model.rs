@@ -29,6 +29,7 @@ pub enum Precision {
 }
 
 impl Precision {
+    /// Parse a CLI value: `base`, `full` (or `q4`), `tidal`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "base" => Some(Self::Base),
@@ -39,6 +40,7 @@ impl Precision {
     }
 }
 
+/// How a forward pass picks expert precision.
 #[derive(Clone, Debug)]
 pub struct RunOpts {
     pub decode: Precision,
@@ -65,6 +67,7 @@ impl Default for RunOpts {
     }
 }
 
+/// Counters for the forward pass, read by the CLI's reports.
 #[derive(Default)]
 pub struct ModelStats {
     pub decode_tokens: AtomicU64,
@@ -76,11 +79,14 @@ pub struct ModelStats {
     /// all expert uses in decode, and those refined
     pub all_uses: AtomicU64,
     pub all_refined: AtomicU64,
+    /// refinement reads queued in decode (including lookahead)
     pub issued: AtomicU64,
+    /// of those, queued by lookahead
     pub lookahead_issued: AtomicU64,
 }
 
 impl ModelStats {
+    /// Zero every counter.
     pub fn reset(&self) {
         for a in [
             &self.decode_tokens,
@@ -97,11 +103,20 @@ impl ModelStats {
     }
 }
 
+/// One conversation: its KV cache and the tokens it has seen.
 pub struct Session {
     pub kv: KvCache,
     pub tokens: Vec<u32>,
 }
 
+/// One token's use of an expert: (token index in the batch, gate weight, rank among that
+/// token's chosen experts, 0 = highest weight).
+type ExpertUse = (usize, f32, usize);
+
+/// Where a dense tensor sits in `dense.bin`: (offset, bytes, rows, cols, dtype).
+type DenseRec = (usize, usize, usize, usize, DType);
+
+/// A loaded pack: dense weights in RAM, experts through the [`ExpertStore`].
 pub struct Model {
     pub cfg: ModelConfig,
     pub meta: PackMeta,
@@ -111,7 +126,7 @@ pub struct Model {
     eoff_base: [usize; 3],
     eoff_low: [usize; 3],
     pub stats: ModelStats,
-    names: BTreeMap<String, (usize, usize, usize, usize, DType)>,
+    names: BTreeMap<String, DenseRec>,
     /// shared prefix KV blocks across sessions (vLLM-style prefix caching), if enabled
     pub prefix: Option<parking_lot::Mutex<crate::kv::PrefixPool>>,
     /// an accelerator that runs dense matmuls (see pjrt.rs); experts stay on the host
@@ -136,6 +151,8 @@ fn silu(x: f32) -> f32 {
 }
 
 impl Model {
+    /// Load the pack in `dir`: read `dense.bin` and the base planes into RAM and start the
+    /// refinement cache (`cache_bytes`) with `readers` SSD reader threads.
     pub fn load(dir: &Path, cache_bytes: usize, readers: usize, direct: bool) -> Result<Self> {
         let meta = PackMeta::load(dir)?;
         let cfg = meta.config.clone();
@@ -190,11 +207,12 @@ impl Model {
         n
     }
 
+    /// Bytes of dense weights held in RAM.
     pub fn dense_bytes(&self) -> usize {
         self.meta.dense_bytes
     }
 
-    fn rec(&self, name: &str) -> (usize, usize, usize, usize, DType) {
+    fn rec(&self, name: &str) -> DenseRec {
         *self
             .names
             .get(name)
@@ -205,9 +223,14 @@ impl Model {
         let (off, bytes, rows, cols, dt) = self.rec(name);
         let s = &self.dense.as_slice()[off..off + bytes];
         let d = match dt {
+            // SAFETY: `s` is in bounds (sliced above); `dense` is 4096-aligned and the packer
+            // starts every tensor at a multiple of 64, so the pointer is aligned for u16 and
+            // f32; any bit pattern is a valid u16/f32. Values are little-endian, as written by
+            // the packer (Tidal supports little-endian targets only).
             DType::Bf16 => Dense::Bf16(unsafe {
                 std::slice::from_raw_parts(s.as_ptr() as *const u16, bytes / 2)
             }),
+            // SAFETY: as for Bf16.
             DType::F32 => Dense::F32(unsafe {
                 std::slice::from_raw_parts(s.as_ptr() as *const f32, bytes / 4)
             }),
@@ -225,6 +248,7 @@ impl Model {
         let (off, bytes, _, _, dt) = self.rec(name);
         assert_eq!(dt, DType::F32);
         let s = &self.dense.as_slice()[off..off + bytes];
+        // SAFETY: as in `mat`: in bounds, 64-byte aligned, any bit pattern is a valid f32.
         unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, bytes / 4) }
     }
 
@@ -299,6 +323,8 @@ impl Model {
         }
     }
 
+    /// Rotary position embedding, "rotate half" layout (pairs i and i + head_dim/2), as in
+    /// Hugging Face's Llama-style models.
     fn rope(&self, x: &mut [f32], nheads: usize, pos: usize) {
         let hd = self.cfg.head_dim;
         let half = hd / 2;
@@ -314,6 +340,7 @@ impl Model {
         }
     }
 
+    /// An empty session with a KV cache in format `kv`.
     pub fn new_session(&self, kv: KvMode) -> Session {
         Session {
             kv: KvCache::new(kv, self.cfg.layers, self.cfg.kv_dim(), self.cfg.head_dim),
@@ -354,6 +381,8 @@ impl Model {
             .collect()
     }
 
+    /// The mixture-of-experts block for layer `l`. `budget` is the SSD bytes still allowed to be
+    /// queued in this pass (Tidal mode); queued reads are subtracted from it.
     fn moe(
         &self,
         l: usize,
@@ -383,7 +412,7 @@ impl Model {
         }
 
         // group token uses by expert
-        let mut by_e: BTreeMap<usize, Vec<(usize, f32, usize)>> = BTreeMap::new();
+        let mut by_e: BTreeMap<usize, Vec<ExpertUse>> = BTreeMap::new();
         for (t, r) in routes.iter().enumerate() {
             for (rank, &(e, w)) in r.iter().enumerate() {
                 by_e.entry(e).or_default().push((t, w, rank));
@@ -391,9 +420,10 @@ impl Model {
         }
         let want_full_prefill = !decode && (opts.prefill_full || opts.decode == Precision::Full);
         // decide precision per expert
-        let mut plan: Vec<(usize, Vec<(usize, f32, usize)>, Option<Arc<AlignedBuf>>)> =
+        let mut plan: Vec<(usize, Vec<ExpertUse>, Option<Arc<AlignedBuf>>)> =
             Vec::with_capacity(by_e.len());
         if want_full_prefill || (decode && opts.decode == Precision::Full) {
+            // queue every read first so the reader threads work in parallel, then wait per expert
             for &e in by_e.keys() {
                 self.store.request(l, e);
             }
@@ -435,7 +465,7 @@ impl Model {
             plan.push((e, uses, low));
         }
 
-        let results: Vec<(Vec<(usize, f32, usize)>, Vec<f32>)> = plan
+        let results: Vec<(Vec<ExpertUse>, Vec<f32>)> = plan
             .into_par_iter()
             .map(|(e, uses, low)| {
                 let m = uses.len();
@@ -537,7 +567,9 @@ impl Model {
                 p
             })
             .collect();
+        // one token per session is decode; anything longer is prefill
         let decode = count.iter().all(|&c| c <= 1);
+        // the per-token SSD budget scales with the batch in decode; prefill gets one token's worth
         let mut budget = if decode {
             opts.budget_bytes * n
         } else {
@@ -657,6 +689,7 @@ impl Model {
     }
 }
 
+/// Index of the largest value (the first one on ties).
 pub fn argmax(v: &[f32]) -> u32 {
     let mut b = 0;
     for i in 1..v.len() {

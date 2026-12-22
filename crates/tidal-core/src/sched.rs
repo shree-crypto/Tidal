@@ -7,15 +7,18 @@
 
 use crate::kv::KvMode;
 use crate::model::{Model, Session};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 
+/// One agent's session and pause state.
 pub struct Agent {
     pub sess: Session,
     pub paused: bool,
+    /// its KV cache is on SSD (paused with lending on)
     pub spilled: bool,
 }
 
+/// Totals for pause, spill and restore.
 #[derive(Default, Debug, Clone)]
 pub struct LendStats {
     pub pauses: u64,
@@ -25,6 +28,7 @@ pub struct LendStats {
     pub restore_s: f64,
 }
 
+/// A model shared by several agents under one RAM budget.
 pub struct Engine {
     pub model: Model,
     pub agents: Vec<Agent>,
@@ -42,6 +46,8 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Create `n_agents` sessions and size the refinement cache from the RAM budget.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: Model,
         n_agents: usize,
@@ -53,7 +59,9 @@ impl Engine {
         guard: f64,
         spill_dir: PathBuf,
     ) -> Result<Self> {
-        std::fs::create_dir_all(&spill_dir)?;
+        anyhow::ensure!(n_agents > 0, "the engine needs at least one agent");
+        std::fs::create_dir_all(&spill_dir)
+            .with_context(|| format!("create spill directory {}", spill_dir.display()))?;
         let agents: Vec<Agent> = (0..n_agents)
             .map(|_| Agent {
                 sess: model.new_session(kv),
@@ -107,6 +115,7 @@ impl Engine {
         self.spill_dir.join(format!("agent{i}.kv"))
     }
 
+    /// Pause agent `i`: with lending on, write its KV to SSD and lend its RAM to the cache.
     pub fn pause(&mut self, i: usize) -> Result<()> {
         if self.agents[i].paused {
             return Ok(());
@@ -126,6 +135,7 @@ impl Engine {
         Ok(())
     }
 
+    /// Resume agent `i`: shrink the cache first, then read its KV back.
     pub fn resume(&mut self, i: usize) -> Result<()> {
         if !self.agents[i].paused {
             return Ok(());

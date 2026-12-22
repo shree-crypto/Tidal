@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
+/// I/O counters (all monotonic).
 #[derive(Default)]
 pub struct StoreStats {
     pub reads: AtomicU64,
@@ -25,6 +26,7 @@ pub struct StoreStats {
     pub read_ns: AtomicU64,
     pub blocking_fetches: AtomicU64,
     pub evictions: AtomicU64,
+    /// reads that finished after their entry was evicted or that failed
     pub dropped_loads: AtomicU64,
 }
 
@@ -58,6 +60,7 @@ impl Backend {
             Backend::Hf3fs(r) => r.read_at(buf, off),
         }
     }
+    /// Short name of the reader, for logs.
     pub fn name(&self) -> &'static str {
         match self {
             Backend::Magnitude(_) => "magnitude seismic-io",
@@ -75,14 +78,21 @@ impl Backend {
 }
 
 enum Entry {
+    /// a reader thread owns the read; the entry already counts against capacity
     Loading,
+    /// planes in RAM; `last` is the LRU clock of the latest use
     Ready { buf: Arc<AlignedBuf>, last: u64 },
 }
 
+/// A queued read: (record key, urgent). Urgent reads are blocking fetches someone waits on.
+type ReadReq = (u32, bool);
+
+/// Keyed by `layer * experts + expert`; capacity is counted in records, not bytes.
 struct Cache {
     map: HashMap<u32, Entry>,
     cap_slots: usize,
     clock: u64,
+    /// recycled record buffers, so steady-state reads do not allocate
     free: Vec<AlignedBuf>,
 }
 
@@ -90,7 +100,9 @@ impl Cache {
     fn used(&self) -> usize {
         self.map.len()
     }
-    /// Evict least recently used ready entries until `used() < cap` (or nothing is evictable).
+    /// Evict least recently used ready entries until `want_free` more entries fit under the
+    /// capacity. Entries still loading, or borrowed by a running expert (Arc shared), are never
+    /// evicted. Returns false if not enough room could be made.
     fn make_room(&mut self, want_free: usize, stats: &StoreStats) -> bool {
         while self.used() + want_free > self.cap_slots {
             let victim = self
@@ -119,6 +131,7 @@ impl Cache {
     }
 }
 
+/// Expert planes of one pack: base planes in RAM, low planes on SSD behind a bounded cache.
 pub struct ExpertStore {
     pub layers: usize,
     pub experts: usize,
@@ -127,13 +140,14 @@ pub struct ExpertStore {
     pub low_payload: usize,
     base: Vec<u8>,
     cache: Arc<(Mutex<Cache>, Condvar)>,
-    tx: Sender<(u32, bool)>,
+    tx: Sender<ReadReq>,
     pub stats: Arc<StoreStats>,
     pub direct: bool,
     file: Arc<Backend>,
 }
 
 impl ExpertStore {
+    /// Open the store, picking the reader from `TIDAL_IO` (`direct`, `3fs`; default magnitude).
     pub fn open(
         dir: &Path,
         meta: &PackMeta,
@@ -147,6 +161,7 @@ impl ExpertStore {
         Self::open_with(dir, meta, cache_bytes, readers, try_direct, magnitude_io)
     }
 
+    /// Open the store with an explicit reader choice (`magnitude_io` false: Tidal's own reader).
     pub fn open_with(
         dir: &Path,
         meta: &PackMeta,
@@ -209,7 +224,8 @@ impl ExpertStore {
             Condvar::new(),
         ));
         let stats = Arc::new(StoreStats::default());
-        let (tx, rx): (Sender<(u32, bool)>, Receiver<(u32, bool)>) = unbounded();
+        let (tx, rx): (Sender<ReadReq>, Receiver<ReadReq>) = unbounded();
+        // reader threads live until the store (and with it `tx`) is dropped
         for _ in 0..readers.max(1) {
             let rx = rx.clone();
             let cache = cache.clone();
@@ -223,9 +239,17 @@ impl ExpertStore {
                         c.free.pop().unwrap_or_else(|| AlignedBuf::new(rec))
                     };
                     let t = std::time::Instant::now();
-                    let ok = file
-                        .read(buf.as_mut_slice(), key as u64 * rec as u64, urgent)
-                        .is_ok();
+                    let ok = match file.read(buf.as_mut_slice(), key as u64 * rec as u64, urgent) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            // the expert just runs on its base plane; say so once, not per read
+                            static WARNED: std::sync::Once = std::sync::Once::new();
+                            WARNED.call_once(|| {
+                                eprintln!("warning: SSD read failed ({e:#}); affected experts use base planes")
+                            });
+                            false
+                        }
+                    };
                     stats
                         .read_ns
                         .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
@@ -274,13 +298,16 @@ impl ExpertStore {
         (l * self.experts + e) as u32
     }
 
+    /// Base planes (gate, up, down) of expert `e` in layer `l`.
     pub fn base(&self, l: usize, e: usize) -> &[u8] {
         let k = self.key(l, e) as usize;
         &self.base[k * self.base_rec..(k + 1) * self.base_rec]
     }
+    /// Name of the SSD reader in use.
     pub fn io_name(&self) -> &'static str {
         self.file.name()
     }
+    /// Bytes of base planes held in RAM.
     pub fn base_bytes_total(&self) -> usize {
         self.base.len()
     }
@@ -300,6 +327,7 @@ impl ExpertStore {
         }
     }
 
+    /// Cache state of an expert's low planes: 0 absent, 1 loading, 2 ready.
     pub fn state(&self, l: usize, e: usize) -> u8 {
         let c = self.cache.0.lock();
         match c.map.get(&self.key(l, e)) {
@@ -309,7 +337,8 @@ impl ExpertStore {
         }
     }
 
-    /// Queue an asynchronous read. Returns true if a new read was issued.
+    /// Queue an asynchronous read. Returns true if a new read was issued; false if the planes
+    /// are already cached or loading, or no room could be made.
     pub fn request(&self, l: usize, e: usize) -> bool {
         let k = self.key(l, e);
         let mut c = self.cache.0.lock();
@@ -326,7 +355,8 @@ impl ExpertStore {
     }
 
     /// Fetch the refinement planes, waiting for the read if needed (prefill and exact mode).
-    /// Returns None only if the cache has no capacity at all.
+    /// With no room in the cache the planes are read into a private buffer instead. Returns
+    /// None only if the read fails.
     pub fn fetch_blocking(&self, l: usize, e: usize) -> Option<Arc<AlignedBuf>> {
         let k = self.key(l, e);
         let mut issued = false;
@@ -392,9 +422,11 @@ impl ExpertStore {
         let stats = self.stats.clone();
         c.make_room(0, &stats);
     }
+    /// Current cache capacity in bytes (a whole number of records).
     pub fn capacity(&self) -> usize {
         self.cache.0.lock().cap_slots * self.low_rec
     }
+    /// Records ready in the cache.
     pub fn resident(&self) -> usize {
         let c = self.cache.0.lock();
         c.map
@@ -402,6 +434,7 @@ impl ExpertStore {
             .filter(|e| matches!(e, Entry::Ready { .. }))
             .count()
     }
+    /// Records being read.
     pub fn loading(&self) -> usize {
         let c = self.cache.0.lock();
         c.map
@@ -416,6 +449,7 @@ impl ExpertStore {
             self.cache.1.wait(&mut c);
         }
     }
+    /// Wait for in-flight reads, then empty the cache.
     pub fn clear(&self) {
         self.drain();
         let mut c = self.cache.0.lock();

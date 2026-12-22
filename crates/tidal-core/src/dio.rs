@@ -9,24 +9,29 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
+/// Alignment required by unbuffered I/O on both platforms (one page / sector multiple).
 pub const ALIGN: usize = 4096;
 
+/// Round `n` up to a multiple of [`ALIGN`].
 pub fn align_up(n: usize) -> usize {
     n.div_ceil(ALIGN) * ALIGN
 }
 
-/// A heap buffer aligned to 4096 bytes.
+/// A zero-initialised heap buffer aligned to 4096 bytes, its length rounded up to 4096.
 pub struct AlignedBuf {
     ptr: *mut u8,
     len: usize,
 }
+// SAFETY: AlignedBuf uniquely owns its allocation, like a Box<[u8]>; shared access only reads.
 unsafe impl Send for AlignedBuf {}
+// SAFETY: as above; `&AlignedBuf` gives out only `&[u8]`.
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
     pub fn new(len: usize) -> Self {
         let len = align_up(len.max(1));
-        let layout = Layout::from_size_align(len, ALIGN).unwrap();
+        let layout = Layout::from_size_align(len, ALIGN).expect("buffer size overflows");
+        // SAFETY: `layout` has a non-zero size (len >= ALIGN).
         let ptr = unsafe { alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "out of memory allocating {len} bytes");
         Self { ptr, len }
@@ -38,24 +43,30 @@ impl AlignedBuf {
         self.len == 0
     }
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` points to `len` initialised (zeroed) bytes owned by self.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as in `as_slice`, and `&mut self` guarantees exclusive access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        // SAFETY: `ptr` came from `alloc_zeroed` with this same size and alignment.
         unsafe { dealloc(self.ptr, Layout::from_size_align(self.len, ALIGN).unwrap()) }
     }
 }
 
+/// A read-only file opened for unbuffered I/O when the file system allows it.
 pub struct DirectFile {
     file: File,
+    /// true if reads bypass the OS page cache
     pub direct: bool,
 }
 
 impl DirectFile {
+    /// Open `path`, unbuffered if `try_direct` and the file system supports it, else buffered.
     pub fn open(path: &Path, try_direct: bool) -> Result<Self> {
         if try_direct {
             if let Ok(f) = open_direct(path) {
@@ -88,7 +99,8 @@ fn read_at(f: &File, buf: &mut [u8], mut off: u64) -> Result<()> {
     while done < buf.len() {
         let n = pread(f, &mut buf[done..], off)?;
         if n == 0 {
-            // reading past EOF of a padded tail: the rest stays zero
+            // end of file: the rest of `buf` is left as it was (packs pad every record to
+            // ALIGN, so this only happens with a truncated file)
             break;
         }
         done += n;

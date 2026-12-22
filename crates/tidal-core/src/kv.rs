@@ -2,7 +2,7 @@
 //! KV cache: f32 (exact) or 4-bit (asymmetric, groups of 32 inside each head vector, f16 scale and
 //! min: 5 bits per value). Attention runs directly on the packed form.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use half::f16;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -10,9 +10,12 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Values per 4-bit KV group (head_dim must be a multiple).
 pub const KG: usize = 32;
+/// Bytes per 4-bit KV group: f16 scale, f16 min, 16 bytes of codes.
 const KQ_GROUP: usize = 4 + KG / 2;
 
+/// Storage format of a KV cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvMode {
     F32,
@@ -20,6 +23,7 @@ pub enum KvMode {
 }
 
 impl KvMode {
+    /// Parse a CLI value: `f32` or `q4`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "f32" => Some(Self::F32),
@@ -29,11 +33,13 @@ impl KvMode {
     }
 }
 
+/// Per-session K and V for every layer, optionally starting with shared prefix blocks.
 pub struct KvCache {
     pub mode: KvMode,
     pub layers: usize,
     pub kv_dim: usize,
     pub head_dim: usize,
+    /// positions held; the caller advances it after pushing a token to every layer
     pub len: usize,
     /// read-only prefix blocks shared with other sessions (see `PrefixPool`)
     shared: Vec<Arc<KvBlock>>,
@@ -43,6 +49,7 @@ pub struct KvCache {
     v: Vec<Vec<u8>>,
 }
 
+/// Quantise one K or V vector to 4-bit groups (codes q with x ~= min + q * scale).
 pub fn quantize_kv(x: &[f32], out: &mut [u8]) {
     for (g, o) in out.chunks_exact_mut(KQ_GROUP).enumerate() {
         let v = &x[g * KG..(g + 1) * KG];
@@ -78,8 +85,12 @@ fn dequant_kv(p: &[u8], out: &mut [f32]) {
 }
 
 impl KvCache {
+    /// An empty cache. Panics unless `head_dim` is a multiple of [`KG`].
     pub fn new(mode: KvMode, layers: usize, kv_dim: usize, head_dim: usize) -> Self {
-        assert!(head_dim % KG == 0);
+        assert!(
+            head_dim.is_multiple_of(KG),
+            "head_dim {head_dim} is not a multiple of {KG}"
+        );
         Self {
             mode,
             layers,
@@ -105,6 +116,7 @@ impl KvCache {
             KvMode::Q4 => self.kv_dim / KG * KQ_GROUP,
         }
     }
+    /// Bytes for one token across all layers, K and V.
     pub fn bytes_per_token(&self) -> usize {
         2 * self.layers * self.tok_bytes()
     }
@@ -117,7 +129,7 @@ impl KvCache {
             .sum()
     }
 
-    /// Append K and V for token position `pos` (must equal the current length of that layer).
+    /// Append K and V of the next position to `layer`'s private storage.
     pub fn push(&mut self, layer: usize, k: &[f32], v: &[f32]) {
         let tb = self.tok_bytes();
         for (store, x) in [(&mut self.k[layer], k), (&mut self.v[layer], v)] {
@@ -134,6 +146,7 @@ impl KvCache {
         }
     }
 
+    /// Keep only the first `n` positions (n <= len).
     pub fn truncate(&mut self, n: usize) {
         let tb = self.tok_bytes();
         let sl = self.shared_len();
@@ -196,7 +209,7 @@ impl KvCache {
             let mut tmp = vec![0f32; hd];
             match mode {
                 KvMode::F32 => {
-                    for t in 0..n {
+                    for (t, sc_t) in sc.iter_mut().enumerate() {
                         let ks = self.k_at(layer, t, tb);
                         let base = kh * hd * 4;
                         let mut s = 0f32;
@@ -204,15 +217,17 @@ impl KvCache {
                             let b = &ks[base + 4 * i..base + 4 * i + 4];
                             s += f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * qh[i];
                         }
-                        sc[t] = s * scale;
+                        *sc_t = s * scale;
                     }
                 }
                 KvMode::Q4 => {
+                    // q . k with k = min + code * scale per group:
+                    // min * sum(q) + scale * sum(q * code), so sum(q) per group is computed once
                     let gpb = hd / KG;
                     let qsum: Vec<f32> = (0..gpb)
                         .map(|g| qh[g * KG..(g + 1) * KG].iter().sum())
                         .collect();
-                    for t in 0..n {
+                    for (t, sc_t) in sc.iter_mut().enumerate() {
                         let ks = self.k_at(layer, t, tb);
                         let base = kh * gpb * KQ_GROUP;
                         let mut s = 0f32;
@@ -228,7 +243,7 @@ impl KvCache {
                             }
                             s += gm * qsum[g] + gs * d;
                         }
-                        sc[t] = s * scale;
+                        *sc_t = s * scale;
                     }
                 }
             }
@@ -239,8 +254,8 @@ impl KvCache {
                 sum += *s;
             }
             o.iter_mut().for_each(|x| *x = 0.0);
-            for t in 0..n {
-                let p = sc[t] / sum;
+            for (t, &e) in sc.iter().enumerate() {
+                let p = e / sum;
                 match mode {
                     KvMode::F32 => {
                         let vs = self.v_at(layer, t, tb);
@@ -266,8 +281,13 @@ impl KvCache {
 
     /// Write the private part of the cache to a file (write-once snapshot) and free its memory.
     /// Shared prefix blocks stay in RAM: other sessions use them too.
+    /// Returns the bytes written. File layout: len (u64), then per layer K and per layer V,
+    /// each as a byte count (u64) followed by the bytes.
     pub fn spill(&mut self, path: &Path) -> Result<usize> {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut f = std::io::BufWriter::new(
+            std::fs::File::create(path)
+                .with_context(|| format!("create KV snapshot {}", path.display()))?,
+        );
         let mut n = 0;
         f.write_all(&(self.len as u64).to_le_bytes())?;
         for s in self.k.iter().chain(self.v.iter()) {
@@ -282,12 +302,22 @@ impl KvCache {
         Ok(n)
     }
 
+    /// Read back a snapshot written by [`KvCache::spill`]. Returns the bytes restored.
     pub fn restore(&mut self, path: &Path) -> Result<usize> {
-        let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut f = std::io::BufReader::new(
+            std::fs::File::open(path)
+                .with_context(|| format!("open KV snapshot {}", path.display()))?,
+        );
         let mut b8 = [0u8; 8];
         f.read_exact(&mut b8)?;
-        self.len = u64::from_le_bytes(b8) as usize;
-        debug_assert!(self.len >= self.shared_len());
+        let len = u64::from_le_bytes(b8) as usize;
+        anyhow::ensure!(
+            len >= self.shared_len(),
+            "KV snapshot {} holds {len} positions, fewer than the {} shared ones",
+            path.display(),
+            self.shared_len()
+        );
+        self.len = len;
         let mut n = 0;
         for s in self.k.iter_mut().chain(self.v.iter_mut()) {
             f.read_exact(&mut b8)?;
@@ -344,6 +374,7 @@ pub struct PrefixPool {
 }
 
 impl PrefixPool {
+    /// An empty pool for caches in format `mode`, keeping at most `cap_blocks` blocks.
     pub fn new(mode: KvMode, cap_blocks: usize) -> Self {
         Self {
             mode,
@@ -356,6 +387,7 @@ impl PrefixPool {
         }
     }
 
+    /// Blocks in the pool.
     pub fn blocks(&self) -> usize {
         self.map.len()
     }

@@ -5,6 +5,7 @@
 //! asymmetric 4-bit code q in 0..=15 with w ~= min + q * scale. The code is split into two planes:
 //!   * base plane  (kept in RAM):  f16 scale, f16 min, 16 bytes holding hi = q >> 2   -> 2.5 bits/weight
 //!   * low plane   (kept on SSD):  16 bytes holding lo = q & 3                       -> 2.0 bits/weight
+//!
 //! With only the base plane the weight is reconstructed at the midpoint of its 4 possible codes,
 //! w ~= min + (4*hi + 1.5) * scale. With both planes it is the exact 4-bit value.
 //!
@@ -18,21 +19,29 @@ use half::f16;
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
+/// Weights per quantisation group (all Tidal formats).
 pub const G: usize = 64;
+/// Bytes per group in a base plane: f16 scale, f16 min, 16 bytes of 2-bit high codes.
 pub const BASE_GROUP: usize = 20;
+/// Bytes per group in a low plane: 16 bytes of 2-bit low codes.
 pub const LOW_GROUP: usize = 16;
+/// Bytes per group of Q8 dense weights: f16 scale and 64 x i8.
 pub const Q8_GROUP: usize = 66;
 
+/// Bytes of the base planes of a [rows, cols] matrix.
 pub fn base_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / G) * BASE_GROUP
 }
+/// Bytes of the low planes of a [rows, cols] matrix.
 pub fn low_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / G) * LOW_GROUP
 }
+/// Bytes of a [rows, cols] matrix in Q8.
 pub fn q8_bytes(rows: usize, cols: usize) -> usize {
     rows * (cols / G) * Q8_GROUP
 }
 
+/// Pack 64 two-bit codes into 16 bytes in the interleaved layout described above.
 #[inline]
 fn pack_codes(codes: &[u8; G], out: &mut [u8]) {
     for j in 0..16 {
@@ -89,6 +98,7 @@ pub enum QuantMethod {
     Search,
 }
 
+/// 4-bit codes for a group under a given scale and min.
 fn codes_for(w: &[f32], s: f32, m: f32) -> [u8; G] {
     let mut c = [0u8; G];
     if s > 0.0 {
@@ -182,6 +192,7 @@ pub fn quantize_row_nested(w: &[f32], base: &mut [u8], low: &mut [u8]) {
     quantize_row_nested_with(w, base, low, QuantMethod::Rtn, None, 0.5)
 }
 
+/// Quantise one row with a chosen method; `imp` (per weight of the row) is used by `Search`.
 pub fn quantize_row_nested_with(
     w: &[f32],
     base: &mut [u8],
@@ -268,6 +279,7 @@ pub fn dequant_row_nested(base: &[u8], low: Option<&[u8]>, out: &mut [f32]) {
 
 // ---------------------------------------------------------------- Q8 dense
 
+/// Quantise one row (len multiple of 64) to Q8: symmetric, scale = max|w| / 127 per group.
 pub fn quantize_row_q8(w: &[f32], out: &mut [u8]) {
     let groups = w.len() / G;
     for g in 0..groups {
@@ -292,17 +304,24 @@ pub fn quantize_row_q8(w: &[f32], out: &mut [u8]) {
 
 /// A batch of activation vectors quantised to i8 per group of 64.
 pub struct Xq {
+    /// number of vectors
     pub n: usize,
+    /// length of each vector (multiple of 64)
     pub cols: usize,
+    /// codes, [n, cols]
     pub qs: Vec<i8>,
+    /// one scale per group: x ~= qs * d
     pub d: Vec<f32>,
+    /// sum of the codes of each group; lets the kernels apply a weight group's min as
+    /// min * d * sum instead of once per element
     pub sum: Vec<i32>,
 }
 
 impl Xq {
+    /// Quantise `n` row-major vectors of length `cols`.
     pub fn new(x: &[f32], n: usize, cols: usize) -> Self {
         assert_eq!(x.len(), n * cols);
-        assert!(cols % G == 0);
+        assert!(cols.is_multiple_of(G));
         let groups = n * cols / G;
         let mut qs = vec![0i8; n * cols];
         let mut d = vec![0f32; groups];
@@ -340,6 +359,8 @@ impl Xq {
     }
 }
 
+/// True if the AVX2 kernels may run: the CPU has AVX2, FMA and F16C (the `*_rows` kernels
+/// convert f16 with F16C) and `TIDAL_NO_SIMD` is not set.
 fn has_avx2() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| {
@@ -348,7 +369,11 @@ fn has_avx2() -> bool {
             if std::env::var("TIDAL_NO_SIMD").is_ok() {
                 return false;
             }
-            is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+            // every AVX2 CPU shipped so far also has F16C; checked anyway so the kernels'
+            // target features are always met
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("f16c")
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -357,6 +382,7 @@ fn has_avx2() -> bool {
     })
 }
 
+/// True if the AVX-VNNI kernels may run (on top of [`has_avx2`]; `TIDAL_NO_VNNI` turns them off).
 pub fn has_vnni() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
     *F.get_or_init(|| {
@@ -373,6 +399,7 @@ pub fn has_vnni() -> bool {
     })
 }
 
+/// Name of the kernel set in use, for logs.
 pub fn simd_name() -> &'static str {
     if has_vnni() {
         "avx2+fma+avx-vnni"
@@ -384,6 +411,11 @@ pub fn simd_name() -> &'static str {
 }
 
 // ---------------------------------------------------------------- nested dot products (scalar)
+//
+// With w = m + q*s per weight group and x ~= qx * d per activation group:
+//   sum_i w_i x_i = d * (m * sum(qx) + s * sum(q_i * qx_i))
+// so the inner loop is an integer dot product of codes and the min costs one multiply per group.
+// Base plane only: q = 4*hi + 1.5 (midpoint), giving s * (4 * sum(hi*qx) + 1.5 * sum(qx)).
 
 fn dot_nested_scalar(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum: &[i32]) -> f32 {
     let groups = d.len();
@@ -451,6 +483,13 @@ fn dot_bf16_scalar(w: &[u16], x: &[f32]) -> f32 {
 
 // ---------------------------------------------------------------- AVX2 kernels
 
+/// AVX2 / AVX-VNNI versions of the kernels above.
+///
+/// Safety contract for every function here: the CPU must support the function's
+/// `target_feature`s (callers check [`has_avx2`] / [`has_vnni`] first), and every input must be
+/// at least as long as the scalar version reads: `groups = d.len()`, `qs` has `groups * G`
+/// codes, `sum` has `groups` entries, and each weight row or pointer covers `groups` groups of
+/// its format. The functions read through raw pointers without bounds checks.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
@@ -467,7 +506,6 @@ mod avx2 {
         _mm_cvtss_f32(s)
     }
 
-    /// Unpack a 16-byte plane into codes 0..31 and 32..63 (one byte per code).
     /// Combine a 16-byte high plane and a 16-byte low plane into 4-bit codes q = 4*hi + lo,
     /// returned as two vectors of 32 codes each (codes 0..31, codes 32..63).
     #[inline]
@@ -494,6 +532,7 @@ mod avx2 {
         )
     }
 
+    /// Unpack one 16-byte 2-bit plane into codes 0..31 and 32..63 (one byte per code).
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn unpack(p: *const u8) -> (__m256i, __m256i) {
@@ -507,6 +546,7 @@ mod avx2 {
         (a, b)
     }
 
+    /// One nested row against one activation vector.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_nested(
         base: &[u8],
@@ -544,6 +584,8 @@ mod avx2 {
             }
             let x0 = _mm256_loadu_si256(xp.add(g * G) as *const __m256i);
             let x1 = _mm256_loadu_si256(xp.add(g * G + 32) as *const __m256i);
+            // maddubs: unsigned codes (<= 15) x signed i8 activations, summed in pairs to i16;
+            // 4 products of at most 15 * 127 cannot overflow i16
             let p = _mm256_add_epi16(_mm256_maddubs_epi16(c0, x0), _mm256_maddubs_epi16(c1, x1));
             let p32 = _mm256_madd_epi16(p, ones);
             acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(mul), acc);
@@ -551,6 +593,7 @@ mod avx2 {
         hsum(acc) + sacc
     }
 
+    /// Read one little-endian f16 at `p` and widen it.
     #[inline]
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn h2f(p: *const u8) -> f32 {
@@ -613,6 +656,8 @@ mod avx2 {
         out
     }
 
+    /// R rows of a Q8 matrix against one activation vector. maddubs needs one unsigned
+    /// operand, so it multiplies |w| by x carrying the sign of w (the sign_epi8 pair).
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_q8_rows<const R: usize>(w: [*const u8; R], qs: &[i8], d: &[f32]) -> [f32; R] {
         let groups = d.len();
@@ -721,6 +766,7 @@ mod avx2 {
         out
     }
 
+    /// Same as `dot_q8_rows` with AVX-VNNI.
     #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
     pub unsafe fn dot_q8_rows_vnni<const R: usize>(
         w: [*const u8; R],
@@ -756,6 +802,7 @@ mod avx2 {
         out
     }
 
+    /// One Q8 row against one activation vector.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_q8(w: &[u8], qs: &[i8], d: &[f32]) -> f32 {
         let groups = d.len();
@@ -783,6 +830,7 @@ mod avx2 {
         hsum(acc)
     }
 
+    /// One bf16 row against an f32 vector (bf16 -> f32 is a 16-bit shift).
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dot_bf16(w: &[u16], x: &[f32]) -> f32 {
         let n = x.len();
@@ -809,26 +857,46 @@ mod avx2 {
     }
 }
 
+/// One nested row (`low = None`: base plane only) against one quantised activation vector.
 #[inline]
 pub fn dot_nested(base: &[u8], low: Option<&[u8]>, qs: &[i8], d: &[f32], sum: &[i32]) -> f32 {
+    let groups = d.len();
+    assert!(
+        base.len() >= groups * BASE_GROUP
+            && low.is_none_or(|l| l.len() >= groups * LOW_GROUP)
+            && qs.len() >= groups * G
+            && sum.len() >= groups,
+        "dot_nested: inputs shorter than {groups} groups"
+    );
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
+        // SAFETY: CPU features checked by has_avx2, lengths checked above.
         return unsafe { avx2::dot_nested(base, low, qs, d, sum) };
     }
     dot_nested_scalar(base, low, qs, d, sum)
 }
+/// One Q8 row against one quantised activation vector.
 #[inline]
 pub fn dot_q8(w: &[u8], qs: &[i8], d: &[f32]) -> f32 {
+    let groups = d.len();
+    assert!(
+        w.len() >= groups * Q8_GROUP && qs.len() >= groups * G,
+        "dot_q8: inputs shorter than {groups} groups"
+    );
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
+        // SAFETY: CPU features checked by has_avx2, lengths checked above.
         return unsafe { avx2::dot_q8(w, qs, d) };
     }
     dot_q8_scalar(w, qs, d)
 }
+/// One bf16 row (raw bits) against an f32 vector of the same length.
 #[inline]
 pub fn dot_bf16(w: &[u16], x: &[f32]) -> f32 {
+    assert!(w.len() >= x.len(), "dot_bf16: row shorter than the vector");
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
+        // SAFETY: CPU features checked by has_avx2, lengths checked above.
         return unsafe { avx2::dot_bf16(w, x) };
     }
     dot_bf16_scalar(w, x)
@@ -845,11 +913,12 @@ pub fn matmul_nested(
     x: &Xq,
     out: &mut [f32],
 ) {
+    assert_eq!(x.cols, cols, "activation length does not match the matrix");
     let bpr = (cols / G) * BASE_GROUP;
     let lpr = (cols / G) * LOW_GROUP;
     let n = x.n;
     #[cfg(target_arch = "x86_64")]
-    if has_avx2() && rows % 4 == 0 {
+    if has_avx2() && rows.is_multiple_of(4) {
         for r in (0..rows).step_by(4) {
             let bp: [*const u8; 4] =
                 std::array::from_fn(|i| base[(r + i) * bpr..(r + i + 1) * bpr].as_ptr());
@@ -857,6 +926,8 @@ pub fn matmul_nested(
                 low.map(|l| std::array::from_fn(|i| l[(r + i) * lpr..(r + i + 1) * lpr].as_ptr()));
             for b in 0..n {
                 let (qs, d, sum) = x.row(b);
+                // SAFETY: CPU features checked by has_avx2/has_vnni; the four row pointers come
+                // from bounds-checked slices of `cols / G` groups each, and `x.cols == cols`.
                 let o = unsafe {
                     if has_vnni() {
                         avx2::dot_nested_rows_vnni::<4>(bp, lp, qs, d, sum)
@@ -928,16 +999,22 @@ pub fn matmul_dense(w: &Dense, rows: usize, cols: usize, x: &[f32], n: usize, ou
         Dense::Q8(wq) => {
             let xq = Xq::new(x, n, cols);
             let bpr = (cols / G) * Q8_GROUP;
+            assert!(
+                wq.len() >= rows * bpr,
+                "Q8 matrix shorter than {rows}x{cols}"
+            );
             tmp.par_chunks_mut(CH * n).enumerate().for_each(|(c, o)| {
                 let r0 = c * CH;
                 let rn = o.len() / n;
                 #[cfg(target_arch = "x86_64")]
-                if has_avx2() && rn % 4 == 0 {
+                if has_avx2() && rn.is_multiple_of(4) {
                     for i in (0..rn).step_by(4) {
                         let wp: [*const u8; 4] =
                             std::array::from_fn(|k| wq[(r0 + i + k) * bpr..].as_ptr());
                         for b in 0..n {
                             let (qs, d, _) = xq.row(b);
+                            // SAFETY: CPU features checked; each pointer starts a full row of
+                            // `wq` (length asserted above) and `xq` has `cols` codes per row.
                             let v = unsafe {
                                 if has_vnni() {
                                     avx2::dot_q8_rows_vnni::<4>(wp, qs, d)

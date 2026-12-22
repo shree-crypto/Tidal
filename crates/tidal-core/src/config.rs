@@ -24,8 +24,10 @@ pub enum Routing {
     TopKSoftmax,
 }
 
+/// The parts of a model's architecture Tidal needs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelConfig {
+    /// Hugging Face `model_type`
     pub family: String,
     pub vocab: usize,
     pub hidden: usize,
@@ -42,7 +44,9 @@ pub struct ModelConfig {
     pub qk_norm: QkNorm,
     pub routing: Routing,
     pub tie_embeddings: bool,
+    /// end-of-sequence token ids
     pub eos: Vec<u32>,
+    /// `max_position_embeddings`
     pub max_ctx: usize,
 }
 
@@ -58,6 +62,7 @@ fn get_usize(v: &Value, k: &str) -> Result<usize> {
 }
 
 impl ModelConfig {
+    /// Read a Hugging Face `config.json`; fails for unsupported families or features.
     pub fn from_hf(v: &Value) -> Result<Self> {
         let family = v
             .get("model_type")
@@ -188,9 +193,11 @@ impl ModelConfig {
         })
     }
 
+    /// Width of the projected queries (heads x head_dim).
     pub fn q_dim(&self) -> usize {
         self.heads * self.head_dim
     }
+    /// Width of the projected keys and values (kv_heads x head_dim).
     pub fn kv_dim(&self) -> usize {
         self.kv_heads * self.head_dim
     }
@@ -213,6 +220,7 @@ impl ModelConfig {
             ]
         }
     }
+    /// Name of layer `l`'s router weight in the HF checkpoint.
     pub fn router_name(&self, l: usize) -> String {
         if self.family == "mixtral" {
             format!("model.layers.{l}.block_sparse_moe.gate.weight")

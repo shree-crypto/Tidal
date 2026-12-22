@@ -5,9 +5,10 @@
 //!                [--quant rtn|search] [--alpha 0.5]  (search: lower error for 4-bit and 2-bit base together)
 //!   tidal run    --pack DIR --prompt TEXT [--n 64] [run options]
 //!   tidal ppl    --pack DIR --text FILE [--ctx 512] [--prefix 64] [--max-tokens N] [run options]
-//!   tidal logits --pack DIR --ids 1,2,3 | --text-in TEXT  --out FILE.json  [run options]
+//!   tidal logits --pack DIR --ids 1,2,3 | --text-in TEXT  --out FILE.json  [--stepwise on] [run options]
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
-//!                [--shared-prefix on] [--prefix-cache on]  (agents share a system prompt; reuse its KV blocks)
+//!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
+//!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
 //!   tidal info   --pack DIR
 //!   tidal devices --pjrt PLUGIN.so   (TPU: libtpu.so; Trainium/Inferentia: Neuron PJRT plugin)
 //!
@@ -25,6 +26,7 @@
 //!   --threads N                compute threads (default: all cores)
 //!   --pjrt PLUGIN.so           run dense matmuls on a PJRT accelerator (builds with --features pjrt)
 
+// the large serde_json::json! reports below need more macro recursion than the default 128
 #![recursion_limit = "256"]
 
 use tidal_core::{kv, model, pack, quant, sched};
@@ -37,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
+/// `tidal CMD --key value ...`; a flag with no value (or followed by another flag) reads as "on".
 struct Args {
     cmd: String,
     kv: HashMap<String, String>,
@@ -92,9 +95,14 @@ impl Args {
 fn run_opts(a: &Args) -> Result<RunOpts> {
     let decode =
         Precision::parse(&a.s("mode", "tidal")).context("--mode must be tidal, base or full")?;
+    let prefill_full = match a.s("prefill", "full").as_str() {
+        "full" => true,
+        "base" => false,
+        o => bail!("--prefill {o}: use full or base"),
+    };
     Ok(RunOpts {
         decode,
-        prefill_full: a.s("prefill", "full") == "full",
+        prefill_full,
         refine_top: a.n("refine-top", 2usize)?,
         budget_bytes: (a.n("budget-mb", 25.0f64)? * 1e6) as usize,
         lookahead: a.on("lookahead", true),
@@ -108,6 +116,7 @@ fn kv_mode(a: &Args) -> Result<KvMode> {
 fn load_model(a: &Args) -> Result<Model> {
     let dir = PathBuf::from(a.req("pack")?);
     let cache_mb: f64 = a.n("cache-mb", 1024.0)?;
+    // `m` is only mutated when the pjrt feature attaches an accelerator
     #[allow(unused_mut)]
     let mut m = Model::load(
         &dir,
@@ -194,20 +203,26 @@ fn main() -> Result<()> {
         "logits" => cmd_logits(&a),
         "bench" => cmd_bench(&a),
         "devices" => cmd_devices(&a),
-        _ => {
-            println!(
-                "{}",
-                include_str!("main.rs")
-                    .lines()
-                    .skip_while(|l| !l.starts_with("//!"))
-                    .take_while(|l| l.starts_with("//!"))
-                    .map(|l| l.trim_start_matches("//!"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
+        "help" | "-h" | "--help" => {
+            println!("{}", usage());
             Ok(())
         }
+        other => {
+            eprintln!("{}", usage());
+            bail!("unknown command {other:?}")
+        }
     }
+}
+
+/// The usage text is the `//!` header of this file, so the two cannot drift apart.
+fn usage() -> String {
+    include_str!("main.rs")
+        .lines()
+        .skip_while(|l| !l.starts_with("//!"))
+        .take_while(|l| l.starts_with("//!"))
+        .map(|l| l.trim_start_matches("//!"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn cmd_run(a: &Args) -> Result<()> {
@@ -262,6 +277,7 @@ fn cmd_logits(a: &Args) -> Result<()> {
     } else {
         encode(&tokenizer(Path::new(&a.req("pack")?))?, &a.req("text-in")?)?
     };
+    anyhow::ensure!(!ids.is_empty(), "no input tokens");
     let mut s = m.new_session(kv_mode(a)?);
     let stepwise = a.on("stepwise", false);
     let v = m.cfg.vocab;
@@ -279,7 +295,7 @@ fn cmd_logits(a: &Args) -> Result<()> {
         .map(|i| {
             let l = &logits[i * v..(i + 1) * v];
             let mut idx: Vec<usize> = (0..v).collect();
-            idx.sort_by(|&x, &y| l[y].partial_cmp(&l[x]).unwrap());
+            idx.sort_by(|&x, &y| l[y].partial_cmp(&l[x]).unwrap_or(std::cmp::Ordering::Equal));
             serde_json::json!({"top": idx[..10].iter().map(|&j| (j, l[j])).collect::<Vec<_>>()})
         })
         .collect();
@@ -300,6 +316,8 @@ fn cmd_ppl(a: &Args) -> Result<()> {
     ids.truncate(max);
     let ctx: usize = a.n("ctx", 512)?;
     let prefix: usize = a.n("prefix", 64)?;
+    // the first `prefix` tokens of each chunk are context only; scoring starts after them
+    anyhow::ensure!(prefix >= 1, "--prefix must be at least 1");
     let kv = kv_mode(a)?;
     let mut nll = 0f64;
     let mut cnt = 0usize;
@@ -495,8 +513,8 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let batch = a.on("batch", false);
     while produced.iter().any(|&p| p < tokens) {
         // resume agents whose pause is over
-        for i in 0..n_agents {
-            if eng.agents[i].paused && step >= resume_at[i] {
+        for (i, &at) in resume_at.iter().enumerate() {
+            if eng.agents[i].paused && step >= at {
                 eng.resume(i)?;
             }
         }
@@ -545,7 +563,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         for &i in &active {
             if pause_every > 0
                 && pause_len > 0
-                && (produced[i] + i * pause_every / n_agents.max(1)) % pause_every == 0
+                && (produced[i] + i * pause_every / n_agents.max(1)).is_multiple_of(pause_every)
                 && produced[i] < tokens
             {
                 eng.pause(i)?;
