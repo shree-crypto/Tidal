@@ -1,100 +1,179 @@
-# Tidal
+<h1 align="center">Tidal</h1>
 
-**Run mixture-of-experts models on a laptop whose RAM is smaller than the model, without waiting on
-the SSD.**
+<p align="center">
+  <b>Run mixture-of-experts LLMs on a machine with less RAM than the model, without stalling on the SSD.</b>
+</p>
 
-Tidal is a CPU inference engine in Rust for Windows and Linux. It stores every expert as two 2-bit
-planes. The **base plane** of every expert stays in RAM, so any expert can always run. The
-**refinement plane** lives on the SSD and is read under a per-token byte budget; when it is not in
-RAM in time, the expert runs on its base plane instead of stalling. When an agent pauses (for
-example during a tool call), its KV memory is lent to the refinement cache.
+<p align="center">
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange.svg">
+  <img alt="Linux and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg">
+  <a href="https://github.com/shree-crypto/Tidal/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shree-crypto/Tidal/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Status: research prototype" src="https://img.shields.io/badge/status-research%20prototype-yellow.svg">
+</p>
 
-> Status: research prototype (v0.1, December 2026). Tested on OLMoE-1B-7B and a tiny Qwen3-MoE
-> against Hugging Face transformers. Measured on a 4-core Linux cloud VM. The Windows build is
-> compiled and tested in CI, but not yet measured on real Windows hardware.
+Tidal is a CPU inference engine for mixture-of-experts (MoE) models, written in Rust. It is built
+for the case most engines handle badly: **the model is bigger than your RAM**, and you still want a
+steady token rate, possibly with several agents sharing the same machine.
+
+When the model does not fit, the usual choices are to drop to a much smaller quant (fast, but
+quality falls) or to page weights from the SSD (good quality, but every token waits on the disk).
+Tidal takes a middle path:
+
+- **A 2-bit base copy of every expert stays in RAM**, so any expert the router picks can run now.
+- **The extra 2 bits that make an expert exact 4-bit live on the SSD.** Tidal reads them under a
+  per-token byte budget, one layer ahead of time. If a read is late, the expert runs on its base
+  copy instead of waiting.
+- **When an agent pauses** (a tool call, a user turn), most of its KV memory is lent to the expert
+  cache and given back when it resumes.
+- **Agents with the same system prompt share its KV blocks.**
+
+## Results
+
+All numbers below are measured on one 4-core Linux cloud VM (Intel Xeon 2.1 GHz, AVX2 and
+AVX-VNNI), OLMoE-1B-7B, 4 threads, December 21 2026. Speeds are medians of alternating runs;
+perplexity is on WikiText-2, scored the way `llama-perplexity` scores it (lower is better). Raw
+files and methods: [docs/RESULTS.md](docs/RESULTS.md).
+
+**Model bigger than RAM** (process capped at 3.2 GB in a memory cgroup; the Q4 model is 4.2 GB;
+page cache dropped before each run):
+
+| Engine and setting | Decode tok/s | Perplexity |
+|---|---:|---:|
+| llama.cpp Q4_K_M (mmap, pages from the SSD) | 9.1 | 7.23 |
+| llama.cpp Q2_K (fits in RAM) | 23.2 | 9.33 |
+| **Tidal, top 4 experts refined, 500 MB cache** | **16.2** | **7.85** |
+
+So when the model does not fit, Tidal runs about **1.8x faster than llama.cpp's Q4_K_M** at 9%
+higher perplexity, and gives **16% lower perplexity than Q2_K** at about 70% of its speed.
+
+**Other measured effects**
+
+| What | Result |
+|---|---|
+| SSD traffic vs exact 4-bit streaming (200 MB cache, top 2 refined) | 18 MB per token instead of 201 MB; 17.7 tok/s instead of 7.1 |
+| 4 agents with the same 340-token system prompt (shared-prefix KV) | prefill 2.9x faster (39.7 s to 13.8 s), KV memory 84 MB to 53 MB, identical outputs |
+| Memory lending, 4 agents with tool-call pauses, top 2 refined | share of top experts that ran refined: 72% to 81% |
+| Parity with Hugging Face transformers (OLMoE, exact 4-bit) | same next token on 43 of 43 positions |
+
+**Where Tidal is slower:** when the whole model fits in RAM, llama.cpp is about 1.5x faster
+(23.9 vs 16.1 tok/s for one agent; 37.8 vs 27.3 tok/s total for 4 batched agents). If your model
+fits, use llama.cpp. [docs/DESIGN.md](docs/DESIGN.md) explains where the gap comes from.
 
 ## Quick start
 
+You need Rust 1.89 or newer and a Hugging Face MoE checkpoint (OLMoE or Qwen3-MoE).
+
 ```sh
+git clone https://github.com/shree-crypto/Tidal && cd Tidal
 cargo build --release
-# pack a Hugging Face checkpoint (OLMoE or Qwen3-MoE) into the Tidal layout
-./target/release/tidal pack --src path/to/OLMoE-1B-7B-0924 --out olmoe.tidal --dense q4k --quant search
+
+# get a model, for example OLMoE-1B-7B (about 14 GB in bf16)
+hf download allenai/OLMoE-1B-7B-0924 --local-dir OLMoE-1B-7B-0924
+
+# pack it into Tidal's layout: 2-bit base planes, 2-bit refinement planes, 4-bit dense weights
+./target/release/tidal pack --src OLMoE-1B-7B-0924 --out olmoe.tidal --dense q4k --quant search
+
 # generate
 ./target/release/tidal run --pack olmoe.tidal --prompt "The capital of France is" --n 32 \
-    --mode tidal --refine-top 4 --budget-mb 50 --cache-mb 400
+    --mode tidal --refine-top 4 --budget-mb 50 --cache-mb 500
 ```
 
-Other commands: `tidal ppl` (perplexity), `tidal bench` (several agents, pauses, lending, batching,
-shared prefixes), `tidal logits` (for parity checks), `tidal info`, `tidal devices`.
-`tidal help` lists every option.
+Other commands:
 
-Optional features (Linux): `--features pjrt` runs dense matmuls on a TPU or Trainium/Inferentia
-through a PJRT plugin; `--features hf3fs` reads packs from a DeepSeek 3FS cluster. Both build in CI
-and are untested on real hardware. See [docs/HARDWARE.md](docs/HARDWARE.md).
+| Command | What it does |
+|---|---|
+| `tidal bench` | several agents with pauses, memory lending, batching and shared prompts |
+| `tidal ppl` | perplexity on a text file through the real decode path |
+| `tidal logits` | dump logits for parity checks |
+| `tidal info`, `tidal devices` | pack details, accelerator plugins |
+| `tidal help` | every option |
 
-Windows: build with `cargo build --release` (MSVC or GNU toolchain), or cross-compile from Linux with
-`cargo build --release --target x86_64-pc-windows-gnu`. The one-command Windows benchmark is in
-[`tools/laptop-kit`](tools/laptop-kit).
+On Windows, `cargo build --release` works with the MSVC or GNU toolchain. A one-command benchmark
+against llama.cpp is in [tools/laptop-kit](tools/laptop-kit).
 
-## How it compares (OLMoE-1B-7B, 4 threads, same 4-core VM, December 21 2026)
+## How it works
 
-Speeds are medians of alternating runs; quality is perplexity on the same 1,280 WikiText-2 tokens,
-scored the way `llama-perplexity` scores them (lower is better).
+```mermaid
+flowchart LR
+    subgraph RAM
+        B[2-bit base planes<br/>every expert]
+        C[Refinement cache<br/>LRU]
+        D[Dense weights<br/>attention, embeddings]
+        K[KV cache, 4-bit<br/>shared prompt blocks]
+    end
+    S[(SSD<br/>2-bit refinement planes)]
+    R[Router, layer L] --> P{Top experts<br/>refined in cache?}
+    P -- yes --> X[Run exact 4-bit]
+    P -- no --> Y[Run on base now]
+    Y --> Q[Queue SSD read<br/>within per-token budget]
+    L[Look-ahead router<br/>layer L+1] --> Q
+    Q --> S --> C
+    A[Agent pauses] -- lends 75% of its KV memory --> C
+```
 
-| Setting | Decode tok/s | Perplexity |
-|---|---:|---:|
-| **Whole model fits in RAM** | | |
-| llama.cpp Q4_K_M, 1 agent | 23.9 | 7.23 |
-| Tidal exact 4-bit, 1 agent | 16.1 | 7.50 |
-| llama.cpp Q4_K_M, 4 agents batched (total) | 37.8 | |
-| Tidal exact 4-bit, 4 agents batched (total) | 27.3 | |
-| **Process limited to 3.2 GB of RAM (model is 4.2 GB)** | | |
-| llama.cpp Q4_K_M, pages from the SSD | 9.5 | 7.23 |
-| llama.cpp Q2_K (fits) | 24.1 | 9.33 |
-| **Tidal, top 4 experts refined, 500 MB cache** | **16.4** | **7.85** |
-| Tidal, top 2 refined, 500 MB cache | 16.4 | 8.32 |
+Each expert is stored as two 2-bit planes. The base plane alone gives an approximate weight; base
+plus refinement gives the exact 4-bit value, so nothing is stored twice. For every token and layer,
+the router's top experts run refined when their refinement plane is already in RAM. Missing planes
+are queued as reads, and the next layer's experts are predicted early so their reads can start in
+time. Reads use [magnitude](https://github.com/magnitudedev/magnitude)'s `seismic-io` engine:
+io_uring with `O_DIRECT` on Linux, unbuffered overlapped reads on Windows. Kernels are AVX2 and
+AVX-VNNI with a portable fallback, and dense weights can use llama.cpp's ggml Q4_K kernels.
 
-* In RAM, llama.cpp is about 1.5x faster than Tidal.
-* When the model does not fit, Tidal is about 1.7x faster than llama.cpp's Q4_K_M at 8% higher
-  perplexity, and gives 16% lower perplexity than Q2_K at about two thirds of its speed.
-* Several agents with the same system prompt: shared-prefix KV caching makes prefill 2.9x faster
-  and cuts KV memory from 84 to 53 MB for 4 agents, with identical outputs.
-* Tidal is not 10x faster than llama.cpp anywhere we measured. Details in
-  [docs/RESULTS.md](docs/RESULTS.md).
+Details: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## What is new and what is not
 
 Precision-tiered expert offloading is published work (StrataFlux, RapidMoE, APRO-MoE), and
-predicting the next layer's experts is pre-gating. Tidal implements those. As far as we found, it
-is the first to lend paused agents' KV memory to the expert cache. See
-[docs/DESIGN.md](docs/DESIGN.md) and [NOTICE](NOTICE).
+predicting the next layer's experts is known as pre-gating. Shared-prefix KV caching follows vLLM.
+Tidal implements these together in one engine. As far as we found, **lending paused agents' KV
+memory to the expert cache** is new. Tidal has not yet been benchmarked against StrataFlux or
+RapidMoE.
+
+## Status and limitations
+
+Tidal is a research prototype (v0.1, December 2026). Be aware that:
+
+- All results come from one cloud VM. No laptop NVMe or real Windows measurements yet; the Windows
+  build compiles and runs its tests in CI.
+- Tested models: OLMoE-1B-7B, and a tiny random Qwen3-MoE (40 of 40 positions match
+  transformers). Mixtral is implemented but untested. No model larger than 7B has been run yet.
+- Quality is measured as perplexity only, not yet on task benchmarks.
+- GPU, NPU, TPU, Trainium/Inferentia (`--features pjrt`) and DeepSeek 3FS (`--features hf3fs`)
+  paths build in CI but have never run on that hardware. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- Model requirements: hidden size and expert size are multiples of 64, head size a multiple of 32,
+  standard RoPE.
+
+Measurements on your own machine are the most useful contribution right now. Please open an issue
+with the `tools/laptop-kit` output.
 
 ## Repository layout
 
 | Path | What it is |
 |---|---|
-| `crates/tidal-core` | The library: formats, SIMD kernels, SSD expert store, KV cache, forward pass, multi-agent scheduler |
+| `crates/tidal-core` | The library: pack format, SIMD kernels, SSD expert store, KV cache, forward pass, multi-agent scheduler |
 | `crates/tidal-cli` | The `tidal` command |
-| `vendor/magnitude` | magnitude's SSD read engine (`seismic-io`) and thread crate, Apache-2.0, unchanged code |
-| `vendor/ggml` | llama.cpp's ggml quantization kernels (Q8_0, Q4_K, Q6_K), MIT, unchanged |
-| `vendor/pjrt`, `vendor/3fs` | OpenXLA PJRT C API header (Apache-2.0) and DeepSeek 3FS USRBIO header (MIT) |
 | `tools/parity` | Parity checks against Hugging Face transformers |
 | `tools/laptop-kit` | One-command Windows benchmark against llama.cpp |
-| `tools/aws` | Optional runner for cloud tests (not needed) |
-| `docs/` | Design notes and full results, raw result files in `docs/results/` |
+| `docs/` | Design notes and full results; raw result files in `docs/results/` |
+| `vendor/` | Third-party code, see below |
 
-## Supported models
+## Credits and licenses
 
-| Family | Status |
-|---|---|
-| OLMoE (`olmoe`) | Tested: same next-token picks as transformers on 43 of 43 positions |
-| Qwen3-MoE (`qwen3_moe`) | Tested on a tiny random model: 40 of 40 positions |
-| Mixtral (`mixtral`) | Implemented, untested |
+Tidal is AGPL-3.0-only ([LICENSE](LICENSE)). Third-party code and ideas, with their licenses, are
+listed in [NOTICE](NOTICE):
 
-Requirements: hidden size and expert intermediate size are multiples of 64, head size is a multiple
-of 32, standard RoPE.
+- `vendor/magnitude`: [magnitude](https://github.com/magnitudedev/magnitude)'s `seismic-io` SSD
+  read engine and thread crate, Apache-2.0.
+- `vendor/ggml`: [llama.cpp](https://github.com/ggml-org/llama.cpp)'s ggml quantization kernels
+  (Q8_0, Q4_K, Q6_K), MIT.
+- `vendor/pjrt`: the [OpenXLA](https://github.com/openxla/xla) PJRT C API header, Apache-2.0.
+- `vendor/3fs`: the [DeepSeek 3FS](https://github.com/deepseek-ai/3FS) USRBIO header, MIT.
+- Shared-prefix KV blocks follow [vLLM](https://github.com/vllm-project/vllm)'s design,
+  Apache-2.0.
 
-## License
+## Contributing
 
-AGPL-3.0-only. See [LICENSE](LICENSE). Code under `vendor/magnitude` is Apache-2.0 (see
-[NOTICE](NOTICE)). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). A speed claim needs
+the command, the machine and alternating runs against a baseline. If Tidal is useful to you, a star
+helps others find it.
