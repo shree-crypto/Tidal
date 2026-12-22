@@ -80,6 +80,14 @@
 //!                              (1.5 MB each), base planes always on the GPU
 //!   --gpu-share 1.0            share of expert work sent to the GPU; the CPU runs the rest at the
 //!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
+//!   --gpu-graph on|off         the whole forward pass on the GPU as one llama.cpp ggml graph per
+//!                              batch (builds with --features vulkan or cuda). Every expert sits
+//!                              on the GPU at 4 bits, refined in place as Tidal reads refinement
+//!                              planes; needs GPU memory for the dense weights, all experts at
+//!                              4 bits and the KV cache. KV lives on the GPU: prefix sharing and
+//!                              KV spill/restore are off.
+//!   --gpu-ctx 4096             KV positions per session on the GPU (--gpu-graph)
+//!   --gpu-sessions 1           sessions whose KV the GPU keeps at once; others are replayed
 
 // the large serde_json::json! reports below need more macro recursion than the default 128
 #![recursion_limit = "512"]
@@ -271,6 +279,24 @@ fn load_model(a: &Args) -> Result<Model> {
         bail!(
             "--gpu on: this build has no GPU support (build with --features vulkan, cuda or gpu)"
         );
+    }
+    if a.on("gpu-graph", false) {
+        #[cfg(feature = "ggml-gpu")]
+        {
+            let ctx = a.n("gpu-ctx", 4096usize)?;
+            match m.enable_gpu_graph(ctx, a.n("gpu-sessions", 1usize)?) {
+                Ok(info) => {
+                    eprintln!("gpu: {info}");
+                    #[cfg(feature = "gpu-any")]
+                    {
+                        m.gpu = None; // experts run inside the graph
+                    }
+                }
+                Err(e) => eprintln!("warning: --gpu-graph unavailable ({e:#}); not using it"),
+            }
+        }
+        #[cfg(not(feature = "ggml-gpu"))]
+        bail!("--gpu-graph on: this build has no ggml GPU code (build with --features vulkan or cuda)");
     }
     if let Some(p) = a.get("pjrt") {
         #[cfg(all(feature = "pjrt", target_os = "linux"))]
@@ -1193,6 +1219,10 @@ fn default_spill_dir() -> PathBuf {
 
 #[cfg(feature = "gpu-any")]
 fn gpu_info(m: &Model) -> Option<String> {
+    #[cfg(feature = "ggml-gpu")]
+    if let Some(g) = &m.graph {
+        return Some(g.info.clone());
+    }
     m.gpu.as_ref().map(|g| g.info().to_owned())
 }
 #[cfg(not(feature = "gpu-any"))]
@@ -1201,6 +1231,10 @@ fn gpu_info(_m: &Model) -> Option<String> {
 }
 #[cfg(feature = "gpu-any")]
 fn gpu_misses(m: &Model) -> u64 {
+    #[cfg(feature = "ggml-gpu")]
+    if let Some(g) = &m.graph {
+        return g.uploads();
+    }
     m.gpu.as_ref().map_or(0, |g| g.uploads())
 }
 #[cfg(not(feature = "gpu-any"))]

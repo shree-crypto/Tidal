@@ -65,3 +65,65 @@ fn gpu_experts_match_cpu() {
         );
     }
 }
+
+/// The whole forward pass on the GPU (`enable_gpu_graph`) matches the CPU: a prefill, then
+/// single-token decode steps, and a second session that takes over the only GPU KV cache, so the
+/// first session's history is replayed.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_matches_cpu() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    }
+    for fam in [Family::Olmoe, Family::Mixtral, Family::Qwen3Moe] {
+        let root = temp_dir("gpu-graph");
+        let (src, out) = (root.join("src"), root.join("pack"));
+        std::fs::create_dir_all(&src).unwrap();
+        let t = Tiny::new(fam);
+        write_checkpoint(&src, &t, 7);
+        pack(&src, &out, DType::F32).unwrap();
+        let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
+        let more: Vec<u32> = vec![5, 99, 200];
+        for decode in [Precision::Full, Precision::Base] {
+            let opts = RunOpts {
+                decode,
+                prefill_full: decode == Precision::Full,
+                ..Default::default()
+            };
+            let cpu = Model::load(&out, 64 << 20, 1, false).unwrap();
+            let mut gpu = Model::load(&out, 64 << 20, 1, false).unwrap();
+            let info = gpu.enable_gpu_graph(64, 1).unwrap();
+            eprintln!("{fam:?} {decode:?} on {info}");
+            let mut a = cpu.new_session(KvMode::F32);
+            let mut b = gpu.new_session(KvMode::F32);
+            let mut la = cpu.forward(&mut a, &toks, &opts, true);
+            let mut lb = gpu.forward(&mut b, &toks, &opts, true);
+            // a second session takes the GPU's only KV cache; the first is replayed after it
+            let mut b2 = gpu.new_session(KvMode::F32);
+            gpu.forward(&mut b2, &toks[..4], &opts, false);
+            for &t in &more {
+                la.extend(cpu.forward(&mut a, &[t], &opts, false));
+                lb.extend(gpu.forward(&mut b, &[t], &opts, false));
+            }
+            let d = max_rel_diff(&la, &lb);
+            assert!(
+                d < 0.05,
+                "{fam:?} {decode:?}: GPU vs CPU logits differ by {d}"
+            );
+            let n = toks.len() + more.len();
+            let v = la.len() / n;
+            let same = (0..n)
+                .filter(|&i| argmax(&la[i * v..(i + 1) * v]) == argmax(&lb[i * v..(i + 1) * v]))
+                .count();
+            assert!(
+                same + 1 >= n,
+                "{fam:?} {decode:?}: top-1 agreed on {same}/{n}"
+            );
+        }
+    }
+}

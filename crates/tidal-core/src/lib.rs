@@ -37,6 +37,8 @@ pub mod ggml;
 pub mod ggml_gpu;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "ggml-gpu")]
+pub mod gpu_graph;
 #[cfg(all(feature = "hf3fs", target_os = "linux"))]
 pub mod hf3fs;
 pub mod kv;

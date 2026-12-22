@@ -714,6 +714,23 @@ llama.cpp's k-quants do (group rms + |w|). On OLMoE the change also helps a litt
 10.21 to 10.11, top-2 Tidal (300 MB, 25 MB/token) 8.18 to 8.11, WikiText first 12,000
 characters. On TinyMixtral, a weak model (top-1 about 3%), min/max scales still beat searched ones.
 
+## Whole forward pass on the GPU (December 22)
+
+`--gpu-graph on` (one ggml graph per batch, see HARDWARE.md) against the CPU, OLMoE-1B-7B
+(`--dense q4k --quant search` pack), first 12,000 characters of WikiText-2, 512-token windows,
+last 256 tokens of 2 windows scored, exact 4-bit experts (`--mode full`), f32 KV on the CPU, f16 on
+the GPU:
+
+| Path | Perplexity | Top-1 |
+|---|---:|---:|
+| CPU | 7.746 | 58.0% |
+| GPU, whole forward pass (Mesa lavapipe) | 7.754 | 57.6% |
+
+In Tidal mode it generates the same kind of text and reached 80% of top-2 uses refined within 48
+tokens. lavapipe runs Vulkan on the CPU, so its speed (1.8 tok/s) says nothing about a GPU. Speed on
+the Radeon 820M is not measured; expected near llama.cpp's own Vulkan speed, since the graph and
+kernels are the same kind, but that is an estimate until the PC kit runs.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
