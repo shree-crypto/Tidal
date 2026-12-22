@@ -17,6 +17,7 @@ experimental branch `xf-token-rank`; `pr-*` = this PR's binary.
 | `q4.jsonl` | Repeats at 12 MB/token; token ranking and entropy scaling on top of rate control; reservoir 1; 4-agent bench |
 | `q5.jsonl` | main at 13.2 MB (equal bytes), reservoir only (`--rate-eta 0`), reservoir 8, rate control at top-4 |
 | `q6.jsonl` | This PR's binary on and off at 12 MB; main at top-4 with equal bytes; 6 MB/token |
+| `q7.jsonl` | This PR rebased onto `main` d0b18f2: off and on at 12 MB/token |
 
 The deferred-refinement and token-ranking runs used flags that are not in this PR
 (`--defer-layers`, `--refine-rank token`, `--rate-entropy`); that code is on branch `xf-token-rank`.

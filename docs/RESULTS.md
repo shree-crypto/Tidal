@@ -512,6 +512,9 @@ pairs 14.6 vs 14.3 and 14.7 vs 15.2). Four agents with pauses, lending and batch
 (`tidal bench`, 12 MB/token): candidates refined 60.4% to 63.4%, SSD 11.6 to 12.0 MB/token,
 24.5 to 23.7 tok/s (one run each).
 
+Rechecked after rebasing onto `main` d0b18f2 (one q/k/v quantization, fewer parallel regions):
+at 12 MB/token, off 8.57 (10.9 MB/token) and on 8.03 (12.0 MB/token).
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
