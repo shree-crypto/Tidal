@@ -1,0 +1,5 @@
+cap 3200000000 llama-q4_k_m tok_s 18.49 peak 3200000000
+cap 2800000000 llama-q4_k_m tok_s 18.49 peak 2799996928
+cap 2800000000 tidal cache300 decode 128 tok in 6.82s (18.77 tok/s) peak 2799996928
+cap 2500000000 llama-q4_k_m tok_s 15.93 peak 2499997696
+cap 2600000000 tidal cache150 decode 128 tok in 6.31s (20.29 tok/s) peak 2599997440

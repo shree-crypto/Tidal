@@ -35,27 +35,33 @@ Tidal takes a middle path:
 
 ## Results
 
-All numbers below are measured on one 4-core Linux cloud VM (Intel Xeon 2.1 GHz, AVX2 and
-AVX-VNNI), OLMoE-1B-7B, 4 threads, December 21 2026. Speeds are medians of alternating runs;
-perplexity is on WikiText-2, scored the way `llama-perplexity` scores it (lower is better). Raw
+All numbers below are measured on one 4-core Linux cloud VM (Intel Xeon, AVX2 and AVX-VNNI),
+OLMoE-1B-7B, 4 threads. Perplexity is on the first 12,000 characters of llama.cpp's WikiText-2
+`wiki.test.raw`, context 512, scored the way `llama-perplexity` scores it (lower is better). Raw
 files and methods: [docs/RESULTS.md](docs/RESULTS.md).
 
 **Model bigger than RAM** (process capped at 3.2 GB in a memory cgroup; the Q4 model is 4.2 GB;
-page cache dropped before each run):
+file pages evicted before each run; December 22, commit d0b18f2; two alternating rounds):
 
 | Engine and setting | Decode tok/s | Perplexity |
 |---|---:|---:|
-| llama.cpp Q4_K_M (mmap, pages from the SSD) | 9.1 | 7.23 |
-| llama.cpp Q2_K (fits in RAM) | 23.2 | 9.33 |
-| **Tidal, top 4 experts refined, 500 MB cache** | **16.2**\* | **7.67** |
+| llama.cpp Q4_K_M (mmap, weight repacking off, pages from the SSD) | 18.7, 19.2 | 6.91 |
+| llama.cpp Q2_K | 31.8, 31.0 | 8.79 |
+| Tidal, top 4 experts refined, 500 MB cache | 19.3, 18.4 | 7.28, 7.35 |
 
-Speed and perplexity come from separate runs with the same settings. The perplexity is from
-December 22, with the techniques taken from PagedMoE; it was 7.83 before them. \*The speed is
-from the December 21 build; on this VM those techniques made Tidal-mode decode about 4% slower
-(details in [docs/RESULTS.md](docs/RESULTS.md#pagedmoe-techniques-december-22)).
+Tidal's speed is from a 256-token `tidal run`; its perplexity run, same settings, decoded at 16.6
+and 17.9 tok/s.
 
-So when the model does not fit, Tidal runs about **1.7-1.8x faster than llama.cpp's Q4_K_M** at 6%
-higher perplexity, and gives **18% lower perplexity than Q2_K** at about 70% of its speed.
+**On this machine, Tidal is not faster than llama.cpp when the model does not fit.** Both run at
+about 18 to 19 tok/s under the cap, and llama.cpp's Q4_K_M has about 5% lower perplexity. Tidal
+gives about 17% lower perplexity than Q2_K, which is about 1.7x faster. At tighter caps (single
+runs, 128 tokens) llama.cpp gave 18.5 tok/s at 2.8 GB and 15.9 at 2.5 GB; Tidal gave 18.8 at
+2.8 GB (300 MB cache) and 20.3 at 2.6 GB (150 MB cache, quality not measured).
+
+An earlier comparison (December 21) showed llama.cpp at 9.1 tok/s under this cap. We could not
+reproduce it: with weight repacking on (llama.cpp's default), llama.cpp now runs out of memory
+under the cap, and with it off it runs at 18 to 19 tok/s. Cloud disks may page faster than a
+laptop's NVMe, so laptop numbers may differ; they are not measured yet.
 
 **Other measured effects**
 
