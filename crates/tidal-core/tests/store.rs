@@ -172,3 +172,41 @@ fn open_rejects_a_truncated_base_file() {
     assert!(e.contains("base.bin"), "{e}");
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn a_blocking_fetch_is_counted_once_even_when_the_cache_shrinks_under_it() {
+    // A blocking fetch that queued a read and then found its entry evicted by a shrink reads
+    // privately instead. That is still one fetch, so the counter must not exceed the calls.
+    let (root, dir) = tiny_pack("store-count");
+    for magnitude in [true, false] {
+        let s = std::sync::Arc::new(open(&dir, 1, magnitude));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shrinker = {
+            let (s, stop) = (s.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    s.set_capacity(0);
+                    s.set_capacity(s.low_rec);
+                }
+            })
+        };
+        let mut calls = 0u64;
+        for _ in 0..20 {
+            for l in 0..2 {
+                for e in 0..16 {
+                    let b = s.fetch_blocking(l, e).unwrap();
+                    assert_eq!(b.as_slice(), &low_record(&dir, &s, l, e)[..]);
+                    calls += 1;
+                }
+            }
+        }
+        stop.store(true, Relaxed);
+        shrinker.join().unwrap();
+        let counted = s.stats.blocking_fetches.load(Relaxed);
+        assert!(
+            counted <= calls,
+            "magnitude={magnitude}: {counted} blocking fetches counted for {calls} calls"
+        );
+    }
+    std::fs::remove_dir_all(&root).ok();
+}

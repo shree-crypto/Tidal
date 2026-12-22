@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::Path;
 
 /// Alignment required by unbuffered I/O on both platforms (one page / sector multiple).
@@ -123,14 +123,19 @@ fn read_at(f: &File, buf: &mut [u8], mut off: u64) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn open_direct(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_os = "linux")]
-    let flags = libc::O_DIRECT;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-    OpenOptions::new().read(true).custom_flags(flags).open(path)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+}
+/// Other Unix systems have no O_DIRECT; refusing here makes `open` fall back to buffered reads
+/// and report `direct: false` instead of claiming unbuffered I/O it does not do.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_direct(_path: &Path) -> std::io::Result<File> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 #[cfg(unix)]
 fn pread(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
@@ -140,7 +145,7 @@ fn pread(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
 
 #[cfg(windows)]
 fn open_direct(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     OpenOptions::new()
@@ -169,6 +174,15 @@ mod tests {
         let mut b = AlignedBuf::new(ALIGN);
         f.read_at(b.as_mut_slice(), ALIGN as u64).unwrap();
         assert_eq!(b.as_slice(), &data[ALIGN..2 * ALIGN]);
+        // `direct` only claims unbuffered I/O the platform really does
+        #[cfg(all(unix, not(target_os = "linux")))]
+        assert!(!f.direct, "no O_DIRECT on this platform");
+        let buffered = DirectFile::open(&p, false).unwrap();
+        assert!(!buffered.direct);
+        buffered
+            .read_at(b.as_mut_slice(), 2 * ALIGN as u64)
+            .unwrap();
+        assert_eq!(b.as_slice(), &data[2 * ALIGN..]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

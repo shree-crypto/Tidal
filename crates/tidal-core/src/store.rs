@@ -27,7 +27,8 @@ pub struct StoreStats {
     pub bytes_read: AtomicU64,
     /// Time spent inside reads, in nanoseconds (summed over reader threads).
     pub read_ns: AtomicU64,
-    /// Reads a caller waited for (prefill, exact mode, private reads).
+    /// Blocking fetches that needed a read (prefill, exact mode), counted once each, including
+    /// those that fell back to a private read.
     pub blocking_fetches: AtomicU64,
     /// Ready records evicted to make room.
     pub evictions: AtomicU64,
@@ -224,7 +225,11 @@ impl ExpertStore {
             Backend::Direct(DirectFile::open(&low, try_direct)?)
         };
         let direct = match &backend {
-            Backend::Magnitude(_) => try_direct,
+            // magnitude bypasses the page cache only on Linux (O_DIRECT), macOS (F_NOCACHE) and
+            // Windows; elsewhere it falls back to cached reads
+            Backend::Magnitude(_) => {
+                try_direct && cfg!(any(target_os = "linux", target_os = "macos", windows))
+            }
             Backend::Direct(f) => f.direct,
             #[cfg(all(feature = "hf3fs", target_os = "linux"))]
             Backend::Hf3fs(_) => true,
@@ -394,18 +399,20 @@ impl ExpertStore {
                         continue;
                     }
                     None => {
-                        if issued || c.cap_slots == 0 {
-                            // capacity shrank under us or no capacity: read straight into a private buffer
+                        if issued {
+                            // our read finished but its entry is gone (evicted by a shrink, or the
+                            // read failed): read privately; this fetch was already counted
                             drop(c);
                             return self.read_private(l, e).map(Arc::new);
                         }
-                        if !c.make_room(1, &self.stats) {
+                        self.stats.blocking_fetches.fetch_add(1, Relaxed);
+                        if c.cap_slots == 0 || !c.make_room(1, &self.stats) {
+                            // no room in the cache: read straight into a private buffer
                             drop(c);
                             return self.read_private(l, e).map(Arc::new);
                         }
                         c.map.insert(k, Entry::Loading);
                         issued = true;
-                        self.stats.blocking_fetches.fetch_add(1, Relaxed);
                     }
                 }
             }
@@ -413,6 +420,7 @@ impl ExpertStore {
         }
     }
 
+    /// Read an expert's low planes into a buffer outside the cache. The caller counts the fetch.
     fn read_private(&self, l: usize, e: usize) -> Option<AlignedBuf> {
         let mut buf = AlignedBuf::new(self.low_rec);
         let t = std::time::Instant::now();
@@ -430,7 +438,6 @@ impl ExpertStore {
         self.stats
             .bytes_read
             .fetch_add(self.low_rec as u64, Relaxed);
-        self.stats.blocking_fetches.fetch_add(1, Relaxed);
         Some(buf)
     }
 
