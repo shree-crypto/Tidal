@@ -3,8 +3,10 @@
 Runs Tidal and llama.cpp side by side on the same model (OLMoE-1B-7B) on your PC and writes one
 results file.
 
-1. Put `tidal.exe` (from a release, or built with `cargo build --release --features tidal-cli/vulkan,tidal-cli/gpu`) next to
-   `tidal-laptop.ps1`.
+1. Download `tidal-pc-kit-windows.zip` from the
+   [latest build](https://github.com/shree-crypto/Tidal/releases/tag/latest-build) and unpack it; it
+   holds this folder with `tidal.exe`. (Or put a `tidal.exe` you built with
+   `cargo build --release --features tidal-cli/vulkan,tidal-cli/gpu` next to `tidal-laptop.ps1`.)
 2. Plug in the charger and close other apps.
 3. In PowerShell in that folder: `powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step all`
 4. Optional, slower: `-Step quality` (perplexity in four modes, scored the same way as llama.cpp).

@@ -73,6 +73,14 @@ fn help_lists_the_commands() {
 }
 
 #[test]
+fn version_names_the_build() {
+    let want = format!("tidal {}", env!("CARGO_PKG_VERSION"));
+    for args in [&["version"][..], &["--version"][..]] {
+        assert!(ok(args).starts_with(&want));
+    }
+}
+
+#[test]
 fn pack_info_and_logits() {
     let root = temp_dir("cli-logits");
     let pack = packed(&root, "q8");
