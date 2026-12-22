@@ -195,6 +195,10 @@ fn build_npu() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        .flag("/EHsc")
+        // MSVC otherwise reports C++98 and XRT's headers then want Boost
+        .flag("/Zc:__cplusplus")
+        .define("NOMINMAX", None)
         .file("csrc/npu_xrt.cpp")
         .include("../../vendor/xrt/include")
         .warnings(false)
