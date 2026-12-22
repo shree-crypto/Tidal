@@ -3,7 +3,8 @@
 //!
 //! Output directory:
 //!   tidal.json      metadata (model config, dense tensor index, expert record sizes)
-//!   dense.bin       attention, norms, routers, embeddings, lm_head (bf16 or Q8; norms/routers f32)
+//!   dense.bin       attention, embeddings, lm_head (bf16, Q8, nested 4-bit or ggml blocks; see
+//!                   [`DType`]); norms and routers f32
 //!   base.bin        per (layer, expert): base planes of gate, up, down  (pinned in RAM at run time)
 //!   low.bin         per (layer, expert): low planes of gate, up, down, padded to 4096 (read from SSD)
 //!   tokenizer.json  copied from the checkpoint
@@ -21,16 +22,22 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+/// Storage type of a dense tensor in `dense.bin`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DType {
+    /// f32, little-endian (norms and routers).
     F32,
+    /// bf16 bits, little-endian (exact for bf16 checkpoints).
     Bf16,
+    /// Per 64 weights: f16 scale and 64 x i8 (66 bytes).
     Q8,
     /// nested 4-bit (base planes then low planes), both kept in RAM
     Q4,
     /// llama.cpp/ggml block formats (see ggml.rs)
     GgQ8_0,
+    /// ggml Q4_K; the embedding and `lm_head` are stored as Q6_K instead.
     GgQ4K,
+    /// ggml Q6_K.
     GgQ6K,
 }
 
@@ -58,20 +65,30 @@ impl DType {
 /// Where one dense tensor sits in `dense.bin`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TensorRec {
+    /// Byte offset in `dense.bin` (64-byte aligned).
     pub offset: usize,
+    /// Size in bytes.
     pub bytes: usize,
+    /// Rows (1 for a vector).
     pub rows: usize,
+    /// Columns (the length for a vector).
     pub cols: usize,
+    /// Storage type.
     pub dtype: DType,
 }
 
 /// Contents of `tidal.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackMeta {
+    /// Format tag, `tidal-pack-v1`.
     pub format: String,
+    /// Model hyperparameters.
     pub config: ModelConfig,
+    /// Storage type requested for dense matrices (with `GgQ4K`, embedding and head are Q6_K).
     pub dense_dtype: DType,
+    /// Dense tensor index by name (`embed`, `l{L}.q_proj`, `l{L}.router`, `norm`, ...).
     pub dense: BTreeMap<String, TensorRec>,
+    /// Size of `dense.bin` in bytes.
     pub dense_bytes: usize,
     /// bytes of base planes per (layer, expert)
     pub base_rec: usize,
@@ -79,6 +96,7 @@ pub struct PackMeta {
     pub low_payload: usize,
     /// on-disk stride of a low record (payload padded to 4096)
     pub low_rec: usize,
+    /// Checkpoint directory the pack was made from.
     pub source: String,
     /// how expert group scales were chosen
     #[serde(default)]
@@ -88,7 +106,9 @@ pub struct PackMeta {
 /// Packing options.
 #[derive(Clone, Debug)]
 pub struct PackOpts {
+    /// Storage type for dense matrices (norms and routers are always f32).
     pub dense: DType,
+    /// How expert group scales are chosen.
     pub quant: quant::QuantMethod,
     /// weight of the 4-bit error against the base-plane error in `QuantMethod::Search`
     pub alpha: f32,

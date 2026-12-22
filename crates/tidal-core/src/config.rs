@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// How the attention block normalises q and k before RoPE.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum QkNorm {
     /// No q/k normalisation (Mixtral).
@@ -16,10 +17,14 @@ pub enum QkNorm {
     PerHead,
 }
 
+/// How the router turns its logits into the top-k (expert, weight) pairs.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Routing {
     /// softmax over all experts, take top-k, optionally renormalise (OLMoE, Qwen3-MoE).
-    SoftmaxTopK { renorm: bool },
+    SoftmaxTopK {
+        /// Rescale the chosen top-k weights so they sum to 1.
+        renorm: bool,
+    },
     /// take top-k logits, softmax over the chosen ones (Mixtral).
     TopKSoftmax,
 }
@@ -29,20 +34,33 @@ pub enum Routing {
 pub struct ModelConfig {
     /// Hugging Face `model_type`
     pub family: String,
+    /// Vocabulary size (rows of the embedding table).
     pub vocab: usize,
+    /// Hidden (residual stream) size.
     pub hidden: usize,
+    /// Number of decoder layers.
     pub layers: usize,
+    /// Number of attention (query) heads.
     pub heads: usize,
+    /// Number of key/value heads (equal to `heads` without grouped-query attention).
     pub kv_heads: usize,
+    /// Size of one attention head.
     pub head_dim: usize,
+    /// Experts per MoE layer.
     pub experts: usize,
+    /// Experts the router picks per token.
     pub top_k: usize,
     /// expert intermediate size
     pub inter: usize,
+    /// RoPE base frequency.
     pub rope_theta: f32,
+    /// Epsilon added inside every RMSNorm.
     pub rms_eps: f32,
+    /// Where q/k normalisation is applied, if at all.
     pub qk_norm: QkNorm,
+    /// Router softmax/top-k order.
     pub routing: Routing,
+    /// The output head reuses the embedding table (no separate `lm_head`).
     pub tie_embeddings: bool,
     /// end-of-sequence token ids
     pub eos: Vec<u32>,

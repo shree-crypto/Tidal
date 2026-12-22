@@ -13,6 +13,14 @@ use std::path::Path;
 pub const ALIGN: usize = 4096;
 
 /// Round `n` up to a multiple of [`ALIGN`].
+///
+/// ```
+/// use tidal_core::dio::align_up;
+/// assert_eq!(align_up(0), 0);
+/// assert_eq!(align_up(1), 4096);
+/// assert_eq!(align_up(4096), 4096);
+/// assert_eq!(align_up(4097), 8192);
+/// ```
 pub fn align_up(n: usize) -> usize {
     n.div_ceil(ALIGN) * ALIGN
 }
@@ -28,6 +36,8 @@ unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
+    /// Allocate a zeroed buffer of `len` bytes rounded up to a multiple of 4096 (at least 4096).
+    /// Panics if the size overflows or the allocation fails.
     pub fn new(len: usize) -> Self {
         let len = align_up(len.max(1));
         let layout = Layout::from_size_align(len, ALIGN).expect("buffer size overflows");
@@ -36,16 +46,20 @@ impl AlignedBuf {
         assert!(!ptr.is_null(), "out of memory allocating {len} bytes");
         Self { ptr, len }
     }
+    /// Length in bytes: a multiple of 4096, never 0.
     pub fn len(&self) -> usize {
         self.len
     }
+    /// Always false: [`AlignedBuf::new`] allocates at least 4096 bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
+    /// The whole buffer as a byte slice.
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: `ptr` points to `len` initialised (zeroed) bytes owned by self.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
+    /// The whole buffer as a mutable byte slice.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: as in `as_slice`, and `&mut self` guarantees exclusive access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }

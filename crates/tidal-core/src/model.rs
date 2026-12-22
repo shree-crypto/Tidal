@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
+/// How experts run: base plane only, always refined, or refined within a budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Precision {
     /// base planes only (2-bit floor)
@@ -29,7 +30,14 @@ pub enum Precision {
 }
 
 impl Precision {
-    /// Parse a CLI value: `base`, `full` (or `q4`), `tidal`.
+    /// Parse a CLI value: `base`, `full` (or `q4`), `tidal`. Returns `None` for anything else.
+    ///
+    /// ```
+    /// use tidal_core::model::Precision;
+    /// assert_eq!(Precision::parse("q4"), Some(Precision::Full));
+    /// assert_eq!(Precision::parse("tidal"), Some(Precision::Tidal));
+    /// assert_eq!(Precision::parse("exact"), None);
+    /// ```
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "base" => Some(Self::Base),
@@ -43,6 +51,7 @@ impl Precision {
 /// How a forward pass picks expert precision.
 #[derive(Clone, Debug)]
 pub struct RunOpts {
+    /// Expert precision for decode steps.
     pub decode: Precision,
     /// prefill with exact 4-bit experts (blocking reads); otherwise prefill follows `decode`
     pub prefill_full: bool,
@@ -70,7 +79,9 @@ impl Default for RunOpts {
 /// Counters for the forward pass, read by the CLI's reports.
 #[derive(Default)]
 pub struct ModelStats {
+    /// Tokens run in decode passes (at most one token per session).
     pub decode_tokens: AtomicU64,
+    /// Tokens run in prefill passes.
     pub prefill_tokens: AtomicU64,
     /// expert uses that were refinement candidates (top-R) in decode
     pub cand_uses: AtomicU64,
@@ -78,6 +89,7 @@ pub struct ModelStats {
     pub cand_refined: AtomicU64,
     /// all expert uses in decode, and those refined
     pub all_uses: AtomicU64,
+    /// Decode expert uses that ran refined.
     pub all_refined: AtomicU64,
     /// refinement reads queued in decode (including lookahead)
     pub issued: AtomicU64,
@@ -105,7 +117,9 @@ impl ModelStats {
 
 /// One conversation: its KV cache and the tokens it has seen.
 pub struct Session {
+    /// KV cache of this session.
     pub kv: KvCache,
+    /// Tokens already run through the model (or reused from the prefix cache).
     pub tokens: Vec<u32>,
 }
 
@@ -118,13 +132,17 @@ type DenseRec = (usize, usize, usize, usize, DType);
 
 /// A loaded pack: dense weights in RAM, experts through the [`ExpertStore`].
 pub struct Model {
+    /// Model hyperparameters.
     pub cfg: ModelConfig,
+    /// Pack metadata from `tidal.json`.
     pub meta: PackMeta,
     dense: AlignedBuf,
+    /// Expert planes: base in RAM, low planes read from SSD into a bounded cache.
     pub store: ExpertStore,
     inv_freq: Vec<f32>,
     eoff_base: [usize; 3],
     eoff_low: [usize; 3],
+    /// Refinement counters.
     pub stats: ModelStats,
     names: BTreeMap<String, DenseRec>,
     /// shared prefix KV blocks across sessions (vLLM-style prefix caching), if enabled
@@ -135,6 +153,8 @@ pub struct Model {
 
 /// A device that can run some dense matmuls. Returns false to fall back to the CPU.
 pub trait DenseOffload: Send + Sync {
+    /// Compute `out[n, rows] = x[n, cols] . W[rows, cols]^T` for the dense matrix `name`.
+    /// Return false (leaving `out` to the CPU path) if the device cannot run it.
     fn matmul(&self, name: &str, x: &[f32], n: usize, out: &mut [f32]) -> bool;
 }
 

@@ -64,6 +64,7 @@ unsafe impl Sync for Ptr {}
 /// The shim keeps the plugin, client and device in process-wide statics, so only one `Device`
 /// should exist per process. Handles are never freed: they live as long as the process.
 pub struct Device {
+    /// Description of the device as reported by the plugin.
     pub info: String,
     weights: HashMap<String, (Ptr, usize, usize)>,
     exes: parking_lot::Mutex<HashMap<(usize, usize, usize), Ptr>>,

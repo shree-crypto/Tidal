@@ -11,8 +11,11 @@ use std::sync::OnceLock;
 /// ggml block types Tidal can store. Values are the ids the C shim expects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GgType {
+    /// ggml Q8_0: 32 weights per block.
     Q8_0 = 0,
+    /// ggml Q4_K: 256 weights per block.
     Q4K = 1,
+    /// ggml Q6_K: 256 weights per block.
     Q6K = 2,
 }
 
@@ -153,7 +156,7 @@ pub fn dequant_row(t: GgType, row: &[u8], out: &mut [f32]) {
     }
 }
 
-/// out[b][r] = W[r] . x[b] for a ggml-quantized matrix, parallel over rows.
+/// `out[b][r] = W[r] . x[b]` for a ggml-quantized matrix, parallel over rows.
 pub fn matmul(t: GgType, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, out: &mut [f32]) {
     #[cfg(feature = "ggml")]
     {

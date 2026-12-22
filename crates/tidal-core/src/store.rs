@@ -21,10 +21,15 @@ use std::sync::Arc;
 /// I/O counters (all monotonic).
 #[derive(Default)]
 pub struct StoreStats {
+    /// Low-record reads finished (failed background reads included).
     pub reads: AtomicU64,
+    /// Bytes read (one low record per read).
     pub bytes_read: AtomicU64,
+    /// Time spent inside reads, in nanoseconds (summed over reader threads).
     pub read_ns: AtomicU64,
+    /// Reads a caller waited for (prefill, exact mode, private reads).
     pub blocking_fetches: AtomicU64,
+    /// Ready records evicted to make room.
     pub evictions: AtomicU64,
     /// reads that finished after their entry was evicted or that failed
     pub dropped_loads: AtomicU64,
@@ -33,8 +38,11 @@ pub struct StoreStats {
 /// Where low-plane reads go: magnitude's read engine (seismic-io: io_uring on Linux, overlapped
 /// unbuffered ReadFile on Windows, deadline-ordered queue) or Tidal's own direct reader.
 pub enum Backend {
+    /// magnitude's seismic-io reader.
     Magnitude(Reader),
+    /// Tidal's own positional reader ([`DirectFile`]).
     Direct(DirectFile),
+    /// DeepSeek 3FS user-space ring I/O (`TIDAL_IO=3fs`).
     #[cfg(all(feature = "hf3fs", target_os = "linux"))]
     Hf3fs(crate::hf3fs::Reader),
 }
@@ -133,15 +141,23 @@ impl Cache {
 
 /// Expert planes of one pack: base planes in RAM, low planes on SSD behind a bounded cache.
 pub struct ExpertStore {
+    /// Number of layers.
     pub layers: usize,
+    /// Experts per layer.
     pub experts: usize,
+    /// Bytes of base planes per (layer, expert).
     pub base_rec: usize,
+    /// On-disk stride of one low record (payload padded to 4096 bytes).
     pub low_rec: usize,
+    /// Payload bytes of one low record.
     pub low_payload: usize,
     base: Vec<u8>,
     cache: Arc<(Mutex<Cache>, Condvar)>,
     tx: Sender<ReadReq>,
+    /// I/O counters, shared with the reader threads.
     pub stats: Arc<StoreStats>,
+    /// Reads bypass the OS page cache: as requested for magnitude, as achieved for the direct
+    /// reader, always for 3FS.
     pub direct: bool,
     file: Arc<Backend>,
 }
