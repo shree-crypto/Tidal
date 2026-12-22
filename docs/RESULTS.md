@@ -347,6 +347,23 @@ with the power budget when it drops to zero.
 The control path works and decode speed does not drop with the budget. Real readings and their
 effect on drive temperature are untested; `tools/laptop-kit` has a `-Step power` for the laptop.
 
+**Recheck on the PagedMoE defaults** (error-score ranking and resident planes on, the same Q8
+pack with a profile; one run each, December 22):
+
+| Setting | SSD MB/token | Perplexity, agents 0/1/2/3 | Mean | tok/s |
+|---|---:|---|---:|---:|
+| batched, shared budget | 22.1 | 16.3 / 27.9 / 19.6 / 23.4 | 21.36 | 20.4 |
+| batched, priority | 16.0 | 15.5 / 28.9 / 20.1 / 23.5 | 21.44 | 20.2 |
+| one at a time, shared budget | 20.4 | 16.3 / 27.9 / 18.9 / 24.5 | 21.41 | 15.3 |
+| one at a time, priority | 15.9 | 15.4 / 27.8 / 20.0 / 24.1 | 21.33 | 15.2 |
+| tool output, plain | 116.4 (18.8 in decode) | | | 14.4 |
+| tool output, forecast 96 | 107.5 (18.5) | | | 14.4 |
+| tool output, restore | 102.6 (20.2) | | | 14.4 |
+
+Agent priority holds: 22–28% fewer SSD reads, mean perplexity within 0.4%, and the waited-on
+agent 5% better, now in both modes. Forecast and restore again raise the top-2 refined share
+(77.5% to 82.4% and 82.1%) and cut total reads 8% and 12% at the same speed.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that

@@ -174,7 +174,7 @@ Six more techniques that build on named prior work are in, behind flags and off 
 agent priority for the SSD budget (`bench --priority on`), tail prefill (`--prefill tail:N`),
 prefill forecast (`--forecast-slots`), resume-time restore (`bench --restore on`), a power- and
 heat-aware budget (`--power-aware on`, untested on a laptop) and a sensitivity floor
-(`--floor-mb`). Batched agent priority read 28% less from the SSD at the same mean perplexity;
+(`--floor-mb`). Agent priority read 22–28% less from the SSD at the same mean perplexity;
 the others helped little or only in one setting. See
 [docs/RESULTS.md](docs/RESULTS.md#six-techniques-december-22).
 
