@@ -746,3 +746,58 @@ fn prefill_forecast_keeps_its_heaviest_refinements() {
     }
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn route_bias_only_moves_places_to_cached_experts() {
+    let t = Tiny::new(Family::Qwen3Moe);
+    let root = temp_dir("route-bias");
+    let out = packed(&root, &t, DType::Bf16);
+    let m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let toks = toks();
+    let base = RunOpts {
+        decode: Precision::Tidal,
+        prefill_full: false,
+        budget_bytes: 0,
+        lookahead: false,
+        prefetch_hot: false,
+        ..Default::default()
+    };
+    let biased = RunOpts {
+        route_bias: 100.0,
+        route_slack: t.experts,
+        ..base.clone()
+    };
+    let run = |opts: &RunOpts| {
+        m.stats.reset();
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks[..2], opts, false);
+        for &x in &toks[2..] {
+            l = m.forward(&mut s, &[x], opts, false);
+        }
+        (l, m.stats.rerouted.load(Relaxed))
+    };
+    // nothing cached: the bias has nothing to favour, output unchanged
+    let (off, _) = run(&base);
+    let (on, moved) = run(&biased);
+    assert_eq!(moved, 0);
+    assert_eq!(off, on);
+    // half the experts cached: some places move to them
+    for l in 0..t.layers {
+        for e in 0..t.experts / 2 {
+            m.store.fetch_blocking(l, e).unwrap();
+        }
+    }
+    let (_, moved) = run(&biased);
+    assert!(moved > 0, "no place moved to a cached expert");
+    // every expert cached: all get the same bonus, so the routing is the router's again
+    for l in 0..t.layers {
+        for e in 0..t.experts {
+            m.store.fetch_blocking(l, e).unwrap();
+        }
+    }
+    let (off, _) = run(&base);
+    let (on, moved) = run(&biased);
+    assert_eq!(moved, 0);
+    assert_eq!(off, on);
+    std::fs::remove_dir_all(&root).ok();
+}

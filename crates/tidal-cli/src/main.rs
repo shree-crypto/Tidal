@@ -34,6 +34,9 @@
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
 //!   --use-resident on|off      also refine non-candidates whose planes are in RAM (default on)
+//!   --route-bias B             refinement-aware routing (after CECAR): favour experts whose
+//!                              refinements are in RAM by B x (top-1 - top-k logit gap); 0 = off
+//!   --route-slack R            ...among the router's top k + R experts only (default 4)
 //!   --cache-policy lru|mass    keep refinements by recency (default) or decayed gate mass
 //!   --half-life 1024           gate-mass half-life in tokens (mass policy)
 //!   --prefetch-hot on|off      mass policy: spend leftover budget on heavy experts (default on)
@@ -145,6 +148,8 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         forecast_slots: a.n("forecast-slots", 0usize)?,
         forecast_tokens: a.n("forecast-tokens", 64usize)?,
         prefill_tail,
+        route_bias: a.n("route-bias", 0.0f32)?,
+        route_slack: a.n("route-slack", 4usize)?,
     })
 }
 
@@ -490,6 +495,8 @@ fn cmd_ppl(a: &Args) -> Result<()> {
         "prefill": a.s("prefill", "full"), "prefill_tok_s": pre_tokens as f64 / pre_s.max(1e-9),
         "prefill_ssd_mb": pre_bytes as f64 / 1e6, "floor_mb": m.store.pinned_bytes() as f64 / 1e6,
         "forecast_slots": opts.forecast_slots,
+        "route_bias": opts.route_bias, "route_slack": opts.route_slack,
+        "rerouted_per_token": st.rerouted.load(Relaxed) as f64 / dec_tokens.max(1) as f64,
     });
     println!("{}", res);
     Ok(())

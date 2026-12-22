@@ -104,6 +104,12 @@ pub struct RunOpts {
     /// `prefill_tail` tokens under the decode rule (never waits) and the tail at exact 4-bit.
     /// 0: off. Only applies when `prefill_full` is set.
     pub prefill_tail: usize,
+    /// Refinement-aware routing (after CECAR, arXiv 2611.20119): in Tidal-mode decode, add
+    /// `route_bias * (z_top1 - z_topk)` to the router logits of experts whose refinement planes
+    /// are in RAM when picking the top-k. 0: off.
+    pub route_bias: f32,
+    /// How far below the top-k a cached expert may be and still win a place.
+    pub route_slack: usize,
 }
 
 impl Default for RunOpts {
@@ -121,6 +127,8 @@ impl Default for RunOpts {
             forecast_slots: 0,
             forecast_tokens: 64,
             prefill_tail: 0,
+            route_bias: 0.0,
+            route_slack: 4,
         }
     }
 }
@@ -148,6 +156,8 @@ pub struct ModelStats {
     pub hot_issued: AtomicU64,
     /// Refinement reads issued by the prefill forecast (technique 5).
     pub forecast_issued: AtomicU64,
+    /// Expert places that refinement-aware routing gave to a cached expert outside the top-k.
+    pub rerouted: AtomicU64,
 }
 
 impl ModelStats {
@@ -164,6 +174,7 @@ impl ModelStats {
             &self.lookahead_issued,
             &self.hot_issued,
             &self.forecast_issued,
+            &self.rerouted,
         ] {
             a.store(0, Relaxed);
         }
@@ -552,6 +563,21 @@ impl Model {
 
     /// Router: returns per token the chosen (expert, weight) pairs sorted by weight, descending.
     fn route(&self, l: usize, x: &[f32], n: usize) -> Vec<Vec<(usize, f32)>> {
+        self.route_biased(l, x, n, None)
+    }
+
+    /// Route `n` tokens through layer `l`'s router. With `bias = Some((beta, slack))`
+    /// (refinement-aware routing, adapted from CECAR, arXiv 2611.20119), experts whose
+    /// refinement planes are in RAM get `beta * (z_top1 - z_topk)` added to their logit for the
+    /// top-k *selection* only, and only experts in the original top `k + slack` can win a place;
+    /// the gate weights still come from the original logits.
+    fn route_biased(
+        &self,
+        l: usize,
+        x: &[f32],
+        n: usize,
+        bias: Option<(f32, usize)>,
+    ) -> Vec<Vec<(usize, f32)>> {
         let cfg = &self.cfg;
         let logits = self.linear(&format!("l{l}.router"), x, n);
         (0..n)
@@ -560,7 +586,24 @@ impl Model {
                 let mut idx: Vec<usize> = (0..cfg.experts).collect();
                 // total_cmp: a NaN logit (bad weights) must not panic
                 idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then(a.cmp(&b)));
-                idx.truncate(cfg.top_k);
+                let k = cfg.top_k.min(idx.len());
+                if let Some((beta, slack)) = bias {
+                    let pool = (k + slack).min(idx.len());
+                    let delta = lg[idx[0]] - lg[idx[k - 1]];
+                    let adj = |e: usize| {
+                        let r = self.store.state(l, e) == 2;
+                        lg[e] + if r { beta * delta } else { 0.0 }
+                    };
+                    let mut cand: Vec<(usize, f32)> =
+                        idx[..pool].iter().map(|&e| (e, adj(e))).collect();
+                    cand.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    let chosen: Vec<usize> = cand[..k].iter().map(|c| c.0).collect();
+                    let moved = chosen.iter().filter(|e| !idx[..k].contains(e)).count();
+                    self.stats.rerouted.fetch_add(moved as u64, Relaxed);
+                    // keep the original order (by logit) among the chosen experts
+                    idx.retain(|e| chosen.contains(e));
+                }
+                idx.truncate(k);
                 match cfg.routing {
                     Routing::SoftmaxTopK { renorm } => {
                         let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -597,7 +640,9 @@ impl Model {
     ) -> Vec<f32> {
         let cfg = &self.cfg;
         let h = cfg.hidden;
-        let routes = self.route(l, x, n);
+        let bias = (decode && opts.decode == Precision::Tidal && opts.route_bias > 0.0)
+            .then_some((opts.route_bias, opts.route_slack));
+        let routes = self.route_biased(l, x, n, bias);
         self.store
             .observe(l, routes.iter().flat_map(|r| r.iter().copied()));
         for (t, r) in routes.iter().enumerate() {
