@@ -22,6 +22,10 @@ pub struct Agent {
     pub ws: Vec<u32>,
     /// paused, but its KV is already back in RAM ([`Engine::prefetch_kv`]); not lending
     pub kv_ready: bool,
+    /// running estimate of its pause length in engine steps (0: no pause seen yet)
+    pub pause_est: f64,
+    /// [`Engine::clock`] when it last paused
+    pub paused_at: u64,
 }
 
 /// Totals for pause, spill and restore.
@@ -39,6 +43,12 @@ pub struct LendStats {
     pub restore_s: f64,
     /// Refinement reads queued by resume-time restore (technique 7).
     pub ws_restore_reads: u64,
+    /// Pauses that kept their KV in RAM because they were predicted too short to lend.
+    pub lend_skipped: u64,
+    /// Seconds resumes waited for a KV restore (0 when [`Engine::prefetch_kv`] already read it).
+    pub resume_wait_s: f64,
+    /// Longest single resume wait, seconds.
+    pub resume_wait_max_s: f64,
     /// KV snapshots read back ahead of an agent's return ([`Engine::prefetch_kv`]).
     pub kv_prefetches: u64,
 }
@@ -75,6 +85,12 @@ pub struct Engine {
     /// Keep an agent's spill file after it resumes, so its next pause appends only the KV
     /// positions added since (an incremental checkpoint) instead of writing the whole KV again.
     pub incremental_spill: bool,
+    /// Adaptive lending: lend a pause's KV only if the agent's past pauses average at least
+    /// this many steps; shorter pauses keep their KV in RAM (no spill, no restore). 0: always
+    /// lend (the fixed policy).
+    pub lend_min_pause: f64,
+    /// Engine step counter, advanced by the caller (for pause-length estimates).
+    pub clock: u64,
 }
 
 impl Engine {
@@ -128,6 +144,8 @@ impl Engine {
                 spilled: false,
                 ws: Vec::new(),
                 kv_ready: false,
+                pause_est: 0.0,
+                paused_at: 0,
             })
             .collect();
         let e = Self {
@@ -144,6 +162,8 @@ impl Engine {
             restore_protect: 64,
             kv_used: false,
             incremental_spill: true,
+            lend_min_pause: 0.0,
+            clock: 0,
         };
         let cap = e.cache_capacity();
         e.model.store.set_capacity(cap);
@@ -170,8 +190,8 @@ impl Engine {
         } else {
             self.kv_reserve as f64
         };
-        // a lent reservation holds back only the guard, until its KV is back in RAM
-        if a.paused && self.lending && !a.kv_ready {
+        // a lent reservation (KV on SSD) holds back only the guard, until its KV is back
+        if a.paused && a.spilled {
             (full * self.guard).ceil().min(full)
         } else {
             full
@@ -224,7 +244,14 @@ impl Engine {
         if self.restore_slots > 0 {
             self.agents[i].ws = self.agents[i].sess.working_set(self.restore_slots);
         }
-        if self.lending {
+        let a = &self.agents[i];
+        let short =
+            self.lend_min_pause > 0.0 && a.pause_est > 0.0 && a.pause_est < self.lend_min_pause;
+        if self.lending && short {
+            self.stats.lend_skipped += 1;
+        }
+        self.agents[i].paused_at = self.clock;
+        if self.lending && !short {
             let p = self.spill_path(i);
             let t = std::time::Instant::now();
             let n = self.agents[i].sess.kv.spill(&p, self.incremental_spill)?;
@@ -309,6 +336,13 @@ impl Engine {
         if !self.agents[i].paused {
             return Ok(());
         }
+        let len = self.clock.saturating_sub(self.agents[i].paused_at) as f64;
+        let a = &mut self.agents[i];
+        a.pause_est = if a.pause_est == 0.0 {
+            len
+        } else {
+            0.5 * a.pause_est + 0.5 * len
+        };
         self.agents[i].paused = false;
         self.agents[i].kv_ready = false;
         // shrink the cache before the KV comes back
@@ -320,13 +354,17 @@ impl Engine {
             let n = match self.agents[i].sess.kv.restore(&p) {
                 Ok(n) => n,
                 Err(err) => {
-                    // Restore commits KV only after reading the whole snapshot.
+                    // Restore commits KV only after reading the whole snapshot, so a retry
+                    // reads the same file again.
                     self.agents[i].paused = true;
                     self.model.store.set_capacity(self.cache_capacity());
                     return Err(err);
                 }
             };
-            self.stats.restore_s += t.elapsed().as_secs_f64();
+            let w = t.elapsed().as_secs_f64();
+            self.stats.resume_wait_s += w;
+            self.stats.resume_wait_max_s = self.stats.resume_wait_max_s.max(w);
+            self.stats.restore_s += w;
             self.stats.restore_bytes += n as u64;
             self.agents[i].spilled = false;
             if !self.incremental_spill {

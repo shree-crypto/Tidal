@@ -234,8 +234,10 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
             Ok(mut eng) => {
                 eng.restore_slots = restore_slots;
                 let info = (eng.model.cfg.vocab, eng.model.cfg.family.clone());
-                ready_tx.send(Ok(info)).ok();
+                // ready before the main thread hears of it, so /health never says "loading" after
+                // the address is printed
                 st2.ready.store(true, Relaxed);
+                ready_tx.send(Ok(info)).ok();
                 let lim = Limits { kv, ctx, park_ttl };
                 run_engine(eng, &tk2, &opts, &lim, rx, crx, &st2);
             }
@@ -943,6 +945,8 @@ fn run_engine(
                         // a cancelled job's client never saw the end of its output
                         !matches!(why, "cancelled" | "disconnected")
                     });
+                    // before the reply ends, so a client that asks `/health` next sees it
+                    st.busy.store(act.len(), Relaxed);
                     a.finish(why, st);
                     slots[slot] = match keep {
                         Some(id) if eng.pause(slot).is_ok() => Slot::Parked {

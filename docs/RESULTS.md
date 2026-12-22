@@ -735,6 +735,53 @@ An earlier run before a VM reset gave the same bytes (2,330 vs 290 MB; 3.08 vs 0
 fall 88%; what is read back on resume does not change. The perplexity and speed differences are
 run-to-run noise (an identical pair of earlier runs differed by 1.0 perplexity).
 
+### Adaptive lending (`--lend-min-pause N`)
+
+**Short pauses** (`--pause-len 2`, no tool output). Two rounds, alternating.
+
+| Lending | Pauses lent | KV read back | Resume wait (total) | Average cache | Expert uses refined | Mean perplexity |
+|---|---:|---:|---:|---:|---:|---:|
+| fixed: always (before) | 63 of 63 | 313 MB | 0.30 s, 0.43 s | 330 MB | 43.5% | 14.9, 15.0 |
+| adaptive, `--lend-min-pause 4` | 4 of 63 | 5 MB | 0.01 s, 0.02 s | 301 MB | 42.6% | 15.0, 14.9 |
+| off | 0 | 0 | 0 | 299 MB | 42.7% | 14.7, 14.7 |
+
+For two-step pauses lending buys almost nothing (one point more refined expert uses) and costs a
+KV write, a read back and a wait at every resume. Adaptive lending lends only the first pause of
+each agent, then keeps short pauses in RAM: 98% less KV read back and no measurable wait, at the
+quality of lending off. This matches the audit's own simulation, where lending raised the
+refined share only from 12.2% to 15.1%. Long pauses (12 steps) are still lent. Rerun on the
+merged code (one round): KV read back 313 MB to 5 MB, resume wait 0.29 s to 0.01 s, average cache
+330 MB to 301 MB, perplexity 14.8 vs 14.7, decode 17.8 vs 17.4 tokens/s. Raw:
+`results/backlog/tool_wait.jsonl` (rows `D-*`) and `results/backlog/cosched.jsonl` (rows `G-*`).
+
+### Tried and dropped: scheduling KV and expert reads together
+
+The lab's suggestion: give the SSD to the KV read that unblocks the next agent first, and fill the
+rest of the time with optional expert upgrades (after ToolKV and Ferry). Built as a background KV
+read started `--kv-lead 2` steps before the return, with optional refinement reads held back while
+any KV read ran, and compared with #24's early KV restore (`--kv-lead 2`), which reads the KV in
+the engine loop. 64-token tool outputs, 12-step pauses. "Stall" is the mean time a resume waited
+for its KV.
+
+| Returns | Setting | Stall per resume | Resume wait (total) | Decode tokens/s | Forward p99 |
+|---|---|---:|---:|---:|---:|
+| simultaneous (`--pause-sync on`) | restore at resume | 34.7 ms | 2.05 s | 13.5 | 106 ms |
+| | early restore, blocking | 0 | 0 | 13.3 | 116 ms |
+| | early restore, background + read gate | 19.4 ms | 1.17 s | 13.1 | 109 ms |
+| staggered, 2 rounds | restore at resume | 37.4, 34.7 ms | 2.33, 2.15 s | 12.3, 13.3 | 114, 107 ms |
+| | early restore, blocking | 0, 0 | 0, 0 | 13.0, 13.4 | 108, 112 ms |
+| | early restore, background + read gate | 7.2, 7.8 ms | 0.46, 0.49 s | 12.9, 12.7 | 121, 119 ms |
+
+The blocking early restore already hides the whole read: a 4-6 MB incremental KV read takes a few
+milliseconds, well inside two decode steps, so the other agents barely notice it and no resume
+waits. The background read is slower to finish (its thread competes with four decode threads on
+four cores) and gains nothing to make up for it, with simultaneous or staggered returns. Perplexity
+and SSD reads per token were the same in every row. Dropped; #39 keeps adaptive lending and the
+resume-wait counters. It may matter on a device where KV reads take longer than a decode step
+(slow SSD, very long contexts). Raw: `results/backlog/cosched.jsonl` (rows `F-*`, `H-*`; flags
+used there were removed with the code), first version `results/backlog/tool_wait.jsonl` (rows
+`C-*`).
+
 ### Tried and dropped
 
 The raw output of these runs was lost when the VM was replaced; the numbers come from the run
@@ -775,6 +822,14 @@ default, ran four times: 8.12, 8.00, 8.12, 8.04 (mean 8.07).
   streams each layer's refinements with the pipelined fetch, so peak prefill RAM is the resident
   weights, which a layer-at-a-time prefill would not lower.
 - KV-free verification (VeriCache): Tidal has no speculative decoding or verifier to save KV for.
+- Idle-time cache upkeep: the idle SSD time in agent workloads is the tool wait, which
+  resume-time restore (technique 7) and the early KV restore (#24) already use. Tested with existing
+  flags as the closest form, refilling each agent's working set as soon as all agents are paused
+  (`--restore on --restore-lead 11`) against 2 steps before the return (`--restore-lead 2`),
+  simultaneous returns, two rounds: expert uses refined 42.1% / 42.0% vs 42.0% / 41.9%, mean
+  perplexity 66.3 / 67.0 vs 68.8 / 67.4, no difference beyond noise. After a tool result the
+  64-token exact prefill re-reads most of what the agent needs anyway. Raw:
+  `results/backlog/idle_upkeep.jsonl`.
 - Cross-position KV reuse of tool outputs: reusing KV computed under another prefix is
   approximate (CacheBlend, EPIC); it needs selective recompute and a task-level quality test, and
   re-rotating packed 4-bit keys to a new position adds error. Cheaper restoration is covered
