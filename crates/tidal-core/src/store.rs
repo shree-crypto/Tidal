@@ -7,6 +7,7 @@
 //! The cache capacity can change at run time (memory lending): shrinking evicts least recently
 //! used entries; entries still loading are dropped when their read completes.
 
+use crate::bundles::Layout;
 use crate::dio::{AlignedBuf, DirectFile};
 use crate::pack::PackMeta;
 use anyhow::{Context, Result};
@@ -89,15 +90,33 @@ impl Backend {
     }
 }
 
-enum Entry {
-    /// a reader thread owns the read; the entry already counts against capacity
-    Loading,
-    /// planes in RAM; `last` is the LRU clock of the latest use
-    Ready { buf: Arc<AlignedBuf>, last: u64 },
+/// One expert's refinement in the cache. A pack without channel bundles has one "bundle" per
+/// record, so `n` and `to` are 0 or 1 and an entry is either loading or ready, as before.
+struct Entry {
+    /// planes in RAM: the row-major record when `n == nb`, else bundles `0..n` bundle-major
+    buf: Option<Arc<AlignedBuf>>,
+    /// bundles in RAM (a prefix)
+    n: u8,
+    /// bundles requested so far; a reader thread owns `n..to` while `to > n`. Capacity counts
+    /// `to` bundles, so a read in flight already holds its room.
+    to: u8,
+    /// LRU clock of the latest use
+    last: u64,
 }
 
-/// A queued read: (record key, urgent). Urgent reads are blocking fetches someone waits on.
-type ReadReq = (u32, bool);
+impl Entry {
+    fn loading(&self) -> bool {
+        self.to > self.n
+    }
+    /// Ready and not borrowed by a running expert or a read: may be evicted.
+    fn evictable(&self) -> bool {
+        !self.loading() && self.buf.as_ref().is_some_and(|b| Arc::strong_count(b) == 1)
+    }
+}
+
+/// A queued read: (record key, first bundle, end bundle, urgent). Urgent reads are blocking
+/// fetches someone waits on.
+type ReadReq = (u32, u8, u8, bool);
 
 /// Decayed history per expert. Gate-mass form, after APRO-MoE (arXiv 2612.16084, section 3.3):
 /// `D = gamma^dt * D + g`, `gamma = 2^(-1/half_life)`, time counted in tokens; every token adds
@@ -124,7 +143,8 @@ impl Mass {
     }
 }
 
-/// Keyed by `layer * experts + expert`; capacity is counted in records, not bytes.
+/// Keyed by `layer * experts + expert`; capacity is counted in bundles (whole records for a pack
+/// without bundles).
 struct Cache {
     map: HashMap<u32, Entry>,
     cap_slots: usize,
@@ -135,13 +155,15 @@ struct Cache {
     mass: Option<Mass>,
     /// tokens run so far (all passes), the clock for `protect`
     tok: u64,
+    /// bytes of a whole low record (recycled buffers have this size)
+    rec: usize,
     /// keys protected from eviction until the token clock passes the value (forecast, restore)
     protect: HashMap<u32, u64>,
 }
 
 impl Cache {
     fn used(&self) -> usize {
-        self.map.len()
+        self.map.values().map(|e| e.to as usize).sum()
     }
     /// Eviction rank of a key: lower goes first.
     fn rank(&self, k: u32, last: u64) -> (f32, u64) {
@@ -156,6 +178,16 @@ impl Cache {
     /// `incoming` key, an entry with at least the incoming expert's mass is never evicted for it
     /// (admission control). Returns false if not enough room could be made.
     fn make_room(&mut self, want_free: usize, stats: &StoreStats, incoming: Option<u32>) -> bool {
+        self.make_room_keep(want_free, stats, incoming, None)
+    }
+    /// [`Cache::make_room`] that never evicts `keep` (the entry a read is about to extend).
+    fn make_room_keep(
+        &mut self,
+        want_free: usize,
+        stats: &StoreStats,
+        incoming: Option<u32>,
+        keep: Option<u32>,
+    ) -> bool {
         // A resize must return spare allocations, even when borrowed entries
         // prevent us from evicting everything above the new limit.
         if want_free == 0 {
@@ -170,13 +202,11 @@ impl Cache {
             let victim = self
                 .map
                 .iter()
-                .filter_map(|(k, e)| match e {
-                    Entry::Ready { last, buf } if Arc::strong_count(buf) == 1 => {
-                        // protected entries go last, whatever their rank
-                        let prot = self.protect.get(k).is_some_and(|&u| u > self.tok);
-                        Some(((prot, self.rank(*k, *last)), *k))
-                    }
-                    _ => None,
+                .filter(|(k, e)| e.evictable() && Some(**k) != keep)
+                .map(|(k, e)| {
+                    // protected entries go last, whatever their rank
+                    let prot = self.protect.get(k).is_some_and(|&u| u > self.tok);
+                    ((prot, self.rank(*k, e.last)), *k)
                 })
                 .min_by(|a, b| {
                     let ((pa, (ma, la)), (pb, (mb, lb))) = (a.0, b.0);
@@ -186,10 +216,13 @@ impl Cache {
             match victim {
                 Some(((m, _), _)) if floor.is_some_and(|f| m >= f) => return false,
                 Some((_, k)) => {
-                    if let Some(Entry::Ready { buf, .. }) = self.map.remove(&k) {
+                    if let Some(Entry { buf: Some(buf), .. }) = self.map.remove(&k) {
                         if let Ok(b) = Arc::try_unwrap(buf) {
                             // Only recycle a buffer for a replacement, never for a shrink.
-                            if self.used() < self.cap_slots && self.free.len() < 8 {
+                            if self.used() < self.cap_slots
+                                && self.free.len() < 8
+                                && b.len() == self.rec
+                            {
                                 self.free.push(b);
                             }
                         }
@@ -201,6 +234,39 @@ impl Cache {
         }
         true
     }
+}
+
+/// The planes an entry holds after a read of bundles `from..` lands: bundles `0..from` from
+/// `old`, then `new`. A complete record is returned row-major (the kernels' layout); a partial one
+/// stays bundle-major. Without a bundle layout the read is the whole row-major record.
+fn join(
+    lay: Option<Layout>,
+    rec: usize,
+    old: Option<&AlignedBuf>,
+    from: u8,
+    new: AlignedBuf,
+) -> AlignedBuf {
+    let Some(lay) = lay else { return new };
+    let have = from as usize * lay.stride;
+    let to = have + new.len();
+    if to < lay.record() {
+        let mut b = AlignedBuf::new(to);
+        if let Some(o) = old {
+            b.as_mut_slice()[..have].copy_from_slice(&o.as_slice()[..have]);
+        }
+        b.as_mut_slice()[have..].copy_from_slice(new.as_slice());
+        return b;
+    }
+    let (from, st) = (from as usize, lay.stride);
+    let mut row = AlignedBuf::new(rec);
+    lay.unbundle_parts(
+        |b| match (b < from, old) {
+            (true, Some(o)) => &o.as_slice()[b * st..(b + 1) * st],
+            _ => &new.as_slice()[(b - from) * st..(b - from + 1) * st],
+        },
+        row.as_mut_slice(),
+    );
+    row
 }
 
 /// Expert planes of one pack: base planes in RAM, low planes on SSD behind a bounded cache.
@@ -218,6 +284,12 @@ pub struct ExpertStore {
     /// Layers whose base planes are in RAM (all of them unless opened with
     /// [`ExpertStore::open_layers`] for a pipeline stage).
     pub held: std::ops::Range<usize>,
+    /// channel-bundle layout of the low records (see [`crate::bundles`]), if the pack has one
+    pub bundles: Option<Layout>,
+    /// bundles per record (1 without bundles) and bytes per bundle (the cache's unit)
+    pub nb: usize,
+    /// Bytes of one cache unit: a bundle, or a whole record for a pack without bundles.
+    pub unit: usize,
     base: Vec<u8>,
     cache: Arc<(Mutex<Cache>, Condvar)>,
     tx: Sender<ReadReq>,
@@ -374,10 +446,13 @@ impl ExpertStore {
             Backend::Hf3fs(_) => true,
         };
         let file = Arc::new(backend);
+        let bundles = Layout::of(meta);
+        let (nb, unit) = bundles.map_or((1, meta.low_rec), |l| (l.nb, l.stride));
         let cache = Arc::new((
             Mutex::new(Cache {
+                rec: meta.low_rec,
                 map: HashMap::new(),
-                cap_slots: cache_bytes / meta.low_rec,
+                cap_slots: cache_bytes / unit,
                 clock: 0,
                 free: Vec::new(),
                 mass: None,
@@ -396,13 +471,23 @@ impl ExpertStore {
             let stats = stats.clone();
             let rec = meta.low_rec;
             std::thread::spawn(move || {
-                while let Ok((key, urgent)) = rx.recv() {
+                while let Ok((key, from, to, urgent)) = rx.recv() {
+                    let len = (to - from) as usize * unit;
                     let mut buf = {
                         let mut c = cache.0.lock();
-                        c.free.pop().unwrap_or_else(|| AlignedBuf::new(rec))
+                        match c.free.pop() {
+                            Some(b) if len == rec => b,
+                            other => {
+                                if let Some(b) = other {
+                                    c.free.push(b);
+                                }
+                                AlignedBuf::new(len)
+                            }
+                        }
                     };
                     let t = std::time::Instant::now();
-                    let ok = match file.read(buf.as_mut_slice(), key as u64 * rec as u64, urgent) {
+                    let off = key as u64 * rec as u64 + from as u64 * unit as u64;
+                    let ok = match file.read(buf.as_mut_slice(), off, urgent) {
                         Ok(()) => true,
                         Err(e) => {
                             // the expert just runs on its base plane; say so once, not per read
@@ -417,25 +502,31 @@ impl ExpertStore {
                         .read_ns
                         .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                     stats.reads.fetch_add(1, Relaxed);
-                    stats.bytes_read.fetch_add(rec as u64, Relaxed);
+                    stats.bytes_read.fetch_add(len as u64, Relaxed);
+                    // assemble the new planes outside the lock (a bundle record is reordered
+                    // here); the entry's planes cannot change meanwhile, its read is in flight
+                    let old = cache.0.lock().map.get(&key).and_then(|e| e.buf.clone());
+                    let joined = ok.then(|| join(bundles, rec, old.as_deref(), from, buf));
+                    drop(old);
                     let mut c = cache.0.lock();
-                    let still_wanted = matches!(c.map.get(&key), Some(Entry::Loading));
+                    let still_wanted = c.map.get(&key).is_some_and(|e| e.n == from && e.to == to);
                     // the cache may have shrunk while this read was in flight (memory lending);
-                    // `used()` counts this entry, so keep it only if it still fits
+                    // `used()` counts this read, so keep it only if it still fits
                     let fits = c.used() <= c.cap_slots;
-                    if ok && still_wanted && fits {
+                    if let (Some(j), true, true) = (joined, still_wanted, fits) {
                         c.clock += 1;
                         let last = c.clock;
-                        c.map.insert(
-                            key,
-                            Entry::Ready {
-                                buf: Arc::new(buf),
-                                last,
-                            },
-                        );
+                        let e = c.map.get_mut(&key).unwrap();
+                        e.buf = Some(Arc::new(j));
+                        e.n = to;
+                        e.last = last;
                     } else {
                         if still_wanted {
-                            c.map.remove(&key);
+                            let e = c.map.get_mut(&key).unwrap();
+                            e.to = e.n;
+                            if e.n == 0 {
+                                c.map.remove(&key);
+                            }
                         }
                         stats.dropped_loads.fetch_add(1, Relaxed);
                     }
@@ -451,6 +542,9 @@ impl ExpertStore {
             low_rec: meta.low_rec,
             low_payload: meta.low_payload,
             held,
+            bundles,
+            nb,
+            unit,
             base,
             cache,
             tx,
@@ -491,78 +585,114 @@ impl ExpertStore {
         self.base.len()
     }
 
-    /// The refinement planes if they are already in RAM (marks them recently used).
+    /// The complete refinement planes (row-major) if they are in RAM (marks them recently used).
     pub fn try_low(&self, l: usize, e: usize) -> Option<Arc<AlignedBuf>> {
+        match self.try_low_partial(l, e) {
+            Some((b, n)) if n == self.nb => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The refinement planes in RAM and how many bundles they cover (marks them recently used):
+    /// `n == nb` is the complete row-major record, a smaller `n` bundles `0..n` bundle-major.
+    pub fn try_low_partial(&self, l: usize, e: usize) -> Option<(Arc<AlignedBuf>, usize)> {
         let k = self.key(l, e);
         if let Some(b) = self.pinned.get(&k) {
-            return Some(b.clone());
+            return Some((b.clone(), self.nb));
         }
         let mut c = self.cache.0.lock();
         c.clock += 1;
         let now = c.clock;
         match c.map.get_mut(&k) {
-            Some(Entry::Ready { buf, last }) => {
-                *last = now;
-                Some(buf.clone())
+            Some(en) if en.n > 0 => {
+                en.last = now;
+                en.buf.clone().map(|b| (b, en.n as usize))
             }
             _ => None,
         }
     }
 
-    /// Cache state of an expert's low planes: 0 absent, 1 loading, 2 ready.
+    /// Cache state of an expert's low planes: 0 absent (or partial with no read in flight),
+    /// 1 loading, 2 complete.
     pub fn state(&self, l: usize, e: usize) -> u8 {
         if self.pinned.contains_key(&self.key(l, e)) {
             return 2;
         }
         let c = self.cache.0.lock();
         match c.map.get(&self.key(l, e)) {
-            None => 0,
-            Some(Entry::Loading) => 1,
-            Some(Entry::Ready { .. }) => 2,
+            Some(en) if en.n as usize == self.nb => 2,
+            Some(en) if en.loading() => 1,
+            _ => 0,
         }
     }
 
-    /// Queue an asynchronous read. Returns true if a new read was issued; false if the planes
-    /// are already cached or loading, or no room could be made.
+    /// Queue an asynchronous read of the rest of the record. Returns true if a new read was
+    /// issued; false if the planes are already complete or loading, or no room could be made.
     pub fn request(&self, l: usize, e: usize) -> bool {
-        self.request_with(l, e, false)
+        self.request_with(l, e, self.nb, false)
     }
 
     /// Like `request`, but with mass tracking on, only evicts entries lighter than this expert
     /// (for speculative reads, so they never push out a heavier refinement).
     pub fn request_if_heavier(&self, l: usize, e: usize) -> bool {
-        self.request_with(l, e, true)
+        self.request_with(l, e, self.nb, true)
     }
 
-    fn request_with(&self, l: usize, e: usize, admission: bool) -> bool {
-        let k = self.key(l, e);
-        if self.pinned.contains_key(&k) {
+    /// Queue a read of the next `k` bundles of an expert's refinement (one contiguous read).
+    /// Returns the bytes queued, 0 if nothing was (complete, loading, or no room).
+    pub fn request_bundles(&self, l: usize, e: usize, k: usize) -> usize {
+        let before = self.have_to(l, e);
+        if self.request_with(l, e, k.max(1), false) {
+            (self.have_to(l, e) - before) * self.unit
+        } else {
+            0
+        }
+    }
+
+    /// Bundles in RAM or requested for an expert.
+    fn have_to(&self, l: usize, e: usize) -> usize {
+        let c = self.cache.0.lock();
+        c.map.get(&self.key(l, e)).map_or(0, |en| en.to as usize)
+    }
+
+    fn request_with(&self, l: usize, e: usize, k: usize, admission: bool) -> bool {
+        let key = self.key(l, e);
+        if self.pinned.contains_key(&key) {
             return false;
         }
         let mut c = self.cache.0.lock();
-        if c.map.contains_key(&k) {
-            return false;
-        }
+        let from = match c.map.get(&key) {
+            Some(en) if en.loading() || en.n as usize == self.nb => return false,
+            Some(en) => en.n as usize,
+            None => 0,
+        };
+        let to = (from + k).min(self.nb);
         let screened = admission || c.mass.as_ref().is_some_and(|m| m.screen);
-        let incoming = if screened { Some(k) } else { None };
+        let incoming = if screened { Some(key) } else { None };
         if c.cap_slots == 0 {
             return false;
         }
-        if !c.make_room(1, &self.stats, incoming) {
+        if !c.make_room_keep(to - from, &self.stats, incoming, Some(key)) {
             if screened && !admission {
                 self.stats.refused.fetch_add(1, Relaxed);
             }
             return false;
         }
-        c.map.insert(k, Entry::Loading);
+        let en = c.map.entry(key).or_insert(Entry {
+            buf: None,
+            n: 0,
+            to: 0,
+            last: 0,
+        });
+        en.to = to as u8;
         drop(c);
-        let _ = self.tx.send((k, false));
+        let _ = self.tx.send((key, from as u8, to as u8, false));
         true
     }
 
-    /// Fetch the refinement planes, waiting for the read if needed (prefill and exact mode).
-    /// With no room in the cache the planes are read into a private buffer instead. Returns
-    /// None only if the read fails.
+    /// Fetch the complete refinement planes, waiting for the read if needed (prefill and exact
+    /// mode). With no room in the cache the planes are read into a private buffer instead.
+    /// Returns None only if the read fails.
     pub fn fetch_blocking(&self, l: usize, e: usize) -> Option<Arc<AlignedBuf>> {
         let k = self.key(l, e);
         if let Some(b) = self.pinned.get(&k) {
@@ -570,42 +700,53 @@ impl ExpertStore {
         }
         let mut issued = false;
         loop {
+            let from;
             {
                 let mut c = self.cache.0.lock();
                 c.clock += 1;
                 let now = c.clock;
-                match c.map.get_mut(&k) {
-                    Some(Entry::Ready { buf, last }) => {
-                        *last = now;
-                        return Some(buf.clone());
+                let (n, loading) = match c.map.get_mut(&k) {
+                    Some(en) if en.n as usize == self.nb => {
+                        en.last = now;
+                        return en.buf.clone();
                     }
-                    Some(Entry::Loading) => {
-                        self.cache.1.wait(&mut c);
-                        continue;
-                    }
-                    None => {
-                        if issued {
-                            // our read finished but its entry is gone (evicted by a shrink, or the
-                            // read failed): read privately; this fetch was already counted
-                            drop(c);
-                            return self.read_private(l, e).map(Arc::new);
-                        }
-                        self.stats.blocking_fetches.fetch_add(1, Relaxed);
-                        if c.cap_slots == 0 || !c.make_room(1, &self.stats, None) {
-                            // no room in the cache: read straight into a private buffer
-                            drop(c);
-                            return self.read_private(l, e).map(Arc::new);
-                        }
-                        c.map.insert(k, Entry::Loading);
-                        issued = true;
-                    }
+                    Some(en) => (en.n as usize, en.loading()),
+                    None => (0, false),
+                };
+                if loading {
+                    self.cache.1.wait(&mut c);
+                    continue;
                 }
+                if issued {
+                    // our read finished but the planes are not complete (evicted by a shrink,
+                    // or the read failed): read privately; this fetch was already counted
+                    drop(c);
+                    return self.read_private(l, e).map(Arc::new);
+                }
+                self.stats.blocking_fetches.fetch_add(1, Relaxed);
+                if c.cap_slots == 0 || !c.make_room_keep(self.nb - n, &self.stats, None, Some(k)) {
+                    // no room in the cache: read straight into a private buffer
+                    drop(c);
+                    return self.read_private(l, e).map(Arc::new);
+                }
+                c.map
+                    .entry(k)
+                    .or_insert(Entry {
+                        buf: None,
+                        n: 0,
+                        to: 0,
+                        last: 0,
+                    })
+                    .to = self.nb as u8;
+                issued = true;
+                from = n;
             }
-            let _ = self.tx.send((k, true));
+            let _ = self.tx.send((k, from as u8, self.nb as u8, true));
         }
     }
 
-    /// Read an expert's low planes into a buffer outside the cache. The caller counts the fetch.
+    /// Read an expert's complete low planes (row-major) into a buffer outside the cache. The
+    /// caller counts the fetch.
     fn read_private(&self, l: usize, e: usize) -> Option<AlignedBuf> {
         let mut buf = AlignedBuf::new(self.low_rec);
         let t = std::time::Instant::now();
@@ -623,13 +764,13 @@ impl ExpertStore {
         self.stats
             .bytes_read
             .fetch_add(self.low_rec as u64, Relaxed);
-        Some(buf)
+        Some(join(self.bundles, self.low_rec, None, 0, buf))
     }
 
     /// Change the cache capacity (bytes). Shrinking evicts LRU ready entries.
     pub fn set_capacity(&self, bytes: usize) {
         let mut c = self.cache.0.lock();
-        c.cap_slots = bytes / self.low_rec;
+        c.cap_slots = bytes / self.unit;
         let stats = self.stats.clone();
         c.make_room(0, &stats, None);
     }
@@ -773,12 +914,8 @@ impl ExpertStore {
         } else {
             c.map
                 .iter()
-                .filter_map(|(k, e)| match e {
-                    Entry::Ready { buf, .. } if Arc::strong_count(buf) == 1 => {
-                        Some(m.at(*k as usize))
-                    }
-                    _ => None,
-                })
+                .filter(|(_, e)| e.evictable())
+                .map(|(k, _)| m.at(*k as usize))
                 .fold(f32::INFINITY, f32::min)
         };
         let mut cand: Vec<(f32, usize)> = (0..m.d.len())
@@ -792,30 +929,24 @@ impl ExpertStore {
             .map(|(_, k)| (k / self.experts, k % self.experts))
             .collect()
     }
-    /// Current cache capacity in bytes (a whole number of records).
+    /// Current cache capacity in bytes (a whole number of records, or of bundles).
     pub fn capacity(&self) -> usize {
-        self.cache.0.lock().cap_slots * self.low_rec
+        self.cache.0.lock().cap_slots * self.unit
     }
-    /// Records ready in the cache.
+    /// Records with planes in the cache (complete or partial).
     pub fn resident(&self) -> usize {
         let c = self.cache.0.lock();
-        c.map
-            .values()
-            .filter(|e| matches!(e, Entry::Ready { .. }))
-            .count()
+        c.map.values().filter(|e| e.n > 0).count()
     }
     /// Records being read.
     pub fn loading(&self) -> usize {
         let c = self.cache.0.lock();
-        c.map
-            .values()
-            .filter(|e| matches!(e, Entry::Loading))
-            .count()
+        c.map.values().filter(|e| e.loading()).count()
     }
     /// Wait until no reads are in flight (used by benchmarks between phases).
     pub fn drain(&self) {
         let mut c = self.cache.0.lock();
-        while c.map.values().any(|e| matches!(e, Entry::Loading)) {
+        while c.map.values().any(|e| e.loading()) {
             self.cache.1.wait(&mut c);
         }
     }
@@ -836,8 +967,10 @@ mod tests {
         let mut cache = Cache {
             map: HashMap::from([(
                 0,
-                Entry::Ready {
-                    buf: Arc::new(AlignedBuf::new(4096)),
+                Entry {
+                    buf: Some(Arc::new(AlignedBuf::new(4096))),
+                    n: 1,
+                    to: 1,
                     last: 1,
                 },
             )]),
@@ -846,6 +979,7 @@ mod tests {
             free: vec![AlignedBuf::new(4096)],
             mass: None,
             tok: 0,
+            rec: 4096,
             protect: HashMap::new(),
         };
         assert!(cache.make_room(0, &StoreStats::default(), None));

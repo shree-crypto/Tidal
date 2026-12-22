@@ -155,7 +155,18 @@ pub fn build(dir: &Path, samples: usize) -> Result<Profile> {
             .into_par_iter()
             .map(|e| {
                 let b = &base[e * meta.base_rec..(e + 1) * meta.base_rec];
-                let w = &low[e * meta.low_rec..e * meta.low_rec + meta.low_payload];
+                let rec = &low[e * meta.low_rec..(e + 1) * meta.low_rec];
+                // error_score reads row-major planes; a bundle pack stores them bundle-major
+                let row;
+                let w = match crate::bundles::Layout::of(&meta) {
+                    Some(lay) => {
+                        let mut r = vec![0u8; meta.low_rec];
+                        lay.unbundle(rec, &mut r);
+                        row = r;
+                        &row[..meta.low_payload]
+                    }
+                    None => &rec[..meta.low_payload],
+                };
                 let seed = 0x9E37_79B9_7F4A_7C15u64 ^ ((l * cfg.experts + e) as u64);
                 error_score(cfg, b, w, samples, seed)
             })
