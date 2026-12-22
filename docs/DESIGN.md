@@ -287,6 +287,32 @@ its KV is written once to a file (in `--spill-dir`, default a per-user folder in
 reservation (`tidal bench --guard 0.25` keeps the rest back) is added to the refinement cache. On resume, the cache shrinks first (least recently used entries are
 evicted), then the KV is read back.
 
+Spill files are incremental checkpoints (`bench --spill incremental`, the default): the file stays
+after a resume, and the next pause appends only the positions added since, as one more segment
+(file layout: segments of `shared`, `start`, `count`, then K and V of every layer for those
+positions). A truncation below what the file holds, or a block moving into the prefix pool,
+makes the next pause rewrite it; `--spill full` always rewrites. An early KV restore
+(`--kv-lead`) keeps the file like a resume does; `Engine::discard` (a session `tidal serve`
+evicts) deletes it, and a spill that finds its file gone writes it whole. The engine deletes the
+files when it is dropped. On Linux each spill is written through to the device and dropped from the OS
+page cache (`fdatasync` + `POSIX_FADV_DONTNEED`), since its RAM was lent to the refinement cache;
+other systems keep or drop the pages as they like.
+
+### Charging KV by the pages it holds (`bench --kv-account used`)
+
+By default each active agent is charged a fixed reservation of `--ctx` positions, whatever its
+session holds. With `--kv-account used` an agent is charged the KV pages it actually holds plus
+the page its next token needs, and the refinement cache gets everything else. As sessions grow
+the cache shrinks a page at a time (`Engine::rebalance` after each step, evicting the least
+recently used refinements), so the RAM budget still holds. Backpressure: before an agent runs
+a step or prefills a tool result, `Engine::reserve_for` checks that its next pages fit with the
+cache emptied; if not, the agent waits (`kv_waits` in the bench report) and nothing is
+overcommitted.
+
+Builds on vLLM's PagedAttention, which allocates KV in fixed-size blocks so memory follows the
+tokens actually held. New here: the RAM a fixed reservation would leave idle goes to an
+evictable expert-weight cache, and that cache, not the KV, gives way as sessions grow.
+
 ## Kernels
 
 * Activations are quantized to int8 per 64 values (as llama.cpp does).
@@ -345,5 +371,8 @@ memory both engines approach the same limit, bytes per token divided by bandwidt
 
 vLLM is built for GPUs: PagedAttention kernels, CUDA graphs and FlashAttention do not apply on a
 CPU. Continuous batching does, and Tidal now batches concurrent agents (1.4x more total tokens/s at
-4 agents). Block-based prefix sharing also applies and is built (see KV cache above); the private
-part of each session's KV is still one growing buffer per layer, not paged.
+4 agents). Block-based prefix sharing also applies and is built (see KV cache above), and the private
+part of each session's KV is paged too: 16-token pages allocated one at a time, so a session
+holds at most one partly filled page per layer for K and V (a growing buffer could hold up to
+twice what it uses), a full page moves to the prefix pool without a copy, and truncation frees
+whole pages.
