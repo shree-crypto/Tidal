@@ -125,7 +125,9 @@ fn gpu_graph_matches_cpu() {
                 lb.extend(gpu.forward(&mut b, &[3], &opts, false));
                 let dg = max_rel_diff(&ga, &gb);
                 if dg >= 0.08 {
-                    failed.push(format!("flash {fa} {fam:?} {decode:?}: guess check differs by {dg}"));
+                    failed.push(format!(
+                        "flash {fa} {fam:?} {decode:?}: guess check differs by {dg}"
+                    ));
                 }
                 let n = toks.len() + more.len() + 1;
                 let v = la.len() / n;
