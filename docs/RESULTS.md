@@ -390,6 +390,21 @@ RSS stays under the 3.61 GB budget (the 300 MB runtime reserve covers activation
 No agent waited for a page (`kv_waits` 0); the backpressure path is covered by a unit test. The
 gain shrinks as sessions grow towards `--ctx`, where both rules charge the same.
 
+### Incremental KV spills (`--spill incremental`, now the default)
+
+Bench with `--tool-tokens 64` (after each pause the agent prefills 64 tokens of a tool result, so
+its context keeps growing), one run each; both rows write spills through to the device and drop
+them from the page cache.
+
+| Spill | KV written | Time writing | KV read back | Mean perplexity | tok/s |
+|---|---:|---:|---:|---:|---:|
+| whole KV at every pause (before) | 2,330 MB | 3.29 s | 2,330 MB | 64.9 | 11.9 |
+| only positions added since the last pause | 290 MB | 0.55 s | 2,330 MB | 65.2 | 11.4 |
+
+An earlier run before a VM reset gave the same bytes (2,330 vs 290 MB; 3.08 vs 0.51 s). Writes
+fall 88%; what is read back on resume does not change. The perplexity and speed differences are
+run-to-run noise (an identical pair of earlier runs differed by 1.0 perplexity).
+
 ### Tried and dropped
 
 The raw output of these runs was lost when the VM was replaced; the numbers come from the run
