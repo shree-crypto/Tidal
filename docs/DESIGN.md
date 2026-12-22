@@ -21,8 +21,35 @@ run refined if their low planes are in RAM. If not, a read is queued if the toke
 (`--budget-mb`) still allows it, and the expert runs on its base plane now. With lookahead (default
 on), the next layer's router is applied to the current hidden state and the predicted experts'
 reads are queued one layer early. Prefill reads every used expert's low planes and runs exact
-4-bit (`--prefill base` runs it on base planes instead). `--mode full` refines every expert and
-waits for the SSD; `--mode base` never refines.
+4-bit by default; `--prefill decode` runs it under the same rule as decode, so a Tidal prefill
+never waits: it uses the refinements already cached and queues the rest within the budget.
+`--mode full` refines every expert and waits for the SSD; `--mode base` never refines.
+
+### What came from APRO-MoE
+
+APRO-MoE (Xiong et al., arXiv 2612.16084, December 2026) published the same resident-base design.
+No APRO code was released; these are written from the paper. Measurements are in
+[RESULTS.md](RESULTS.md#apro-moe-techniques-december-22).
+
+- **Non-waiting prefill (`--prefill decode`).** Prefill follows the decode rule: cached
+  refinements are used, the rest are queued within the budget, nothing waits. On 4 agents with a
+  300 MB cache this made prefill 2.4x faster and read 53x less from the SSD, but perplexity rose
+  9.5% because the prompt's KV is built from mostly base planes. Exact prefill stays the default.
+- **Token-pair kernels (on).** With several tokens per expert (prefill, batched agents), the
+  AVX-VNNI kernel unpacks each group of 2-bit codes once and uses it for two tokens: 11–18% less
+  time per token for 2–32 tokens. `TIDAL_NO_TOKEN_REUSE=1` turns it off.
+- **Gate-mass cache (`--cache-policy mass`, off by default).** Each pass adds every routed
+  expert's gate weight to a decayed history, `D = 2^(-dt/H) D + g` (`--half-life H` tokens). The
+  cache then evicts the lowest-mass refinement instead of the least recently used, and leftover
+  budget reads the heaviest uncached experts (`--prefetch-hot`), evicting only lighter ones. On
+  OLMoE this was worse than recency: perplexity 8.74 vs 8.49 (300 MB cache, top-2). APRO's
+  strict form, which also refuses demand reads for lighter experts, read 20x less from the SSD
+  but cost 5% perplexity. Tidal refines the current token's top experts, so recent demand
+  predicts the next token better than accumulated mass at this cache size and run length.
+
+Not taken: APRO's 4-bit base with 8-bit upgrades (Tidal's planes are 2 + 2 bits; changing it
+changes every pack), CPU/GPU placement by invocation share (no GPU backend yet), and whole-set
+swaps at checkpoints with a coverage-gain threshold.
 
 ## SSD reads
 

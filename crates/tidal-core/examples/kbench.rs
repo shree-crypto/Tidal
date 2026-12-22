@@ -32,6 +32,25 @@ fn main() {
             bytes as f64 / dt / 1e9
         );
     }
+    // several tokens through one expert-sized matrix (prefill, batched decode)
+    let (er, ek) = (1024usize, 2048usize);
+    let ew: Vec<f32> = (0..er * ek).map(|_| rnd()).collect();
+    let (eb, el) = quantize_matrix_nested(&ew, er, ek);
+    for tokens in [1usize, 2, 8, 32] {
+        let xs: Vec<f32> = (0..tokens * ek).map(|_| rnd()).collect();
+        let xq = Xq::new(&xs, tokens, ek);
+        let mut o = vec![0f32; tokens * er];
+        let it = 400 / tokens;
+        let t = Instant::now();
+        for _ in 0..it {
+            matmul_nested(&eb, Some(&el), er, ek, &xq, &mut o);
+        }
+        let dt = t.elapsed().as_secs_f64() / it as f64;
+        println!(
+            "expert 1024x2048 full, {tokens} tokens: {:.1} us per token",
+            dt * 1e6 / tokens as f64
+        );
+    }
     let mut q8 = vec![0u8; q8_bytes(r, k)];
     let bpr = q8_bytes(1, k);
     for i in 0..r {

@@ -94,6 +94,7 @@ fn tiny_model_end_to_end() {
         budget_bytes: 0,
         lookahead: false,
         refine_top: 2,
+        prefetch_hot: false,
     };
     let mut s = m.new_session(KvMode::Q4);
     let before = m.store.stats.bytes_read.load(Relaxed);
@@ -235,6 +236,7 @@ fn tidal_matches_full_once_planes_are_resident() {
         refine_top: t.top_k,
         budget_bytes: 0,
         lookahead: false,
+        prefetch_hot: false,
     };
     m.stats.reset();
     let reads = m.store.stats.reads.load(Relaxed);
@@ -273,6 +275,7 @@ fn tidal_queues_refinements_within_budget() {
             refine_top: 2,
             budget_bytes: rec,
             lookahead,
+            prefetch_hot: false,
         };
         let mut s = m.new_session(KvMode::Q4);
         for &x in &toks() {
@@ -425,5 +428,77 @@ fn load_rejects_crafted_pack_metadata() {
         );
     }
     std::fs::write(out.join("tidal.json"), good).unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn tidal_prefill_uses_cached_planes_and_never_waits() {
+    let t = Tiny::new(Family::Qwen3Moe);
+    let root = temp_dir("tidal-prefill");
+    let out = packed(&root, &t, DType::Bf16);
+    let m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let toks = toks();
+    // exact prefill caches every expert the prompt uses
+    let mut a = m.new_session(KvMode::F32);
+    let want = m.forward(&mut a, &toks, &full(), true);
+    m.store.drain();
+    let opts = RunOpts {
+        decode: Precision::Tidal,
+        prefill_full: false,
+        refine_top: t.top_k,
+        budget_bytes: 0,
+        lookahead: false,
+        prefetch_hot: false,
+    };
+    // with every plane resident, a Tidal prefill matches exact 4-bit without a blocking fetch
+    let blocking = m.store.stats.blocking_fetches.load(Relaxed);
+    let mut b = m.new_session(KvMode::F32);
+    let got = m.forward(&mut b, &toks, &opts, true);
+    assert!(close(&want, &got, 1e-5), "cached Tidal prefill != exact");
+    // from a cold cache it runs on base planes, queues reads within budget, and still never waits
+    m.store.clear();
+    let opts = RunOpts {
+        budget_bytes: m.store.low_rec,
+        ..opts
+    };
+    let mut c = m.new_session(KvMode::F32);
+    let cold = m.forward(&mut c, &toks, &opts, true);
+    assert!(cold.iter().all(|x| x.is_finite()));
+    assert_eq!(m.store.stats.blocking_fetches.load(Relaxed), blocking);
+    m.store.drain();
+    assert!(
+        m.store.resident() >= 1,
+        "the budget should have queued a read"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn hot_experts_are_prefetched_with_leftover_budget() {
+    let t = Tiny::new(Family::Qwen3Moe);
+    let root = temp_dir("tidal-hot");
+    let out = packed(&root, &t, DType::Bf16);
+    let m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    m.store.track_mass(64.0);
+    let rec = m.store.low_rec;
+    let opts = RunOpts {
+        decode: Precision::Tidal,
+        prefill_full: false,
+        refine_top: 1,
+        budget_bytes: 4 * rec,
+        lookahead: false,
+        prefetch_hot: true,
+    };
+    let mut s = m.new_session(KvMode::Q4);
+    for &x in &toks() {
+        m.forward(&mut s, &[x], &opts, false);
+    }
+    m.store.drain();
+    let hot = m.stats.hot_issued.load(Relaxed);
+    assert!(hot > 0, "no hot-expert reads with spare budget");
+    assert!(
+        m.stats.issued.load(Relaxed) <= 4 * toks().len() as u64,
+        "reads exceeded the per-token budget"
+    );
     std::fs::remove_dir_all(&root).ok();
 }

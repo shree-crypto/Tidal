@@ -148,6 +148,36 @@ An earlier run of this test gave llama.cpp Q4_K_M 22.8 tok/s because the GGUF's 
 cached and charged to the parent cgroup; those numbers are discarded (they are the `cg-` lines in
 [ab2.txt](results/ab2.txt)).
 
+## APRO-MoE techniques (December 22)
+
+From APRO-MoE (arXiv 2612.16084), implemented from the paper. OLMoE-1B-7B, `olmoe-q4k-s` pack,
+4 threads, same VM. Perplexity on the round-3 text (1,280 scored tokens), Tidal mode.
+Raw files: `docs/results/apro_v1.jsonl`, `apro_v2.jsonl`, `apro_token_reuse.txt`.
+
+| Cache policy, cache, refined | Perplexity | Decode SSD MB/token |
+|---|---:|---:|
+| recency (LRU, default), 300 MB, top-2 | **8.49** | 22.0 |
+| gate mass, 300 MB, top-2 | 8.74 | 22.7 |
+| gate mass + hot-set reads, 300 MB, top-2 | 8.81 | 23.4 |
+| APRO strict admission, 300 MB, top-2 | 8.94 | 1.1 |
+| recency, 500 MB, top-2 | **8.36** | 18.1 |
+| gate mass + hot-set reads, 500 MB, top-2 | 8.59 | 21.8 |
+| recency, 500 MB, top-4 | **7.84** | 38.7 |
+| gate mass + hot-set reads, 500 MB, top-4 | 8.10 | 46.7 |
+
+Half-lives of 128 to 4,096 tokens gave 8.76 to 9.02; none beat recency.
+
+Non-waiting prefill (`--prefill decode`), 4 agents, 101 prompt tokens, 300 MB cache, page cache
+dropped before each run (2 runs each):
+
+| Prefill | Prefill time | Prefill SSD MB | Perplexity (300 MB, top-2) |
+|---|---:|---:|---:|
+| exact, waits (default) | 4.8 s | 5,002 | 8.49 |
+| non-waiting | 2.0 s | 94 | 9.29 |
+
+Token-pair kernel, one 1024x2048 expert matrix, exact 4-bit, single thread, medians of 6
+alternating runs: 1.11x faster per token at 2 and 8 tokens, 1.18x at 32. One token is unchanged.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
