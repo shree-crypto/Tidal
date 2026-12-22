@@ -417,7 +417,6 @@ impl KvCache {
     /// `start` and `count` (u64: private positions start..start+count), then K of every layer
     /// and V of every layer for those positions.
     pub fn spill(&mut self, path: &Path, incremental: bool) -> Result<usize> {
-        let tb = self.tok_bytes();
         let private = self.len - self.shared_len();
         let mut from = if incremental && self.saved > 0 && self.saved <= private {
             self.saved
@@ -438,6 +437,31 @@ impl KvCache {
         .with_context(|| format!("write KV snapshot {}", path.display()))?;
         // until this write is known to be whole, the next spill rewrites the file
         self.saved = 0;
+        let (n, file) = self.write_segment(file, from)?;
+        drop_from_page_cache(&file)?;
+        self.saved = private;
+        for s in self.k.iter_mut().chain(self.v.iter_mut()) {
+            *s = Pages::default();
+        }
+        Ok(n)
+    }
+
+    /// Write the private part of the cache to a file in [`KvCache::spill`]'s layout (one
+    /// segment), keeping it in RAM, and sync it to disk (a checkpoint that must survive a crash).
+    /// Returns the bytes written.
+    pub fn snapshot(&self, path: &Path) -> Result<usize> {
+        let file = open_snapshot(path, Open::Create)
+            .with_context(|| format!("create KV snapshot {}", path.display()))?;
+        let (n, file) = self.write_segment(file, 0)?;
+        file.sync_all()
+            .with_context(|| format!("sync KV snapshot {}", path.display()))?;
+        Ok(n)
+    }
+
+    /// Write one segment holding private positions `from..` to `file`.
+    fn write_segment(&self, file: std::fs::File, from: usize) -> Result<(usize, std::fs::File)> {
+        let tb = self.tok_bytes();
+        let private = self.len - self.shared_len();
         let mut f = std::io::BufWriter::new(file);
         for x in [self.shared_len(), from, private - from] {
             f.write_all(&(x as u64).to_le_bytes())?;
@@ -449,17 +473,12 @@ impl KvCache {
             }
             n += (private - from) * tb;
         }
-        let file = f.into_inner().map_err(|e| e.into_error())?;
-        drop_from_page_cache(&file)?;
-        self.saved = private;
-        for s in self.k.iter_mut().chain(self.v.iter_mut()) {
-            *s = Pages::default();
-        }
-        Ok(n)
+        Ok((n, f.into_inner().map_err(|e| e.into_error())?))
     }
 
-    /// Read back a snapshot written by [`KvCache::spill`] into this cache's private part.
-    /// Returns the bytes of K and V restored. The file stays valid for an incremental spill.
+    /// Read back a snapshot written by [`KvCache::spill`] or [`KvCache::snapshot`] into this
+    /// cache's private part. Returns the bytes of K and V restored. The file stays valid for an
+    /// incremental spill.
     pub fn restore(&mut self, path: &Path) -> Result<usize> {
         let file = open_snapshot(path, Open::Read)
             .with_context(|| format!("open KV snapshot {}", path.display()))?;
