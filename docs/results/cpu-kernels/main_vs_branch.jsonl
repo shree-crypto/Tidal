@@ -1,0 +1,12 @@
+{"round":1,"bin":"main","out":"prefill 20 tok in 1.01s (19.8 tok/s); decode 128 tok in 7.80s (16.42 tok/s); top-2 refined 100.0%; SSD 2.7 MB/token in decode"}
+{"round":1,"bin":"branch","out":"prefill 20 tok in 1.09s (18.3 tok/s); decode 128 tok in 7.79s (16.44 tok/s); top-2 refined 100.0%; SSD 2.2 MB/token in decode"}
+{"round":2,"bin":"main","out":"prefill 20 tok in 1.10s (18.2 tok/s); decode 128 tok in 7.64s (16.75 tok/s); top-2 refined 100.0%; SSD 2.4 MB/token in decode"}
+{"round":2,"bin":"branch","out":"prefill 20 tok in 1.06s (18.9 tok/s); decode 128 tok in 7.59s (16.87 tok/s); top-2 refined 100.0%; SSD 2.5 MB/token in decode"}
+{"round":3,"bin":"main","out":"prefill 20 tok in 1.12s (17.9 tok/s); decode 128 tok in 8.14s (15.73 tok/s); top-2 refined 100.0%; SSD 2.5 MB/token in decode"}
+{"round":3,"bin":"branch","out":"prefill 20 tok in 1.08s (18.6 tok/s); decode 128 tok in 7.62s (16.80 tok/s); top-2 refined 100.0%; SSD 2.6 MB/token in decode"}
+{"round":4,"bin":"main","out":"prefill 20 tok in 1.15s (17.4 tok/s); decode 128 tok in 8.15s (15.70 tok/s); top-2 refined 100.0%; SSD 2.6 MB/token in decode"}
+{"round":4,"bin":"branch","out":"prefill 20 tok in 1.11s (18.1 tok/s); decode 128 tok in 7.77s (16.46 tok/s); top-2 refined 100.0%; SSD 2.7 MB/token in decode"}
+{"round":5,"bin":"main","out":"prefill 20 tok in 1.12s (17.9 tok/s); decode 128 tok in 8.24s (15.54 tok/s); top-2 refined 100.0%; SSD 2.6 MB/token in decode"}
+{"round":5,"bin":"branch","out":"prefill 20 tok in 1.13s (17.6 tok/s); decode 128 tok in 7.69s (16.64 tok/s); top-2 refined 100.0%; SSD 2.7 MB/token in decode"}
+{"round":6,"bin":"main","out":"prefill 20 tok in 1.10s (18.2 tok/s); decode 128 tok in 8.27s (15.49 tok/s); top-2 refined 100.0%; SSD 2.6 MB/token in decode"}
+{"round":6,"bin":"branch","out":"prefill 20 tok in 1.10s (18.1 tok/s); decode 128 tok in 7.87s (16.26 tok/s); top-2 refined 100.0%; SSD 2.6 MB/token in decode"}

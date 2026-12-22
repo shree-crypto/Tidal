@@ -448,6 +448,25 @@ Four requests together give about twice one request's throughput. Their first to
 0.5 s because the four prefills run one after another before batched decoding starts. Resuming the
 parked session reads its KV back from SSD and prefills only the 49 new tokens; the reply is the
 same as the cold run's in both runs.
+## CPU kernel options (December 22)
+
+Same VM, OLMoE with Q8 dense weights, every refinement in RAM, 4 threads
+([raw](results/cpu-kernels/)). The four kernel items open in [DESIGN.md](DESIGN.md#why-llamacpp-is-still-faster-when-everything-fits-in-ram):
+
+| Item | Result | Kept |
+|---|---|---|
+| One q/k/v activation quantisation, one parallel region for the three matrices | +3.5% decode at 1 agent exact 4-bit, +1% base only, 0% at 4 agents (in-process A/B, 20 blocks) | yes |
+| Fewer dispatches: no parallel region for a single-token RMSNorm, no tile buffer or transpose for single-token dense matmuls | together with the row above: main 15.7, this branch 16.6 decode tok/s (+5%, medians of six alternating runs; the branch was faster in five of six pairs) | yes |
+| Row-level expert parallelism (llama.cpp's `mul_mat_id` split) | -1% to -3% at top-8, 1 and 4 agents; -2% at top-2 (pack edited to top-2); no gain in a 128-token prefill | no, branch `row-split-experiment` |
+| Reusable scratch buffers | not built: glibc's dynamic mmap threshold already serves the large per-token buffers (logits, the head matmul) from the heap after the first token | no |
+
+Why the gains are small: a decode step here is limited by memory bandwidth, not by thread
+balance or dispatch. A temporary timer (not committed) split one exact 4-bit decode step (about
+62 ms) into experts 32–36 ms, q/k/v 12 ms, o 4.4 ms, attention 4–5 ms and the head 4.8 ms. Each
+part moves its weights at about 13–16 GB/s: for example q, k and v are 3 x 4 MB of Q8 per layer,
+192 MB per token, in 12 ms. Splitting rows over threads cannot help a bandwidth-bound step, and
+with top-2 the experts are only a few ms of it. Fewer bytes per token help: Q4_K dense weights
+(0.28 GB instead of 0.50 GB, [round 3](#round-3-december-21-llamacpp-kernels-prefix-caching-searched-scales)) are the bigger lever.
 
 ## Not measured yet
 

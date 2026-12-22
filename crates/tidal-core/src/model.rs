@@ -294,6 +294,16 @@ fn rmsnorm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
+/// RMSNorm of each `dim`-long row; in parallel only for several rows, since a parallel region
+/// costs more than normalising one row.
+fn norm_rows(x: &mut [f32], dim: usize, w: &[f32], eps: f32) {
+    if x.len() > dim {
+        x.par_chunks_mut(dim).for_each(|r| rmsnorm(r, w, eps));
+    } else {
+        rmsnorm(x, w, eps);
+    }
+}
+
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -478,6 +488,25 @@ impl Model {
         }
         quant::matmul_dense(&d, rows, cols, x, n, &mut out);
         out
+    }
+
+    /// Several matrices applied to the same input (attention's q, k and v): one activation
+    /// quantisation and one parallel region on the CPU. With a dense offload each runs alone.
+    fn linear_multi(&self, names: &[&str], x: &[f32], n: usize) -> Vec<Vec<f32>> {
+        if self.offload.is_some() {
+            return names.iter().map(|nm| self.linear(nm, x, n)).collect();
+        }
+        let mats: Vec<(Dense<'_>, usize, usize)> = names.iter().map(|nm| self.mat(nm)).collect();
+        let cols = mats[0].2;
+        assert!(
+            mats.iter().all(|m| m.2 == cols),
+            "matrices take inputs of different lengths"
+        );
+        let mut outs: Vec<Vec<f32>> = mats.iter().map(|m| vec![0f32; n * m.1]).collect();
+        let ws: Vec<(Dense<'_>, usize)> = mats.into_iter().map(|(d, r, _)| (d, r)).collect();
+        let mut refs: Vec<&mut [f32]> = outs.iter_mut().map(|o| o.as_mut_slice()).collect();
+        quant::matmul_dense_multi(&ws, cols, x, n, &mut refs);
+        outs
     }
 
     /// Names of the dense weight matrices used in matmuls (not the embedding table).
@@ -1039,11 +1068,24 @@ impl Model {
         for l in 0..cfg.layers {
             let mut x = hs.clone();
             let an = self.vecf(&format!("l{l}.attn_norm"));
-            x.par_chunks_mut(hdim)
-                .for_each(|r| rmsnorm(r, an, cfg.rms_eps));
-            let mut q = self.linear(&format!("l{l}.q_proj"), &x, n);
-            let mut k = self.linear(&format!("l{l}.k_proj"), &x, n);
-            let v = self.linear(&format!("l{l}.v_proj"), &x, n);
+            norm_rows(&mut x, hdim, an, cfg.rms_eps);
+            let (qn, kn, vn) = (
+                format!("l{l}.q_proj"),
+                format!("l{l}.k_proj"),
+                format!("l{l}.v_proj"),
+            );
+            let mut qkv = if quant::fused_qkv() {
+                self.linear_multi(&[&qn, &kn, &vn], &x, n)
+            } else {
+                vec![
+                    self.linear(&qn, &x, n),
+                    self.linear(&kn, &x, n),
+                    self.linear(&vn, &x, n),
+                ]
+            };
+            let v = qkv.pop().unwrap();
+            let mut k = qkv.pop().unwrap();
+            let mut q = qkv.pop().unwrap();
             match cfg.qk_norm {
                 QkNorm::None => {}
                 QkNorm::Full => {
@@ -1086,8 +1128,7 @@ impl Model {
             }
             let mut x = hs.clone();
             let fnorm = self.vecf(&format!("l{l}.ffn_norm"));
-            x.par_chunks_mut(hdim)
-                .for_each(|r| rmsnorm(r, fnorm, cfg.rms_eps));
+            norm_rows(&mut x, hdim, fnorm, cfg.rms_eps);
             let y = self.moe(l, &x, n, decode, opts, &mut pc);
             for i in 0..n * hdim {
                 hs[i] += y[i];
