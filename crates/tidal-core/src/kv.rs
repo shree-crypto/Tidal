@@ -114,6 +114,9 @@ pub struct KvCache {
     /// private K/V per layer for positions shared_len()..len, in pages of [`BLOCK`] tokens
     k: Vec<Pages>,
     v: Vec<Pages>,
+    /// private positions already in this session's snapshot file, so the next
+    /// [`KvCache::spill`] can append only what was added since (0: rewrite the file)
+    saved: usize,
 }
 
 /// One layer's private K (or V), stored in pages of [`BLOCK`] tokens allocated one at a time,
@@ -159,10 +162,6 @@ impl Pages {
     /// Bytes allocated (full pages, including the unused end of the last one).
     fn capacity(&self) -> usize {
         self.pages.iter().map(|p| p.capacity()).sum()
-    }
-    /// The bytes in use, page by page.
-    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
-        self.pages.iter().map(|p| p.as_slice())
     }
     /// Pages holding a copy of `b` (a whole number of tokens).
     fn from_bytes(b: &[u8], tb: usize) -> Self {
@@ -519,6 +518,7 @@ impl KvCache {
             shared_hashes: Vec::new(),
             k: vec![Pages::default(); layers],
             v: vec![Pages::default(); layers],
+            saved: 0,
         }
     }
 
@@ -578,6 +578,10 @@ impl KvCache {
     pub fn truncate(&mut self, n: usize) {
         let (kb, vb) = self.tok_bytes();
         let sl = self.shared_len();
+        if n < sl + self.saved {
+            // the snapshot holds positions past the new end: the next spill rewrites it
+            self.saved = 0;
+        }
         if n < sl {
             // copy the kept part of the first dropped shared block into private storage
             let keep = n / BLOCK;
@@ -819,109 +823,158 @@ impl KvCache {
         }
     }
 
-    /// Write the private part of the cache to a file (write-once snapshot) and free its memory.
-    /// Shared prefix blocks stay in RAM: other sessions use them too.
-    /// Returns the bytes written. File layout: len (u64), then per layer K and per layer V,
-    /// each as a byte count (u64) followed by the bytes.
-    pub fn spill(&mut self, path: &Path) -> Result<usize> {
-        let n = self.write_snapshot(path, false)?;
+    /// Write the private part of the cache to a snapshot file and free its memory. Shared prefix
+    /// blocks stay in RAM: other sessions use them too. With `incremental`, if this cache was
+    /// spilled to (or restored from) `path` before and has only grown since, only the positions
+    /// added since are appended (an incremental checkpoint); otherwise the file is rewritten.
+    /// Returns the bytes of K and V written.
+    ///
+    /// File layout: one or more segments, each `shared` (u64: shared positions when written),
+    /// `start` and `count` (u64: private positions start..start+count), then K of every layer
+    /// and V of every layer for those positions.
+    pub fn spill(&mut self, path: &Path, incremental: bool) -> Result<usize> {
+        let private = self.len - self.shared_len();
+        let mut from = if incremental && self.saved > 0 && self.saved <= private {
+            self.saved
+        } else {
+            0
+        };
+        let file = match from {
+            0 => open_snapshot(path, Open::Create),
+            _ => match open_snapshot(path, Open::Append) {
+                // the file was deleted since (for example by a discard): write it whole
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    from = 0;
+                    open_snapshot(path, Open::Create)
+                }
+                r => r,
+            },
+        }
+        .with_context(|| format!("write KV snapshot {}", path.display()))?;
+        // until this write is known to be whole, the next spill rewrites the file
+        self.saved = 0;
+        let (n, file) = self.write_segment(file, from)?;
+        drop_from_page_cache(&file)?;
+        self.saved = private;
         for s in self.k.iter_mut().chain(self.v.iter_mut()) {
             *s = Pages::default();
         }
         Ok(n)
     }
 
-    /// Write the private part of the cache to a file in [`KvCache::spill`]'s layout, keeping it
-    /// in RAM (a checkpoint). Returns the bytes written.
+    /// Write the private part of the cache to a file in [`KvCache::spill`]'s layout (one
+    /// segment), keeping it in RAM, and sync it to disk (a checkpoint that must survive a crash).
+    /// Returns the bytes written.
     pub fn snapshot(&self, path: &Path) -> Result<usize> {
-        self.write_snapshot(path, true)
-    }
-
-    /// `durable`: sync the file to disk before returning (checkpoints must survive a crash; a
-    /// spill only has to outlive the pause).
-    fn write_snapshot(&self, path: &Path, durable: bool) -> Result<usize> {
-        let mut f = std::io::BufWriter::new(
-            open_snapshot(path, true)
-                .with_context(|| format!("create KV snapshot {}", path.display()))?,
-        );
-        let mut n = 0;
-        f.write_all(&(self.len as u64).to_le_bytes())?;
-        for s in self.k.iter().chain(self.v.iter()) {
-            f.write_all(&(s.len as u64).to_le_bytes())?;
-            for c in s.chunks() {
-                f.write_all(c)?;
-            }
-            n += s.len;
-        }
-        let f = f.into_inner().map_err(|e| e.into_error())?;
-        if durable {
-            f.sync_all()
-                .with_context(|| format!("sync KV snapshot {}", path.display()))?;
-        }
+        let file = open_snapshot(path, Open::Create)
+            .with_context(|| format!("create KV snapshot {}", path.display()))?;
+        let (n, file) = self.write_segment(file, 0)?;
+        file.sync_all()
+            .with_context(|| format!("sync KV snapshot {}", path.display()))?;
         Ok(n)
     }
 
-    /// Read back a snapshot written by [`KvCache::spill`] or [`KvCache::snapshot`]. Returns the bytes restored.
-    pub fn restore(&mut self, path: &Path) -> Result<usize> {
-        let file = open_snapshot(path, false)
-            .with_context(|| format!("open KV snapshot {}", path.display()))?;
-        let file_len = file.metadata()?.len();
-        let mut f = std::io::BufReader::new(file);
-        let mut b8 = [0u8; 8];
-        f.read_exact(&mut b8)?;
-        let len = u64::from_le_bytes(b8) as usize;
-        anyhow::ensure!(
-            len >= self.shared_len(),
-            "KV snapshot {} holds {len} positions, fewer than the {} shared ones",
-            path.display(),
-            self.shared_len()
-        );
-        // every per-layer K and V record holds the private positions exactly; check the sizes
-        // against the file before allocating, so a damaged or swapped file can't ask for more
+    /// Write one segment holding private positions `from..` to `file`.
+    fn write_segment(&self, file: std::fs::File, from: usize) -> Result<(usize, std::fs::File)> {
         let (kb, vb) = self.tok_bytes();
-        let priv_len = len - self.shared_len();
-        let want = (priv_len as u128)
-            .checked_mul((kb + vb) as u128)
-            .and_then(|b| (b + 16).checked_mul(self.layers as u128));
-        anyhow::ensure!(
-            want.is_some_and(|w| w + 8 == file_len as u128),
-            "KV snapshot {} does not match this cache",
-            path.display()
-        );
-        let mut n = 0;
-        let mut kv = Vec::with_capacity(2 * self.layers);
-        for i in 0..2 * self.layers {
-            let tb = if i < self.layers { kb } else { vb };
-            f.read_exact(&mut b8)?;
-            let l = u64::from_le_bytes(b8) as usize;
-            anyhow::ensure!(
-                l == priv_len * tb,
-                "KV snapshot {} does not match this cache",
-                path.display()
-            );
-            let mut v = vec![0u8; l];
-            f.read_exact(&mut v)?;
-            n += l;
-            kv.push(Pages::from_bytes(&v, tb));
+        let private = self.len - self.shared_len();
+        let mut f = std::io::BufWriter::new(file);
+        for x in [self.shared_len(), from, private - from] {
+            f.write_all(&(x as u64).to_le_bytes())?;
         }
-        let v = kv.split_off(self.layers);
-        self.k = kv;
+        let mut n = 0;
+        let k = self.k.iter().map(|s| (s, kb));
+        for (s, tb) in k.chain(self.v.iter().map(|s| (s, vb))) {
+            for t in from..private {
+                f.write_all(s.at(t, tb))?;
+            }
+            n += (private - from) * tb;
+        }
+        Ok((n, f.into_inner().map_err(|e| e.into_error())?))
+    }
+
+    /// Read back a snapshot written by [`KvCache::spill`] or [`KvCache::snapshot`] into this
+    /// cache's private part. Returns the bytes of K and V restored. The file stays valid for an
+    /// incremental spill.
+    pub fn restore(&mut self, path: &Path) -> Result<usize> {
+        let file = open_snapshot(path, Open::Read)
+            .with_context(|| format!("open KV snapshot {}", path.display()))?;
+        let mut left = file.metadata()?.len() as u128;
+        let mut f = std::io::BufReader::new(file);
+        let ((kb, vb), sl) = (self.tok_bytes(), self.shared_len());
+        let bad = || anyhow::anyhow!("KV snapshot {} does not match this cache", path.display());
+        let mut k = vec![Pages::default(); self.layers];
+        let mut v = vec![Pages::default(); self.layers];
+        let (mut private, mut n, mut segments) = (0usize, 0usize, 0usize);
+        let mut b8 = [0u8; 8];
+        while left > 0 || segments == 0 {
+            let mut h = [0usize; 3];
+            for x in h.iter_mut() {
+                f.read_exact(&mut b8)?;
+                *x = u64::from_le_bytes(b8) as usize;
+            }
+            left = left.checked_sub(24).ok_or_else(bad)?;
+            let [shared, start, count] = h;
+            // check every size against the file before allocating, so a damaged or swapped file
+            // can't ask for more memory than it holds
+            let seg = (count as u128) * ((kb + vb) as u128) * self.layers as u128;
+            anyhow::ensure!(shared == sl && start == private && seg <= left, bad());
+            left -= seg;
+            let ks = k.iter_mut().map(|p| (p, kb));
+            for (p, tb) in ks.chain(v.iter_mut().map(|p| (p, vb))) {
+                for _ in 0..count {
+                    f.read_exact(p.push(tb))?;
+                }
+            }
+            private += count;
+            n += seg as usize;
+            segments += 1;
+        }
+        self.k = k;
         self.v = v;
-        self.len = len;
+        self.len = sl + private;
+        self.saved = private;
         Ok(n)
     }
+}
+
+/// Write a snapshot through to the device and drop it from the OS page cache: its RAM was lent
+/// to the refinement cache, so the page cache must not keep a second copy, and a restore then
+/// measures a real device read. Linux only (fdatasync + POSIX_FADV_DONTNEED); elsewhere the OS
+/// keeps or evicts the pages as it likes.
+fn drop_from_page_cache(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        f.sync_data()?;
+        // SAFETY: a valid open file descriptor; the call only gives advice and cannot fail
+        // unsafely.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = f;
+    Ok(())
+}
+
+/// How [`open_snapshot`] opens a file.
+#[derive(Clone, Copy)]
+enum Open {
+    Create,
+    Append,
+    Read,
 }
 
 /// Open a KV snapshot for writing (created or truncated) or reading. On Unix the file is
 /// private (0600) and a symlink at `path` is refused, so a planted link in a shared spill
 /// directory can't redirect the write or the read.
-fn open_snapshot(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+fn open_snapshot(path: &Path, how: Open) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
-    if write {
-        o.write(true).create(true).truncate(true);
-    } else {
-        o.read(true);
-    }
+    match how {
+        Open::Create => o.write(true).create(true).truncate(true),
+        // an incremental spill extends the file it wrote before; it is never created here
+        Open::Append => o.append(true),
+        Open::Read => o.read(true),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1072,6 +1125,8 @@ impl PrefixPool {
             };
             kv.shared.push(blk);
             kv.shared_hashes.push(h);
+            // the private part now starts later: a snapshot of it no longer lines up
+            kv.saved = 0;
         }
         self.evict();
     }
@@ -1126,7 +1181,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("tidal-kv-{}", std::process::id()));
         b.len = n;
-        b.spill(&dir).unwrap();
+        b.spill(&dir, false).unwrap();
         b.restore(&dir).unwrap();
         let mut oc = vec![0f32; heads * hd];
         b.attend(0, &q, heads, n, &mut oc);
@@ -1425,7 +1480,7 @@ mod tests {
             let want = attend_all(&c, 21);
             let path = std::env::temp_dir()
                 .join(format!("tidal-kv-spill-{}-{mode:?}", std::process::id()));
-            let n = c.spill(&path).unwrap();
+            let n = c.spill(&path, false).unwrap();
             assert_eq!(n, 21 * c.bytes_per_token());
             assert_eq!(c.bytes(), 0, "{mode:?}: spill frees the private KV");
             c.len = 0;
@@ -1434,6 +1489,59 @@ mod tests {
             assert_eq!(attend_all(&c, 21), want, "{mode:?}");
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    #[test]
+    fn incremental_spill_appends_only_new_positions() {
+        let full = cache_with(KvMode::F32, 2, 30, 5);
+        let mut c = cache_with(KvMode::F32, 2, 30, 5);
+        c.truncate(21);
+        let bpt = c.bytes_per_token();
+        let path = std::env::temp_dir().join(format!("tidal-kv-incr-{}", std::process::id()));
+        assert_eq!(
+            c.spill(&path, true).unwrap(),
+            21 * bpt,
+            "first spill writes everything"
+        );
+        c.len = 0;
+        c.restore(&path).unwrap();
+        // grow by 9 positions copied from `full`
+        let (tb, _) = c.tok_bytes();
+        let f32s = |b: &[u8]| -> Vec<f32> {
+            b.chunks_exact(4)
+                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+                .collect()
+        };
+        for t in 21..30 {
+            for l in 0..2 {
+                let (k, v) = (f32s(full.k_at(l, t, tb)), f32s(full.v_at(l, t, tb)));
+                c.push(l, &k, &v);
+            }
+            c.len += 1;
+        }
+        assert_eq!(
+            c.spill(&path, true).unwrap(),
+            9 * bpt,
+            "second spill appends 9"
+        );
+        c.len = 0;
+        assert_eq!(c.restore(&path).unwrap(), 30 * bpt);
+        assert_eq!(c.len, 30);
+        assert_eq!(attend_all(&c, 30), attend_all(&full, 30));
+        // truncating below what the file holds forces a full rewrite
+        c.truncate(10);
+        assert_eq!(c.spill(&path, true).unwrap(), 10 * bpt);
+        c.len = 0;
+        c.restore(&path).unwrap();
+        assert_eq!(c.len, 10);
+        // a full (non-incremental) spill always rewrites
+        assert_eq!(c.spill(&path, false).unwrap(), 10 * bpt);
+        // a file deleted since (a discard) is rewritten whole, not appended to
+        c.len = 0;
+        c.restore(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(c.spill(&path, true).unwrap(), 10 * bpt);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -1503,7 +1611,7 @@ mod tests {
     fn restore_rejects_snapshots_that_do_not_fit() {
         let mut c = cache_with(KvMode::Q4, 2, 21, 5);
         let path = std::env::temp_dir().join(format!("tidal-kv-bad-{}", std::process::id()));
-        c.spill(&path).unwrap();
+        c.spill(&path, false).unwrap();
         let good = std::fs::read(&path).unwrap();
         // a huge first record length must not be allocated
         let mut huge = good.clone();
@@ -1533,7 +1641,7 @@ mod tests {
         let link = dir.join("agent0.kv");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
         let mut c = cache_with(KvMode::Q4, 2, 3, 1);
-        assert!(c.spill(&link).is_err());
+        assert!(c.spill(&link, false).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         std::fs::remove_dir_all(&dir).ok();
     }

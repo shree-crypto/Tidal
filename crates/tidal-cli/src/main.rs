@@ -12,6 +12,7 @@
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
 //!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
+//!                [--spill incremental|full]  (incremental: a pause writes only the KV added since the last one)
 //!                [--kv-account reserve|used]  (used: charge each agent its KV pages, not --ctx; the cache
 //!                                             gets the rest and shrinks as sessions grow)
 //!                [--priority on] [--fg-share 0.75]  (agent 0 is waited on and gets that share of the budget)
@@ -884,6 +885,11 @@ fn cmd_bench(a: &Args) -> Result<()> {
         a.n("guard", 0.25f64)?,
         spill,
     )?;
+    eng.incremental_spill = match a.s("spill", "incremental").as_str() {
+        "incremental" => true,
+        "full" => false,
+        o => bail!("--spill {o}: use incremental or full"),
+    };
     eng.kv_used = match a.s("kv-account", "reserve").as_str() {
         "reserve" => false,
         "used" => true,
