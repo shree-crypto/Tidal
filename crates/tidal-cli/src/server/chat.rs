@@ -16,6 +16,8 @@ use serde_json::{json, Map, Value};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use tokenizers::Tokenizer;
 
 /// Markers that start a tool call in the model's output.
 const TOOL_MARKERS: [&str; 2] = ["<tool_call>", "[TOOL_CALLS]"];
@@ -102,19 +104,20 @@ impl Template {
         Ok(Self { env, bos, eos })
     }
 
-    /// Render the prompt for `messages`, ending with the assistant's turn.
+    /// Render the prompt for `messages`; `reply` ends it with the start of the assistant's turn.
     pub fn render(
         &self,
-        messages: &Value,
+        messages: &[Value],
         tools: Option<&Value>,
         extra: &Map<String, Value>,
+        reply: bool,
     ) -> Result<String, String> {
         let mut ctx = Map::new();
-        ctx.insert("messages".into(), messages.clone());
+        ctx.insert("messages".into(), messages.into());
         if let Some(t) = tools {
             ctx.insert("tools".into(), t.clone());
         }
-        ctx.insert("add_generation_prompt".into(), true.into());
+        ctx.insert("add_generation_prompt".into(), reply.into());
         ctx.insert("bos_token".into(), self.bos.clone().into());
         ctx.insert("eos_token".into(), self.eos.clone().into());
         for (k, v) in extra {
@@ -225,7 +228,7 @@ fn strftime_now(fmt: &str) -> String {
 
 /// OpenAI messages as chat templates expect them: text parts joined into one string, and tool
 /// call arguments given as JSON strings parsed into objects (as vLLM does).
-fn prepare_messages(m: &Value) -> Result<Value, String> {
+fn prepare_messages(m: &Value) -> Result<Vec<Value>, String> {
     let arr = m
         .as_array()
         .filter(|a| !a.is_empty())
@@ -260,7 +263,126 @@ fn prepare_messages(m: &Value) -> Result<Value, String> {
         }
         out.push(Value::Object(o));
     }
-    Ok(Value::Array(out))
+    Ok(out)
+}
+
+/// Which messages a conversation keeps in a context of `budget` tokens: everything up to the
+/// first user message, and everything from the returned index on (that same point if nothing is
+/// dropped). `tokens` holds each message's size.
+///
+/// The conversation is replayed from its start: whenever it outgrows `budget`, the oldest turns
+/// go until `to * budget` is left, and that cut stays until the budget is full again. So the
+/// prompt's beginning changes once per many turns, not on every turn. This is the trimming rule of
+/// ESPA's Log-Structured Context (arXiv 2612.29160, section 3.3). Added here: the cut depends only
+/// on the messages, not on server state, and it is made after an assistant message once a tenth
+/// of the budget or less is free. So the server knows the next prompt's beginning as soon as its
+/// reply ends, and can run it while the client's tool does (see [`Convo::after`]).
+///
+/// Cuts fall before assistant messages, so a tool result never loses its call and user and
+/// assistant turns still alternate.
+fn trim(msgs: &[Value], tokens: &[usize], budget: usize, to: f64) -> (usize, usize) {
+    let assistant = |i: usize| msgs[i]["role"] == "assistant";
+    let first = msgs.iter().position(|m| m["role"] == "user");
+    let head = first.map_or(msgs.len(), |i| i + 1);
+    let mut start = head;
+    let mut total: usize = tokens[..head].iter().sum();
+    for i in head..msgs.len() {
+        total += tokens[i];
+        let room = if assistant(i) {
+            budget / 10 * 9
+        } else {
+            budget
+        };
+        while total > room {
+            let (mut left, mut cut) = (total, start);
+            for c in start + 1..=i {
+                left -= tokens[c - 1];
+                if assistant(c) {
+                    cut = c;
+                    if left as f64 <= to * budget as f64 {
+                        break;
+                    }
+                }
+            }
+            if cut == start {
+                break; // nothing left to drop
+            }
+            total -= tokens[start..cut].iter().sum::<usize>();
+            start = cut;
+        }
+    }
+    (head, start)
+}
+
+/// A conversation and what turns it into a prompt.
+struct Convo {
+    tk: Arc<Tokenizer>,
+    tpl: Arc<Template>,
+    /// all messages of the request, as the template takes them
+    msgs: Vec<Value>,
+    tools: Option<Value>,
+    extra: Map<String, Value>,
+    /// tokens a conversation may fill, and the share a trimmed one keeps (0: never trim)
+    budget: usize,
+    trim_to: f64,
+}
+
+impl Convo {
+    fn ids(&self, text: &str) -> Result<Vec<u32>, String> {
+        let e = self.tk.encode(text, false);
+        Ok(e.map_err(|e| format!("tokenizer: {e}"))?.get_ids().to_vec())
+    }
+
+    /// The prompt's tokens and how many messages were dropped to fit it. `reply`: end with the
+    /// start of the assistant's turn.
+    fn prompt(&self, reply: bool) -> Result<(Vec<u32>, usize), String> {
+        let (mut head, mut start) = (0, 0);
+        if self.trim_to > 0.0 {
+            let size = |v: &Value| {
+                let text = v.as_str().map_or_else(|| v.to_string(), String::from);
+                self.ids(&text).map_or(0, |ids| ids.len())
+            };
+            // the template's own words around a message: about 8 tokens
+            let of = |m: &Value| 8 + size(&m["content"]) + m.get("tool_calls").map_or(0, size);
+            let mut tokens: Vec<usize> = self.msgs.iter().map(of).collect();
+            tokens[0] += self.tools.as_ref().map_or(0, size);
+            (head, start) = trim(&self.msgs, &tokens, self.budget, self.trim_to);
+        }
+        let kept = [&self.msgs[..head], &self.msgs[start..]].concat();
+        // the template writes any BOS token itself
+        let text = self
+            .tpl
+            .render(&kept, self.tools.as_ref(), &self.extra, reply)?;
+        Ok((self.ids(&text)?, start - head))
+    }
+
+    /// How the next prompt begins once the client has added this reply `text` to the
+    /// conversation: everything up to the message that is still to come.
+    fn after(mut self, text: &str) -> Vec<u32> {
+        let (msg, _) = reply_message(text, self.tools.is_some());
+        let Ok(mut msg) = prepare_messages(&json!([msg])) else {
+            return Vec::new();
+        };
+        self.msgs.append(&mut msg);
+        self.prompt(false).map_or(Vec::new(), |p| p.0)
+    }
+}
+
+/// The assistant message for a finished reply, and its tool calls.
+fn reply_message(text: &str, tools: bool) -> (Value, Vec<Value>) {
+    let (content, calls) = if tools {
+        parse_tool_calls(text)
+    } else {
+        (text.to_string(), vec![])
+    };
+    let mut msg = json!({"role": "assistant", "content": content});
+    if !calls.is_empty() {
+        if content.is_empty() {
+            msg["content"] = Value::Null;
+        }
+        msg["tool_calls"] = calls.clone().into();
+    }
+    (msg, calls)
 }
 
 static IDS: AtomicU64 = AtomicU64::new(0);
@@ -385,13 +507,17 @@ fn finish_reason(sm: &Summary, tools: bool) -> &'static str {
     }
 }
 
-fn usage(sm: &Summary) -> Value {
-    json!({
+fn usage(sm: &Summary, dropped: usize) -> Value {
+    let mut u = json!({
         "prompt_tokens": sm.prompt_tokens,
         "completion_tokens": sm.completion_tokens,
         "total_tokens": sm.prompt_tokens + sm.completion_tokens,
         "prompt_tokens_details": {"cached_tokens": sm.cached_tokens},
-    })
+    });
+    if dropped > 0 {
+        u["tidal_dropped_messages"] = dropped.into();
+    }
+    u
 }
 
 /// `GET /v1/models`
@@ -421,28 +547,32 @@ pub fn chat(out: &mut Out, sh: &Shared, req: &Request) {
         .get("tools")
         .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
         .filter(|_| b.get("tool_choice").and_then(Value::as_str) != Some("none"));
+    let mut dropped = 0;
     let built = (|| {
         if num(&b, &["n"], 1.0)? != 1.0 {
             return Err("only n = 1 is supported".to_string());
         }
-        let msgs = prepare_messages(b.get("messages").unwrap_or(&Value::Null))?;
-        let extra = b
-            .get("chat_template_kwargs")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let prompt = tpl.render(&msgs, tools, &extra)?;
-        // the template writes any BOS token itself
-        let ids = sh
-            .tk
-            .encode(prompt.as_str(), false)
-            .map_err(|e| format!("tokenizer: {e}"))?
-            .get_ids()
-            .to_vec();
+        let extra = b.get("chat_template_kwargs").and_then(Value::as_object);
+        let convo = Convo {
+            tk: sh.tk.clone(),
+            tpl: tpl.clone(),
+            msgs: prepare_messages(b.get("messages").unwrap_or(&Value::Null))?,
+            tools: tools.cloned(),
+            extra: extra.cloned().unwrap_or_default(),
+            // room for a reply; fixed, so the cut does not move with each request's own limit
+            budget: sh.ctx - sh.default_max_tokens.min(sh.ctx / 4),
+            trim_to: sh.trim_to,
+        };
+        let (ids, gone) = convo.prompt(true)?;
+        dropped = gone;
         check_len(sh, ids.len())?;
         let mut p = gen_params(sh, &b, 1.0, &["max_completion_tokens", "max_tokens"])?;
         p.max_tokens = p.max_tokens.min(sh.ctx - ids.len());
-        new_job(sh, &b, ids, p)
+        let mut pending = new_job(sh, &b, ids, p)?;
+        if sh.ahead && pending.job.session.is_some() {
+            pending.job.next = Some(Box::new(|text: &str| convo.after(text)));
+        }
+        Ok(pending)
     })();
     let p = match built {
         Ok(p) => p,
@@ -471,18 +601,7 @@ pub fn chat(out: &mut Out, sh: &Shared, req: &Request) {
     drive(out, sh, p, |out, ev| match ev {
         Event::Error { code, msg } => out.error(code, &msg),
         Event::Done(sm) if !stream => {
-            let (content, calls) = if tools.is_some() {
-                parse_tool_calls(&sm.text)
-            } else {
-                (sm.text.clone(), vec![])
-            };
-            let mut msg = json!({"role": "assistant", "content": content});
-            if !calls.is_empty() {
-                if content.is_empty() {
-                    msg["content"] = Value::Null;
-                }
-                msg["tool_calls"] = calls.clone().into();
-            }
+            let (msg, calls) = reply_message(&sm.text, tools.is_some());
             out.json(
                 200,
                 &json!({
@@ -490,7 +609,7 @@ pub fn chat(out: &mut Out, sh: &Shared, req: &Request) {
                     "model": model,
                     "choices": [{"index": 0, "message": msg,
                                  "finish_reason": finish_reason(&sm, !calls.is_empty())}],
-                    "usage": usage(&sm),
+                    "usage": usage(&sm, dropped),
                     "tidal_finish": sm.finish,
                 }),
             )
@@ -545,7 +664,7 @@ pub fn chat(out: &mut Out, sh: &Shared, req: &Request) {
                         out.event(
                             &json!({"id": id, "object": "chat.completion.chunk",
                                     "created": created, "model": model, "choices": [],
-                                    "usage": usage(&sm)})
+                                    "usage": usage(&sm, dropped)})
                             .to_string(),
                         );
                     }
@@ -601,7 +720,7 @@ mod tests {
         ]))
         .unwrap();
         let tools = json!([{"type": "function", "function": {"name": "get"}}]);
-        let out = t.render(&msgs, Some(&tools), &Map::new()).unwrap();
+        let out = t.render(&msgs, Some(&tools), &Map::new(), true).unwrap();
         assert_eq!(
             out,
             "<|im_start|>system\n{\"type\": \"function\", \"function\": {\"name\": \"get\"}}\n<|im_end|>\n\
@@ -617,7 +736,7 @@ mod tests {
         )
         .unwrap();
         assert!(bad
-            .render(&msgs, None, &Map::new())
+            .render(&msgs, None, &Map::new(), true)
             .unwrap_err()
             .contains("no"));
     }
@@ -641,7 +760,7 @@ mod tests {
             let msgs = prepare_messages(&c["messages"]).unwrap();
             let tools = c.get("tools").filter(|t| !t.is_null());
             let got = tpl
-                .render(&msgs, tools, c["kwargs"].as_object().unwrap())
+                .render(&msgs, tools, c["kwargs"].as_object().unwrap(), true)
                 .unwrap();
             assert_eq!(got, c["expected"].as_str().unwrap(), "{}", c["dir"]);
         }
@@ -664,6 +783,37 @@ mod tests {
         // not a call: the text stays
         let (c, calls) = parse_tool_calls("use <tool_call> tags");
         assert_eq!((c.as_str(), calls.len()), ("use <tool_call> tags", 0));
+    }
+
+    #[test]
+    fn trimming_is_rare_keeps_calls_with_results_and_needs_no_state() {
+        let mut msgs = vec![json!({"role": "system"}), json!({"role": "user"})];
+        let mut last = 2;
+        let mut cuts = 0;
+        for turn in 0..40 {
+            for r in ["assistant", "tool", "tool"] {
+                msgs.push(json!({"role": r}));
+            }
+            let sizes = vec![10; msgs.len()];
+            let (head, start) = trim(&msgs, &sizes, 300, 0.6);
+            assert_eq!(head, 2);
+            // the reply already decides the cut: the tool results after it (20 of 300) do not
+            let reply = msgs.len() - 2;
+            assert_eq!(trim(&msgs[..reply], &sizes[..reply], 300, 0.6), (2, start));
+            assert!(start == 2 || msgs[start]["role"] == "assistant");
+            let kept = head + msgs.len() - start;
+            assert!(kept <= 30, "turn {turn}: {kept} messages kept");
+            assert!(start >= last);
+            cuts += usize::from(start > last);
+            last = start;
+        }
+        // 122 messages through a room for 30, cut to about 18 each time
+        assert!((6..=10).contains(&cuts), "{cuts} cuts");
+        // fits: nothing goes; no user message: nothing can
+        assert_eq!(trim(&msgs[..5], &[10; 5], 300, 0.6), (2, 2));
+        assert_eq!(trim(&msgs[2..4], &[900; 2], 300, 0.6), (2, 2));
+        // one message over the budget by itself stays, for the length check to refuse
+        assert_eq!(trim(&msgs[..5], &[10, 10, 10, 10, 900], 300, 0.6), (2, 2));
     }
 
     #[test]
