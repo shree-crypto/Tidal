@@ -559,7 +559,7 @@ impl Stage {
             Some(&x),
             &self.so.opts,
             all_logits,
-            prefill,
+            prefill.then_some(false),
         );
         let us = t0.elapsed().as_micros() as u64;
         let mut b = Vec::new();
@@ -1050,7 +1050,7 @@ impl Pipeline {
         let tk: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
         let mut out =
             self.model
-                .forward_stage(&mut [&mut self.sess], &tk, None, &self.opts, false, false);
+                .forward_stage(&mut [&mut self.sess], &tk, None, &self.opts, false, None);
         let nr = self.remotes.len();
         if nr == 0 {
             let StageOut::Logits(mut l) = out else {
@@ -1197,9 +1197,9 @@ impl Pipeline {
         let tk: Vec<(usize, u32)> = history.iter().map(|&t| (0, t)).collect();
         let t0 = Instant::now();
         let mut res = None;
-        let mut out = p
-            .model
-            .forward_stage(&mut [&mut p.sess], &tk, None, &p.opts, true, true);
+        let mut out =
+            p.model
+                .forward_stage(&mut [&mut p.sess], &tk, None, &p.opts, true, Some(false));
         let h = p.model.cfg.hidden;
         for i in 0..p.remotes.len() {
             let StageOut::Hidden(hs) = out else {

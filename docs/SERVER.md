@@ -27,6 +27,7 @@ over to the next request in that slot.
 | `--port` | `8080` | `0` picks a free port; the address is printed as `listening on http://...` |
 | `--slots` | `4` | jobs decoded together |
 | `--queue` | `16` | jobs waiting for a slot |
+| `--draft` | `0` | most tokens guessed ahead per pass and job, from the text so far; it stops by itself when it does not pay ([DESIGN.md](DESIGN.md#guessing-ahead---draft-n)) |
 | `--ctx` | `4096` | context per slot, prompt plus output |
 | `--max-tokens` | `512` | token limit when a request gives none |
 | `--deadline-s` | `600` | longest a request may take, queue time included |
@@ -34,6 +35,8 @@ over to the next request in that slot.
 | `--park-ttl-s` | `600` | a parked session unused this long is dropped |
 | `--lending`, `--guard` | `on`, `0.25` | lend a parked session's KV RAM to the expert cache, as in `tidal bench` |
 | `--restore`, `--restore-slots` | `off`, `256` | on resume, read the session's heaviest refinements back first (technique 7) |
+| `--trim-to` | `0` (off) | when a chat outgrows the context, drop its oldest turns until this share of it is used (0.6 suggested) |
+| `--ahead` | `on` | run what is known of a session's next prompt while its client is away |
 | `--chat-template` | the pack's | a Jinja chat template file for `/v1/chat/completions` |
 | `--alias` | pack folder name | the model id the OpenAI endpoints report |
 
@@ -125,6 +128,20 @@ it is parsed into an object for the template.
 
 `GET /v1/models` lists the one model.
 
+### Conversations longer than the context (`--trim-to 0.6`)
+
+By default a conversation that does not fit is refused with `400`. With `--trim-to 0.6` the server
+drops its oldest turns instead, and says how many messages it left out in
+`usage.tidal_dropped_messages`. The client keeps sending the whole conversation.
+
+- The system message and the first user message always stay. A cut falls before an assistant
+  message, so a tool result never loses its call.
+- A cut goes down to 60% of the room for the prompt (`--ctx` less `--max-tokens`, at most a
+  quarter of `--ctx`), and then stays where it is until that room is full again. Dropping just
+  enough on every turn, which many clients do, changes the start of the prompt each time, so the
+  server has to read all of it again on every turn.
+- What was dropped is gone for the model. Nothing is summarised.
+
 ## Sessions: pausing for tools, cancelling, retrying
 
 An agent that calls a tool waits, then sends the next turn with the tool's result. Give its
@@ -139,7 +156,12 @@ requests a `session_id` and the server keeps the conversation's KV cache between
    that matches the new prompt's longest common prefix is kept, and only the rest is
    prefilled. `cached_tokens` (`tokens_cached` on `/completion`) says how many prompt tokens
    were reused. The result is the same as a cold prefill; the tests check this.
-3. A new request that finds no free slot takes the slot of the session parked longest; that
+3. With `--ahead on`, a chat session's next prompt is started before it is asked for: when a
+   reply ends, the server works out how the next prompt will begin (the conversation with the
+   reply in it, trimmed if `--trim-to` cuts it) and, while no request runs, reads the part it does
+   not hold yet. So a cut costs the client nothing if its tool takes long enough. The slot parks
+   once that is done.
+4. A new request that finds no free slot takes the slot of the session parked longest; that
    session starts over on its next request. Parked sessions unused for `--park-ttl-s` are
    dropped. A cancelled or disconnected request's session is not kept.
 
@@ -168,7 +190,7 @@ against 6.3 s without. See [RESULTS.md](RESULTS.md#server-december-22);
 ## Limits
 
 - One request per connection (every reply closes it); request bodies need `Content-Length`.
-- Prefill is not split into chunks, so a long prompt holds up decoding for the other slots
+- A request's prefill is not split into chunks, so a long prompt holds up decoding for the other slots
   while it runs, and its job can only be cancelled after the prefill.
 - A client that disconnects is noticed at its next token, or within 100 ms while it waits.
 - Chat content is text only. Tool-call markers that the tokenizer treats as special tokens are

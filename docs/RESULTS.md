@@ -824,7 +824,8 @@ default, ran four times: 8.12, 8.00, 8.12, 8.04 (mean 8.07).
 - Layer-at-a-time out-of-core prefill (TideKV): base planes are resident and prefill already
   streams each layer's refinements with the pipelined fetch, so peak prefill RAM is the resident
   weights, which a layer-at-a-time prefill would not lower.
-- KV-free verification (VeriCache): Tidal has no speculative decoding or verifier to save KV for.
+- KV-free verification (VeriCache): Tidal had no speculative decoding then. The guesses it has now
+  (`--draft`) are checked with the KV cache the text needs anyway.
 - Idle-time cache upkeep: the idle SSD time in agent workloads is the tool wait, which
   resume-time restore (technique 7) and the early KV restore (#24) already use. Tested with existing
   flags as the closest form, refilling each agent's working set as soon as all agents are paused
@@ -1212,13 +1213,74 @@ Build: main f29117a, same pack as the second build ([runs-after-43/](results/tas
 - With `--kv f32`, one `tidal gen` process over 96 retrieval prompts grew past the VM's 15 GB and
   was killed after 57 prompts; the remaining 39 alone peaked at 10.8 GB.
 
+## ESPA techniques (December 23)
+
+Same VM (4 vCPUs, 4 threads), OLMoE-1B-7B, default-scales pack, against main 53fd736. What each
+technique is and where it comes from: [DESIGN.md](DESIGN.md#what-came-from-espa). Raw files and
+commands: [results/espa/](results/espa/). Not measured on a laptop yet.
+
+**Long chats: `serve --trim-to 0.6` and `--ahead`.** One agent, with a `session_id`, keeps a 2,048-token context full;
+each turn adds a tool result, and the client pauses between turns as a tool run would. On main
+the client has to drop the oldest messages itself on every turn, so the prefix cache never matches
+past the opening. Time to the first token, mean / worst turn:
+
+| Setting | main, client trims each turn | `--trim-to 0.6 --ahead off` | `--trim-to 0.6` |
+|---|---:|---:|---:|
+| 1 agent, all in RAM, 2 s pause | 6.64 / 7.06 s | 1.71 / 5.03 s | 1.28 / 3.38 s |
+| 1 agent, all in RAM, 10 s pause | not run | not run | 0.76 / 0.83 s |
+| 1 agent, 300 MB cache over SSD, 10 s pause | 6.30 / 6.49 s | 1.87 / 5.15 s | 1.07 / 1.13 s |
+| 3 agents, all in RAM, 10 s pause | 19.06 / 19.89 s | 5.11 / 15.16 s | 3.50 / 7.89 s |
+
+The first two columns do no work in the pause, so its length doesn't matter to them.
+
+The cost: a cut drops up to 40% of the old turns at once, so on average the model sees less of the
+chat than with the smallest cut each turn. `usage.tidal_dropped_messages` tells the client how
+much. The work in the pause uses the CPU while the tool runs; a request that arrives waits for at
+most one chunk of it (64 tokens in RAM, 256 over SSD).
+
+**Reading the next layer in prefill: `--prefill-ahead`, on by default.** Exact prefill tok/s with a
+300 MB refinement cache, medians of alternating runs: 32-token prompts 41.6 off, 41.8 on; 128
+tokens 116.0 and 130.2 (+12%); 512 tokens 206.6 and 212.1 (+3%). In an earlier round on a slower
+disk, 32-token prompts gained 19% and 128-token prompts 21% (`pre-v1.jsonl`). With 150 MB the cache
+can't hold two layers and it stays out of the way (108.3 and 109.0); an earlier rule that didn't
+check this lost 26% there (`pre-v1.jsonl`). Outputs in exact mode are identical (tested).
+
+**Fewer experts in decode: `--max-experts N`, off by default.** 4-bit, everything in RAM, medians of
+three rounds; tasks as in the [task benchmark](#task-benchmark-against-llamacpp-december-22):
+
+| Experts per token | Decode tok/s | Perplexity | Tool | Retrieval | Code |
+|---|---:|---:|---:|---:|---:|
+| 8 (all) | 49.1 | 11.29 | 68/80 | 23/24 | 29/30 |
+| 6 | 58.4 (+19%) | 11.70 (+3.6%) | 67/80 | 23/24 | 27/30 |
+| 5 | 61.8 (+26%) | 12.43 (+10%) | 66/80 | 23/24 | 27/30 |
+| 4 | 68.0 (+38%) | 13.59 (+20%) | | | |
+
+Code loses 2 of 30 with 6 or 5 experts (paired interval -16.7 to 0 points), too few tasks to tell
+from chance, so the option stays off. LUMI scales the kept weights up to the original sum; at 6
+experts that gave perplexity 7.93 against 7.66 without (all 8: 7.48; a different text cut).
+
+Checked again after merging main ecca377 (three alternating rounds, 576 scored tokens): decode 52.2
+tok/s on main, 53.0 here and 62.5 with `--max-experts 6`, with the same perplexity as main when the
+option is off; first token after 5.78 s on main and 1.05 s here (1 agent in RAM, 5 s pause here).
+
+**Tried and dropped.**
+
+- *Moving the KV after a cut instead of reading again.* The first token came after 178 ms instead of
+  2,015, but only 20 of 48 lookups in the kept text were right, against 39 when it was read again.
+  The loss grows with the size of the cut: with 1, 5, 15 and 30 of 72 records dropped, 8, 6, 4 and
+  3 of 8 were right (read again: 7 each). After four cuts in a row it was 0 of 6 (read again: 5).
+  Reading the first 32 or 128 moved tokens again didn't help. Perplexity on ordinary text hardly
+  moved (+0.006 nats per token), so perplexity alone hides this. ESPA's paper leaves the effect of
+  moving on answers to future work.
+- *An anchor slot per layer*, never evicted (300 MB cache): perplexity 8.12 and 8.04 without, 8.07
+  and 8.12 with one slot, 8.08 and 8.19 with three. No gain.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
   hardware. The GPU backend has run only on a software Vulkan driver (speed unknown on real
   GPUs). The NPU backend (HARDWARE.md) has only run emulated.
 - Real laptop NVMe and Windows, including the power- and heat-aware budget's real readings.
-- A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
 - Energy per token, and the task benchmark on the laptop.
 - magnitude itself as a baseline (it does not run OLMoE or Qwen3-MoE), and StrataFlux or RapidMoE.
 
@@ -1249,3 +1311,116 @@ perplexity not measured).
 Result: on this VM, under a memory cap, Tidal and llama.cpp Q4_K_M decode at about the same
 speed, and llama.cpp's perplexity is about 5% lower. The December 21 figure of 9.1 tok/s for
 llama.cpp under the cap did not reproduce.
+
+## Guessing ahead (December 23)
+
+`tidal gen --draft 8` against `--draft 0` on the task benchmark's tool calls and code, everything
+in RAM, this VM (4 vCPUs of an Intel Xeon at 2.3 GHz), OLMoE at exact 4-bit, two rounds in opposite order. How it works:
+[DESIGN.md](DESIGN.md#guessing-ahead---draft-n). Raw files: `results/guess-ahead/`.
+
+| Tasks | tokens per pass | tok/s without | tok/s with | same text |
+|---|---|---|---|---|
+| 80 tool calls | 2.2 | 34.2, 33.7 | 38.9, 42.9 | 80 of 80 |
+| 30 code | 1.15 | 34.1, 36.1 | 38.4, 33.5 | 30 of 30 |
+
+So about a fifth faster on tool calls. On code the two rounds disagree in sign: no measurable
+difference. A pass here takes 33 ms at 550 tokens of context and 11 to 15 ms more per guess
+(`examples/passcost.rs`), a third to a half of a pass each, which is why 2.2 tokens per pass buy only that much.
+llama.cpp was not run with its own lookup drafts, so this is no comparison with it.
+
+The whole-pass GPU graph (`--gpu-graph`) runs guesses too; that was checked on software Vulkan
+only, for right answers and not for speed. `tidal run --draft 8` prints what a pass and each
+guess cost on the machine it runs on.
+
+## Models bigger than memory (December 23, development build)
+
+Qwen3-Next-80B-A3B-Instruct (512 experts, 48 layers), packed from the BF16 GGUF into Tidal's 2+2-bit
+layout: base 24.16 GB, refinement 19.33 GB, the rest 2.10 GB. Cloud VM with 16.9 GB of memory, 4 vCPU,
+local disk about 2.4 to 3.0 GB/s ([disk-speed.jsonl](results/big-model-dec23/disk-speed.jsonl)).
+Tidal: development build with the unreleased GGUF model support and `TIDAL_BASE=paged` (the base
+copy is paged from the SSD too). llama.cpp: `llama-server`, Q4_K_M, 4 threads. Each request: a
+128-token prompt, 64 tokens written; 9 warm requests per engine (medians, lowest-highest). Commands:
+[cfg80.txt](results/big-model-dec23/cfg80.txt); summary: [summary80.md](results/big-model-dec23/summary80.md)
+(made by `sum.py` from `res80.jsonl` and `res80-llama.jsonl`).
+
+| Engine | Writing tok/s | Reading tok/s | SSD MB per written token | Perplexity (1,024 tokens) |
+|---|---:|---:|---:|---:|
+| llama.cpp Q4_K_M `--no-repack` | 3.3 (3.0-3.5) | 8.0 (7.0-9.4) | 134 | 3.77 |
+| llama.cpp Q4_K_M, 8 threads | 2.2 (1 run) | 8.2 | 122 | |
+| llama.cpp Q4_K_M, default (repacking on) | exited | | | |
+| llama.cpp Q2_K (29.2 GB) `--no-repack` | 6.1 (5.7-7.0) | 11.9 (7.2-14.3) | 31 | 5.00 |
+| llama.cpp Q2_K `--no-repack`, 12 GB limit | 5.0 (2 requests) | 9.6 | 90 | |
+| llama.cpp Q2_K `--no-repack`, 8 GB limit | 3.8 (2 requests) | 8.2 | 169 | |
+| llama.cpp Q4_K_M `--no-repack`, 12 GB limit | 3.0 (2 requests) | 6.3 | 211 | |
+| llama.cpp Q4_K_M `--no-repack`, 8 GB limit | 2.6 (2 requests) | 5.8 | 321 | |
+| Tidal exact 4-bit | 5.9 (5.3-6.9) | 14.3 (12.5-16.1) | 111 | 3.87 |
+| Tidal 4-bit within SSD budget, 1 GB cache | 8.1 (7.1-8.7) | 15.1 (13.8-16.5) | 26 | 4.14 |
+| Tidal 2-bit only | 10.0 (8.1-11.3) | 28.8 (24.7-38.7) | 9 | 5.44 |
+| Tidal exact 4-bit, 12 GB limit | 5.5 (2 runs) | 11.8 | 114 | |
+| Tidal exact 4-bit, 8 GB limit | 4.8 (2 runs) | 11.4 | 150 | |
+| Tidal budget, 8 GB limit | 6.7 (2 runs) | 11.5 | 70 | |
+
+llama.cpp's Q2_K writes as fast as exact 4-bit in Tidal without a limit, but its perplexity is 5.00
+against 3.87; the budgeted mode is ahead of it on both. Tidal and llama.cpp ran one after the other
+here, not in turns, because the disk does not hold both copies.
+
+Not measured: a laptop. A current download
+cannot run this model until the GGUF support is merged.
+
+Bienenelfe-Mini (11.9B mixture) at 5 GB, and in RAM: raw `bienenelfe-lowmem.jsonl` and
+`bienenelfe.jsonl` in the same folder. At 5 GB Tidal wrote 19.7 to 25.0 tok/s against 2.7 to 8.2
+for llama.cpp's Q4_K_M, with perplexity 15.54 against 12.84 (Tidal mixed 2- and 4-bit experts).
+
+### Qwen3-30B-A3B with the base on the SSD
+
+December 23, the `--base ssd` build (commit 95eda12), Tidal packs from the original weights
+(`tidal pack --dense q4k`, 17.4 GB), llama.cpp b13604 built natively, unsloth's Q4_K_M (18.6 GB) and
+Q2_K (11.3 GB). Same 16.9 GB machine and disk as above, 4 threads. Engines took turns, 3 rounds (2
+without a limit), page cache dropped before each start, 128-token prompts, 64 tokens written.
+Medians of the warm requests (lowest-highest); the limit counts the page cache of the model file.
+Made with [tools/bench/capped.py](../tools/bench/capped.py); raw:
+[qwen3-30b.jsonl](results/big-model-dec23/qwen3-30b.jsonl).
+
+| Memory limit | Engine and setting | Writing tok/s | Reading tok/s | SSD MB per written token |
+|---:|---|---:|---:|---:|
+| 6 GB | llama.cpp Q4_K_M | 3.0 (2.2-4.0) | 12.9 | 249 |
+| 6 GB | llama.cpp Q2_K | 4.8 (3.8-6.5) | 22.6 | 120 |
+| 6 GB | Tidal exact 4-bit, `--base ssd` | 6.4 (5.0-7.3) | 24.3 | 146 |
+| 6 GB | Tidal within the SSD budget, `--base ssd` | 9.2 (6.0-9.9) | 26.6 | 77 |
+| 12 GB | llama.cpp Q4_K_M | 6.0 (5.7-6.4) | 11.7 | 48 |
+| 12 GB | llama.cpp Q2_K (all in RAM) | 9.5 (9.0-10.2) | 61.1 | 0 |
+| 12 GB | Tidal exact 4-bit, `--base ram` | 8.1 (6.2-13.1) | 40.9 | 97 |
+| 12 GB | Tidal exact 4-bit, `--base ssd` | 8.3 (7.2-11.1) | 37.6 | 85 |
+| 12 GB | Tidal within the SSD budget, `--base ram` | 14.0 (12.9-15.6) | 42.7 | 21 |
+| none | llama.cpp Q4_K_M | 7.9 (6.8-8.4) | 37.3 | 5 |
+| none | llama.cpp Q4_K_M, default repacking | 5.7 (4.9-6.3) | 25.5 | 52 |
+| none | llama.cpp Q2_K, default repacking | 12.0 (11.7-12.5) | 50.6 | 0 |
+| none | Tidal exact 4-bit, `--base ram`, 4 GB cache | 13.5 (13.1-13.6) | 56.4 | 19 |
+
+llama.cpp ran with `--no-repack` where nothing else is said: its default copies the weights it
+repacks into private memory, which was killed at 6 GB with Q4_K_M. Tidal's cache was 1.5 GB
+(`--base ssd`, exact), 0.8 GB (`--base ssd`, budget) and 1.2 GB (`--base ram` at 12 GB).
+
+Perplexity on WikiText-2 (8 windows of 512 tokens, second half scored, 2,048 tokens; raw:
+[ppl30.jsonl](results/big-model-dec23/ppl30.jsonl),
+[ppl30-llama.txt](results/big-model-dec23/ppl30-llama.txt)):
+
+| Engine and setting | Perplexity |
+|---|---:|
+| llama.cpp Q4_K_M | 8.75 |
+| Tidal exact 4-bit | 9.13 |
+| llama.cpp Q2_K | 9.52 |
+| Tidal within the SSD budget, 6 GB limit, exact prompt (as in the speed table) | 9.96 |
+| same, prompt under the budget too (`--prefill decode`) | 11.33 |
+| Tidal 2-bit only | 13.99 |
+
+What it says:
+
+- At 6 GB, a third of the 4-bit file, exact 4-bit in Tidal writes about twice as fast as Q4_K_M and
+  is faster than Q2_K on the median (the ranges overlap), with text between the two.
+- The budgeted mode is the fastest at 6 GB, but its text scores worse than Q2_K's.
+- At 12 GB, where Q2_K fits in RAM, Q2_K writes a little faster than exact 4-bit in Tidal and reads
+  prompts about 1.5 times as fast. Tidal's text is better.
+- With the base in RAM this model needs about 10.5 GB (sizes added up). `--base ssd` gave the same speed at 12 GB.
+- One cloud machine with a disk of about 2.9 GB/s, short prompts and answers. Not measured: a
+  laptop, Windows, several agents, long prompts.

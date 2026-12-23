@@ -191,9 +191,16 @@ fn stream(port: u16, prompt: &str, n: usize) -> (String, Vec<u64>, Value) {
 
 #[test]
 fn health_completion_and_concurrent_isolated_sessions() {
-    let root = temp_dir("serve");
+    let plain = sessions_together("serve", &["--slots", "4"]);
+    // guessing ahead changes no text
+    let guessed = sessions_together("serve-draft", &["--slots", "4", "--draft", "8"]);
+    assert_eq!(plain, guessed);
+}
+
+fn sessions_together(dir: &str, args: &[&str]) -> Vec<String> {
+    let root = temp_dir(dir);
     let pack = packed(&root);
-    let srv = serve(&root, &pack, &["--slots", "4"]);
+    let srv = serve(&root, &pack, args);
     let p = srv.port;
     let h = health(p);
     assert_eq!(h["status"], "ok");
@@ -259,6 +266,7 @@ fn health_completion_and_concurrent_isolated_sessions() {
     );
     drop(srv);
     std::fs::remove_dir_all(&root).ok();
+    together.into_iter().map(|(text, ..)| text).collect()
 }
 
 #[test]
@@ -457,7 +465,7 @@ fn chat_body(session: Option<&str>, msgs: &Value, n: usize) -> Value {
 fn sessions_park_on_ssd_and_resume_exactly() {
     let root = temp_dir("serve-sess");
     let pack = packed_with(&root, Some(TEMPLATE));
-    let srv = serve(&root, &pack, &["--slots", "2"]);
+    let srv = serve(&root, &pack, &["--slots", "2", "--draft", "8"]);
     let p = srv.port;
     let cache0 = health(p)["expert_cache_bytes"].as_u64().unwrap();
     // turn 1: the agent asks; its slot parks while it would run a tool
@@ -518,6 +526,60 @@ fn sessions_park_on_ssd_and_resume_exactly() {
         r2["choices"][0]["message"]["content"]
     );
     drop(srv);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_full_conversation_is_trimmed_and_read_again_during_the_pause() {
+    let root = temp_dir("serve-trim");
+    let pack = packed_with(&root, Some(TEMPLATE));
+    let args = ["--slots", "2", "--ctx", "400", "--max-tokens", "100"];
+    let words = |t: usize, n: usize| -> String {
+        let w = (0..n).map(|i| format!("w{}", (t * 7 + i * 3) % 200 + 20));
+        w.collect::<Vec<_>>().join(" ")
+    };
+    let user = |t: usize, n: usize| json!({"role": "user", "content": words(t, n)});
+    // off by default: a conversation that does not fit is refused
+    let srv = serve(&root, &pack, &args);
+    let body = chat_body(None, &json!([user(0, 420)]), 4);
+    let (code, r) = call(srv.port, "POST", "/v1/chat/completions", Some(&body));
+    assert_eq!(code, 400, "{r}");
+    drop(srv);
+    for ahead in ["on", "off"] {
+        let more = ["--trim-to", "0.6", "--ahead", ahead];
+        let srv = serve(&root, &pack, &[&args[..], &more].concat());
+        let p = srv.port;
+        let mut msgs = vec![user(0, 2)];
+        let (mut last, mut cuts) = (0, 0);
+        for t in 1..20 {
+            let ask = |id| {
+                let body = chat_body(id, &json!(msgs), 40);
+                let (code, r) = call(p, "POST", "/v1/chat/completions", Some(&body));
+                assert_eq!(code, 200, "{r}");
+                r
+            };
+            let r = ask(Some("a"));
+            let u = &r["usage"];
+            let gone = u["tidal_dropped_messages"].as_u64().unwrap_or(0);
+            if gone > last {
+                cuts += 1;
+                let cached = u["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap();
+                let prompt = u["prompt_tokens"].as_u64().unwrap();
+                // on: only the new message and the template's words around it were left to run
+                assert_eq!(prompt - cached <= 24, ahead == "on", "{cached} of {prompt}");
+                // the cut prompt was run exactly: a session that starts with it agrees
+                let cold = ask(None);
+                assert_eq!(cold["choices"][0]["message"], r["choices"][0]["message"]);
+            }
+            last = gone;
+            msgs.push(r["choices"][0]["message"].clone());
+            msgs.push(user(t, 20));
+            wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
+        }
+        assert!((3..=8).contains(&cuts), "{cuts} cuts");
+    }
     std::fs::remove_dir_all(&root).ok();
 }
 
