@@ -36,7 +36,7 @@ mod attn;
 pub mod bundles;
 pub mod config;
 pub mod dio;
-#[cfg(feature = "gpu-any")]
+#[cfg(any(feature = "gpu-any", feature = "npu"))]
 pub mod experts_gpu;
 pub mod ggml;
 #[cfg(feature = "ggml-gpu")]
@@ -49,6 +49,8 @@ pub mod gpu_graph;
 pub mod hf3fs;
 pub mod kv;
 pub mod model;
+#[cfg(feature = "npu")]
+pub mod npu;
 pub mod pack;
 pub mod panel;
 #[cfg(all(feature = "pjrt", target_os = "linux"))]

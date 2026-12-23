@@ -44,3 +44,5 @@ vulkan = ["tidal-core/vulkan", "gpu-any", "ggml-gpu"]
 cuda = ["tidal-core/cuda", "gpu-any", "ggml-gpu"]
 gpu-any = []
 ggml-gpu = []
+# prompt reading on an AMD NPU (Windows; not run on a real NPU yet)
+npu = ["tidal-core/npu"]

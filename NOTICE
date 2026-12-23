@@ -38,7 +38,18 @@ This project includes or builds on third-party work:
    MIT, Copyright (c) 2025 DeepSeek. Vendored unchanged in vendor/3fs with its LICENSE; used by
    the optional `hf3fs` feature.
 
-6. Rust crates used as dependencies (not vendored), all under licenses compatible with
+6. FastFlowLM (https://github.com/ROCm/FastFlowLM, commit a2117be), MIT, Copyright (c) 2026
+   Advanced Micro Devices, Inc. One NPU program, vendor/fastflowlm/dequant_mm_bfp.xclbin, vendored
+   unchanged with its MIT text and included in builds with the `npu` feature. The data layouts and
+   instruction stream in crates/tidal-core/src/npu follow its host code (gen_dequant_mm_512,
+   pack_x_bfp, q4_1_quantize_pack), rewritten in Rust. The names in vendor/xrt/xrt_coreutil.def
+   come from it too.
+
+7. XRT headers (https://github.com/Xilinx/XRT, commit 77c7088d), Apache License 2.0, Copyright Xilinx,
+   Inc. and Advanced Micro Devices, Inc. Vendored unchanged in vendor/xrt/include with the Apache-2.0
+   text; used by the optional `npu` feature. XRT itself comes with AMD's NPU driver.
+
+8. Rust crates used as dependencies (not vendored), all under licenses compatible with
    AGPL-3.0 (MIT, Apache-2.0, BSD-2-Clause, Zlib, BSL-1.0, Unlicense, Unicode-3.0), including:
    tokenizers and safetensors (Hugging Face, Apache-2.0), rayon, serde, serde_json, half,
    memmap2, crossbeam-channel, parking_lot, anyhow, libc, tracing, windows-sys, hmac, sha2,
@@ -46,7 +57,7 @@ This project includes or builds on third-party work:
    minijinja and minijinja-contrib (Armin Ronacher, Apache-2.0; chat templates in `tidal serve`).
    Run `cargo metadata` for the full list.
 
-7. Ideas and techniques taken from published work (no code copied):
+9. Ideas and techniques taken from published work (no code copied):
    - llama.cpp / ggml (MIT): per-block int8 activation quantization and the sign trick for
      signed-by-signed byte dot products in Tidal's own nested kernels; multi-row SIMD kernels;
      batched decoding of several sequences in one pass; k-quant style scale search; interleaving
@@ -56,6 +67,8 @@ This project includes or builds on third-party work:
    - vLLM (Apache-2.0): continuous batching of concurrent requests.
    - Unsloth dynamic quants and llama.cpp importance matrices: choosing quantization scales by
      weighted error rather than min/max (Tidal's --quant search).
+   - KTransformers and Fiddler: the busiest experts of a layer run on the faster device while the CPU
+     runs the others (`--npu on`).
    - StrataFlux (arXiv 2611.08363), RapidMoE, APRO-MoE (arXiv 2612.16084): precision-tiered
      expert offloading, which Tidal's base/refinement planes implement.
    - APRO-MoE (Xiong et al., arXiv 2612.16084): non-waiting prefill, reusing unpacked weights
@@ -79,11 +92,11 @@ This project includes or builds on third-party work:
      (Tidal's pipeline stages, crates/tidal-core/src/stage.rs). Pipeline parallelism itself is
      older (GPipe, PipeDream). No Petals code is used; see docs/STAGES.md.
 
-8. Test data in the repository: crates/tidal-cli/tests/chat_templates.json holds the chat
+10. Test data in the repository: crates/tidal-cli/tests/chat_templates.json holds the chat
    templates of Qwen/Qwen3-30B-A3B, mistralai/Mixtral-8x7B-Instruct-v0.1 and
    allenai/OLMoE-1B-7B-0125-Instruct (each Apache-2.0, from their Hugging Face repositories) with
    prompts rendered by transformers.
 
-9. Other test and evaluation data are downloaded at run time and are not part of this repository:
+11. Other test and evaluation data are downloaded at run time and are not part of this repository:
    OLMoE-1B-7B (Allen Institute for AI, Apache-2.0), WikiText-2 (CC BY-SA 3.0),
    Project Gutenberg texts (public domain in the US).

@@ -61,7 +61,7 @@ jobs:
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
       # the release binary carries both GPU backends (--gpu on: llama.cpp's Vulkan code first);
       # they stay off unless asked for
-      - run: cargo build --release --workspace --locked --features tidal-cli/vulkan,tidal-cli/gpu
+      - run: cargo build --release --workspace --locked --features tidal-cli/vulkan,tidal-cli/gpu,tidal-cli/npu
       - name: Test (tags only; ci.yml tests every push)
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
@@ -101,7 +101,7 @@ jobs:
           imports=$("/c/Program Files/LLVM/bin/llvm-readobj" --coff-imports tidal-windows-x86_64.exe)
           echo "$imports" | grep -E '^(Delay)?Import|^ +Name:'
           # everything before the delay-loaded section must be there when the program starts
-          if echo "$imports" | awk '/^DelayImport/{d=1} /^Import/{d=0} !d' | grep -iE 'Name: *(vulkan-1|vcruntime|msvcp)'; then
+          if echo "$imports" | awk '/^DelayImport/{d=1} /^Import/{d=0} !d' | grep -iE 'Name: *(vulkan-1|xrt_coreutil|vcruntime|msvcp)'; then
             echo "::error::tidal.exe would not start on a PC without the DLLs above"; exit 1
           fi
       - name: Unpack the PC kit and start tidal.exe
@@ -114,6 +114,11 @@ jobs:
           .\tidal.exe devices --gpu
           # 1: tidal's own "no GPU found"; anything else is a crash
           if ($LASTEXITCODE -notin 0, 1) { throw "tidal devices --gpu crashed ($LASTEXITCODE)" }
+          .\tidal.exe npu
+          if ($LASTEXITCODE -ne 1) { throw "tidal npu crashed ($LASTEXITCODE)" }
+          powershell -ExecutionPolicy Bypass -File .\tidal-npu.ps1 -Work "$env:RUNNER_TEMP\kit"
+          # 2: the script's own "no AMD NPU driver found"
+          if ($LASTEXITCODE -ne 2) { throw "tidal-npu.ps1 failed ($LASTEXITCODE)" }
           powershell -ExecutionPolicy Bypass -File .\tidal-laptop.ps1 -Step check -Work "$env:RUNNER_TEMP\kit"
           exit $LASTEXITCODE
 

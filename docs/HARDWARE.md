@@ -1,7 +1,8 @@
 # CPU, GPU and NPU
 
 Status: CPU is built and measured. GPU experts are built and checked on a software Vulkan driver,
-not yet on a real GPU. The NPU path is a plan.
+not yet on a real GPU. NPU prompt reading is built and checked on an emulated NPU, not yet on a
+real one.
 
 ## The first target laptop
 
@@ -121,6 +122,43 @@ Checked on lavapipe: GPU vs CPU on tiny OLMoE, Mixtral and Qwen3-MoE models (pre
 replayed session), and OLMoE perplexity (RESULTS.md). Its speed on the Radeon 820M is unmeasured;
 the PC kit's `gpu` step runs it (`g7`, `g8`).
 
+## NPU prompt reading (built, checked on an emulated NPU only)
+
+    cargo build --release -p tidal-cli --features npu        # Windows, for the real NPU
+    tidal npu                                                # short check, needs no model
+    tidal npu --pack olmoe.tidal                             # and prompts with and without it
+    tidal run --pack olmoe.tidal --npu on --prompt "..."     # off by default
+
+For AMD chips with an XDNA 2 NPU (Ryzen AI 300 and Max). The NPU only takes part in prompts:
+
+- In each layer, the experts that most of the prompt's tokens chose run on the NPU while the CPU
+  runs the others. The NPU's program always works on 512 rows, so an expert with 300 tokens costs
+  it as much as one with 3; Tidal measures both sides' speed and moves the cut so that they finish
+  together. Giving the busiest experts to the faster device follows KTransformers and Fiddler.
+- The NPU program is FastFlowLM's `dequant_mm_Q4_1_bfp16` (MIT, vendor/fastflowlm). It multiplies by
+  4-bit weights as stored, so no 16-bit copy of the model is needed. Tidal's two planes convert to
+  its format with only the scale and minimum of each 64 weights rounded from 11 to 8 bits.
+- That is a second copy of the experts in RAM (OLMoE: 4.1 GB, `--npu-gb`). With less room each
+  layer keeps the experts it met first there, and the CPU runs the rest.
+- AMD's runtime comes with the NPU driver and is loaded on first use, so the same tidal.exe runs
+  on PCs without an NPU. If the NPU fails or does not answer within 2 seconds, Tidal prints a
+  warning and the CPU does everything.
+
+`--npu emulate` does the NPU's arithmetic on the CPU, with its rounding: 8 values share one exponent
+and keep 8 bits. OLMoE-1B-7B-0125-Instruct read 2,048 tokens of docs/DESIGN.md with 94% of the
+expert work emulated: perplexity 36.28, against 36.34 on the CPU's own int8 kernels; the most likely
+next token was the same for 94% of positions.
+
+Not known yet: speed. FastFlowLM measured 15 trillion operations a second for this program on a
+Ryzen AI Max+ 395, which has faster memory than the target laptop. Its layouts and instructions
+here were written from its source and not compared with its own output. `tidal npu` compares
+results on the real NPU first and stops if they are wrong.
+
+Two checks shaped this. Guessing tokens on the NPU for the CPU to check was measured first and left
+out: on OLMoE it could add at most about 15%, because checking several tokens at once reads several
+times more experts. And a prompt is read before writing starts, so this shortens the wait for the
+first word, not the time per word.
+
 ## Plan
 
 1. Measure first (in the PC kit): llama.cpp CPU vs llama.cpp Vulkan on the 820M for the same
@@ -130,8 +168,8 @@ the PC kit's `gpu` step runs it (`g7`, `g8`).
    (`crates/tidal-core/src/ggml.rs`). The next step is to hand prefill matmuls to a ggml backend
    (Vulkan, CUDA) and keep decode on the CPU, with the CPU path as the fallback when no device
    is found.
-3. NPU prefill: either FastFlowLM's open kernels or the XDNA2 ggml backend, behind the same
-   interface as step 2. Windows needs the FastFlowLM route.
+3. (Partly done: experts, above.) NPU prefill: measure it on the laptop, then attention, and
+   prompts of one agent on the NPU while the CPU writes for another.
 4. Data-center GPUs: the same split, with the base planes in VRAM and refinement planes streamed
    from host RAM or NVMe. This is where Tidal's byte savings should matter most.
 

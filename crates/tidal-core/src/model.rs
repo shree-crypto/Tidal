@@ -308,6 +308,9 @@ type ExpertUse = (usize, f32, usize);
 /// for a complete record).
 type Planes = (Arc<AlignedBuf>, usize);
 
+/// An expert to run in a layer, its uses, and its refinement planes if they are in RAM.
+type Planned = (usize, Vec<ExpertUse>, Option<Planes>);
+
 /// Where a dense tensor sits in [`Model::dense`].
 #[derive(Clone, Copy)]
 struct DenseRec {
@@ -359,6 +362,9 @@ pub struct Model {
     /// the whole forward pass on the GPU (see gpu_graph.rs)
     #[cfg(feature = "ggml-gpu")]
     pub graph: Option<crate::gpu_graph::GraphGpu>,
+    /// busy experts of prefill passes on the NPU (see npu/mod.rs)
+    #[cfg(feature = "npu")]
+    pub npu: Option<crate::npu::Experts>,
 }
 
 /// Rate control state, carried from one decode pass to the next (`RunOpts::rate_reservoir`).
@@ -626,7 +632,63 @@ impl Model {
             gpu_share: 1.0,
             #[cfg(feature = "ggml-gpu")]
             graph: None,
+            #[cfg(feature = "npu")]
+            npu: None,
         })
+    }
+
+    /// Run the busiest experts of prefill passes on the NPU (or `npu::soft::Soft`), which keeps
+    /// up to `bytes` of 4-bit experts in its own format. Returns a description of the device.
+    #[cfg(feature = "npu")]
+    pub fn enable_npu(
+        &mut self,
+        dev: std::sync::Arc<dyn crate::npu::Device>,
+        bytes: usize,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            self.layers == (0..self.cfg.layers),
+            "the NPU runs experts of whole models only, not of a pipeline stage"
+        );
+        let c = &self.cfg;
+        let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
+        let shape = crate::experts_gpu::Shape {
+            layers: c.layers,
+            experts: c.experts,
+            hidden: c.hidden,
+            inter: c.inter,
+            base_rec: self.store.base_rec,
+            low_payload: self.store.low_payload,
+            eoff_base,
+            eoff_low,
+        };
+        let npu = crate::npu::Experts::new(dev, shape, bytes)?;
+        if npu.holds_all() {
+            // once at start, so that the first prompt does not wait for it
+            npu.load_all(|l, e| self.expert_rows(l, e, self.store.fetch_blocking(l, e)))?;
+        }
+        let info = npu.info();
+        self.npu = Some(npu);
+        Ok(info)
+    }
+
+    /// Copies of an expert's planes, row by row (they may be interleaved in RAM).
+    #[cfg(feature = "npu")]
+    fn expert_rows(
+        &self,
+        l: usize,
+        e: usize,
+        low: Option<Arc<AlignedBuf>>,
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut base = self.store.base(l, e).to_vec();
+        let mut low = low.map(|b| b.as_slice().to_vec());
+        if self.store.panels() {
+            let (h, i) = (self.cfg.hidden, self.cfg.inter);
+            panel::expert_base(&mut base, h, i, false);
+            if let Some(low) = &mut low {
+                panel::expert_low_rows(low, h, i);
+            }
+        }
+        (base, low)
     }
 
     /// Run experts on the GPU. `backend`: "ggml" (llama.cpp's Vulkan or CUDA code, the
@@ -1055,7 +1117,6 @@ impl Model {
         pc: &mut PassCtx,
     ) -> Vec<f32> {
         let cfg = &self.cfg;
-        let h = cfg.hidden;
         let mut routes = self.route(l, x, n);
         if let Some(h) = &opts.hook {
             if let Some(y) = h.0.layer(self, l, x, n, decode, &mut routes) {
@@ -1152,7 +1213,7 @@ impl Model {
         // decide precision per expert. Blocking modes fetch inside the parallel loop below, so
         // experts whose planes are ready run while other reads are still in flight (PagedMoE
         // section 7.2) instead of every read finishing before any expert starts.
-        let mut plan: Vec<(usize, Vec<ExpertUse>, Option<Planes>)> = Vec::with_capacity(by_e.len());
+        let mut plan: Vec<Planned> = Vec::with_capacity(by_e.len());
         if blocking {
             // queue every read first so the reader threads work in parallel
             for &e in by_e.keys() {
@@ -1260,7 +1321,113 @@ impl Model {
             // the total order (the standard library then panics)
             plan.sort_by_cached_key(|p| self.store.state(l, p.0) != 2);
         }
+        #[cfg(feature = "npu")]
+        if let Some(npu) = self.npu.as_ref().filter(|npu| !decode && !npu.stopped()) {
+            return self.run_plan_with_npu(npu, l, plan, x, n, blocking, opts, pc);
+        }
+        self.run_plan(l, plan, x, n, decode, blocking, opts, pc)
+    }
 
+    /// Prefill: the busiest experts on the NPU and the others on the CPU (or GPU) at the same
+    /// time. Experts on the NPU always have both planes.
+    #[cfg(feature = "npu")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_plan_with_npu(
+        &self,
+        npu: &crate::npu::Experts,
+        l: usize,
+        mut plan: Vec<Planned>,
+        x: &[f32],
+        n: usize,
+        blocking: bool,
+        opts: &RunOpts,
+        pc: &mut PassCtx,
+    ) -> Vec<f32> {
+        // busiest first; of the experts the NPU has or has room for, it takes as many as keep
+        // both sides equally busy
+        plan.sort_by_key(|p| std::cmp::Reverse(p.1.len()));
+        let mut room = npu.room(l);
+        let (mut plan, mut rest): (Vec<_>, Vec<_>) = plan.into_iter().partition(|p| {
+            let has = npu.has(l, p.0);
+            let fits = has || room > 0;
+            room -= (fits && !has) as usize;
+            fits
+        });
+        let tokens: Vec<usize> = plan.iter().map(|p| p.1.len()).collect();
+        let others = rest.iter().map(|p| p.1.len()).sum();
+        rest.extend(plan.split_off(npu.split(&tokens, others)));
+        let missing: Vec<usize> = (0..plan.len())
+            .filter(|&i| !npu.has(l, plan[i].0))
+            .collect();
+        if blocking {
+            for &i in &missing {
+                let low = self.store.fetch_blocking(l, plan[i].0);
+                plan[i].2 = low.map(|b| (b, self.store.nb));
+            }
+        }
+        let load = |&i: &usize| match &plan[i].2 {
+            // complete planes only; a prefix of channel bundles stays on the CPU
+            Some((low, k)) if *k == self.store.nb => {
+                let (base, low) = self.expert_rows(l, plan[i].0, Some(low.clone()));
+                npu.load(l, plan[i].0, &base, low.as_deref())
+            }
+            _ => Ok(()),
+        };
+        let loaded = missing.par_iter().map(load).collect::<Result<()>>();
+        let (plan, stay): (Vec<_>, _) = plan.into_iter().partition(|p| npu.has(l, p.0));
+        rest.extend(stay);
+
+        let rows: Vec<Vec<usize>> = plan
+            .iter()
+            .map(|p| p.1.iter().map(|u| u.0).collect())
+            .collect();
+        let jobs: Vec<_> = plan
+            .iter()
+            .zip(&rows)
+            .map(|(p, rows)| crate::npu::Job { expert: p.0, rows })
+            .collect();
+        let rest_rows = rest.iter().map(|p| p.1.len()).sum();
+        let (ys, mut out) = std::thread::scope(|sc| {
+            let ys = sc.spawn(|| loaded.and_then(|_| npu.run(l, &jobs, x)));
+            let t = Instant::now();
+            let out = self.run_plan(l, rest, x, n, false, blocking, opts, pc);
+            npu.cpu_took(rest_rows, t.elapsed());
+            (ys.join().expect("NPU thread panicked"), out)
+        });
+        match ys {
+            Ok(ys) => {
+                let h = self.cfg.hidden;
+                for (p, y) in plan.iter().zip(&ys) {
+                    for (u, y) in p.1.iter().zip(y.chunks_exact(h)) {
+                        let o = &mut out[u.0 * h..(u.0 + 1) * h];
+                        o.iter_mut().zip(y).for_each(|(o, y)| *o += u.1 * y);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("warning: the NPU failed ({e:#}); the CPU continues alone");
+                npu.give_up();
+                let ys = self.run_plan(l, plan, x, n, false, blocking, opts, pc);
+                out.iter_mut().zip(&ys).for_each(|(o, y)| *o += y);
+            }
+        }
+        out
+    }
+
+    /// Run the planned experts of layer `l` and add up each token's outputs.
+    #[allow(clippy::too_many_arguments)]
+    fn run_plan(
+        &self,
+        l: usize,
+        #[cfg_attr(not(feature = "gpu-any"), allow(unused_mut))] mut plan: Vec<Planned>,
+        x: &[f32],
+        n: usize,
+        decode: bool,
+        blocking: bool,
+        opts: &RunOpts,
+        pc: &mut PassCtx,
+    ) -> Vec<f32> {
+        let (h, nb) = (self.cfg.hidden, self.store.nb);
         // decode counters for blocking modes, once the planes are known
         let count_blocking = |uses: &[ExpertUse], refined: bool| {
             if decode && blocking {
