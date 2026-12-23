@@ -14,7 +14,7 @@ fn main() -> anyhow::Result<()> {
     let mut m = Model::load(std::path::Path::new(&a[1]), 8_000_000_000, 4, true)?;
     #[cfg(feature = "ggml-gpu")]
     if std::env::var_os("TIDAL_GPU_GRAPH").is_some() {
-        println!("{}", m.enable_gpu_graph(1024, 1)?);
+        println!("{}", m.enable_gpu_graph(1024, 1, 0)?);
     }
     let ids = std::fs::read_to_string(&a[2])?
         .split(',')
