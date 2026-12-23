@@ -2063,7 +2063,7 @@ impl Model {
         opts: &RunOpts,
         all_logits: bool,
     ) -> Vec<Vec<f32>> {
-        self.forward_batch_inner(sessions, toks, opts, all_logits, true)
+        self.forward_batch_inner(sessions, toks, opts, all_logits, Some(false))
     }
 
     /// One forward pass over tokens from several sessions at once (continuous batching, as in
@@ -2077,7 +2077,52 @@ impl Model {
         opts: &RunOpts,
         all_logits: bool,
     ) -> Vec<Vec<f32>> {
-        self.forward_batch_inner(sessions, toks, opts, all_logits, false)
+        self.forward_batch_inner(sessions, toks, opts, all_logits, None)
+    }
+
+    /// As [`Model::forward_batch`], for decode steps that carry guessed tokens
+    /// ([`crate::spec`]): the decode precision and SSD budget apply to every token, although a
+    /// session may have several. Returns the logits of every token.
+    pub fn decode_batch(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        opts: &RunOpts,
+    ) -> Vec<Vec<f32>> {
+        self.forward_batch_inner(sessions, toks, opts, true, Some(true))
+    }
+
+    /// The logits after `t`, the token just written: from the last pass if it guessed `t`, or
+    /// else from a pass over `t` and new guesses. On the CPU
+    /// the logits are bit for bit what one pass per token gives (in Tidal mode, up to which
+    /// refinements arrive in time, as always); a GPU may round a longer pass differently.
+    /// Call [`Session::rollback`] with [`crate::spec::Guesser::held`] tokens fewer when done
+    /// before the session is used in another way.
+    pub fn next_logits(
+        &self,
+        sess: &mut Session,
+        t: u32,
+        opts: &RunOpts,
+        g: &mut crate::spec::Guesser,
+    ) -> Vec<f32> {
+        let len = sess.kv.len - g.held();
+        if let Some(logits) = g.ready(t) {
+            return logits;
+        }
+        // shortcut: the session's working set (`mass`) keeps the rejected guesses' gate mass; it
+        // only ranks reads ahead, and decays within some tens of tokens
+        sess.rollback(len);
+        #[allow(unused_mut)]
+        let mut ctx = self.cfg.max_ctx;
+        #[cfg(feature = "ggml-gpu")]
+        if let Some(gpu) = &self.graph {
+            ctx = ctx.min(gpu.ctx_len);
+        }
+        let toks = g.plan(t, ctx.saturating_sub(len + 1));
+        let batch: Vec<(usize, u32)> = toks.iter().map(|&t| (0, t)).collect();
+        let t0 = Instant::now();
+        let rows = self.decode_batch(&mut [sess], &batch, opts).pop().unwrap();
+        g.ran(&toks, rows, Some(t0.elapsed().as_secs_f64()))
     }
 
     fn forward_batch_inner(
@@ -2086,9 +2131,9 @@ impl Model {
         toks: &[(usize, u32)],
         opts: &RunOpts,
         all_logits: bool,
-        force_prefill: bool,
+        decode: Option<bool>,
     ) -> Vec<Vec<f32>> {
-        match self.forward_stage(sessions, toks, None, opts, all_logits, force_prefill) {
+        match self.forward_stage(sessions, toks, None, opts, all_logits, decode) {
             StageOut::Logits(v) => v,
             StageOut::Hidden(_) => panic!(
                 "this model holds layers {}..{} of {}; run it through forward_stage",
@@ -2101,9 +2146,9 @@ impl Model {
     /// this stage's first layer (`[toks.len(), hidden]`), or `None` on the first stage, which
     /// embeds the tokens. A stage that ends before the last layer returns the hidden state
     /// leaving it; the last stage returns logits. Each stage keeps the KV of its own layers in
-    /// its sessions, so only `hidden` floats per token cross a stage boundary. `force_prefill`
-    /// applies the prefill precision policy even to one token per session, as
-    /// [`Model::prefill_batch`] does.
+    /// its sessions, so only `hidden` floats per token cross a stage boundary. `decode` says
+    /// whether the decode or the prefill precision policy applies; `None` picks decode for one
+    /// token per session and prefill otherwise.
     pub fn forward_stage(
         &self,
         sessions: &mut [&mut Session],
@@ -2111,7 +2156,7 @@ impl Model {
         input: Option<&[f32]>,
         opts: &RunOpts,
         all_logits: bool,
-        force_prefill: bool,
+        decode: Option<bool>,
     ) -> StageOut {
         let cfg = &self.cfg;
         let n = toks.len();
@@ -2126,8 +2171,8 @@ impl Model {
                 p
             })
             .collect();
-        // one token per session is decode; anything longer is prefill
-        let decode = !force_prefill && count.iter().all(|&c| c <= 1);
+        // unless the caller says, one token per session is decode; anything longer is prefill
+        let decode = decode.unwrap_or_else(|| count.iter().all(|&c| c <= 1));
         // the per-token SSD budget scales with the batch in decode; prefill gets one token's worth
         let total = if decode {
             opts.budget_bytes.saturating_mul(n)
@@ -2285,7 +2330,7 @@ impl Model {
                         x.copy_from_slice(&q[at(i)..at(i) + hd]);
                     }
                     let kv = &sessions[toks[r.start].0].kv;
-                    kv.attend_run(kl, qh, h, cfg.heads, pos[r.start] + 1, out);
+                    kv.attend_run(kl, qh, h, cfg.heads, pos[r.start] + 1, decode, out);
                     for (i, x) in r.zip(out.chunks(hd)) {
                         // SAFETY: head `h` of token `i` in `att`, which holds `n * heads * hd`
                         // floats; no other unit touches it.

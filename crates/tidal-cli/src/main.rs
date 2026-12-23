@@ -92,6 +92,9 @@
 //!                              when needed, outside --budget-mb and --mem-gb. The first run
 //!                              writes base.panels.bin into the pack (as large as base.bin, which
 //!                              is then needed only by --base ram). CPU only
+//!   --draft 0                  run/gen/serve: most tokens guessed ahead per pass, looked up in the
+//!                              text so far; same text, fewer passes, off by itself when it
+//!                              does not pay (0: never guess)
 //!   --readers 4                SSD reader threads
 //!   --direct on|off            unbuffered SSD reads (default on)
 //!   --threads N                compute threads (default: all cores)
@@ -139,6 +142,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
+use tidal_core::spec::Guesser;
 
 /// `tidal CMD --key value ...`; a flag with no value (or followed by another flag) reads as "on".
 struct Args {
@@ -556,7 +560,7 @@ fn cmd_gen(a: &Args) -> Result<()> {
         base: opts,
     };
     let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
-    tasks::gen(&r, &prompts, &mut out)
+    tasks::gen(&r, &prompts, a.n("draft", 0)?, &mut out)
 }
 
 fn cmd_bundle_order(a: &Args) -> Result<()> {
@@ -595,6 +599,7 @@ fn cmd_run(a: &Args) -> Result<()> {
     let tp = t0.elapsed().as_secs_f64();
     let b0 = m.store.stats.bytes_read.load(Relaxed);
     let mut out = Vec::new();
+    let mut guess = Guesser::new(a.n("draft", 0)?, &ids);
     let t1 = Instant::now();
     for _ in 0..n {
         let t = argmax(&logits);
@@ -602,7 +607,7 @@ fn cmd_run(a: &Args) -> Result<()> {
             break;
         }
         out.push(t);
-        logits = m.forward(&mut s, &[t], &opts, false);
+        logits = m.next_logits(&mut s, t, &opts, &mut guess);
     }
     let td = t1.elapsed().as_secs_f64();
     println!(
@@ -622,6 +627,16 @@ fn cmd_run(a: &Args) -> Result<()> {
         100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
         (m.store.stats.bytes_read.load(Relaxed) - b0) as f64 / 1e6 / (out.len().max(1)) as f64
     );
+    if guess.guessed > 0 {
+        let (one, more) = guess.cost();
+        eprintln!(
+            "{} passes, {} tokens guessed; a pass takes {:.1} ms and {:.1} ms more per guess",
+            guess.passes,
+            guess.guessed,
+            one * 1e3,
+            more * 1e3
+        );
+    }
     Ok(())
 }
 

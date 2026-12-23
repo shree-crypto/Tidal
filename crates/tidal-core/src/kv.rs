@@ -641,7 +641,9 @@ impl KvCache {
     }
 
     /// Head `h` of consecutive tokens: query `i` (`head_dim` long) sees the first `n0 + i`
-    /// positions of `layer`. At most [`RUN`] queries.
+    /// positions of `layer`. At most [`RUN`] queries. `alone`: give bit for bit what each query
+    /// gives in a run of its own, which a decode step with guessed tokens needs: later layers
+    /// round to 8 bits and pick experts, so even the last bit of a float can change the text.
     pub(crate) fn attend_run(
         &self,
         layer: usize,
@@ -649,11 +651,16 @@ impl KvCache {
         h: usize,
         heads: usize,
         n0: usize,
+        alone: bool,
         out: &mut [f32],
     ) {
         let hd = self.head_dim;
         // for fewer queries of a packed cache, `attend_head` on the packed form is faster
-        let min_q = if self.mode == KvMode::F32 { 1 } else { 4 };
+        let min_q = match self.mode {
+            KvMode::F32 => 1,
+            _ if alone => usize::MAX / hd,
+            _ => 4,
+        };
         #[cfg(target_arch = "x86_64")]
         if q.len() >= min_q * hd && crate::quant::has_avx2() {
             let (kb, vb) = self.tok_bytes();
@@ -1339,7 +1346,7 @@ mod tests {
                     .collect();
                 for h in 0..heads {
                     let (mut got, mut want) = (vec![0f32; q.len()], vec![0f32; q.len()]);
-                    c.attend_run(0, &q, h, heads, n0, &mut got);
+                    c.attend_run(0, &q, h, heads, n0, false, &mut got);
                     for (i, (q, o)) in q.chunks(hd).zip(want.chunks_mut(hd)).enumerate() {
                         c.attend_head(0, q, h, heads, n0 + i, o);
                     }
