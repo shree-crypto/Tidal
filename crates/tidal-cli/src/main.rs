@@ -10,8 +10,9 @@
 //!   tidal ppl    --pack DIR --text FILE [--ctx 512] [--prefix 64] [--max-tokens N] [run options]
 //!   tidal logits --pack DIR --ids 1,2,3 | --text-in TEXT  --out FILE.json  [--stepwise on] [run options]
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
-//!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks 4096]  (agents share a system prompt; reuse its KV blocks)
+//!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks N]  (agents share a system prompt; reuse its KV blocks)
 //!                [--ctx 4096] [--reserve-mb 300] [--guard 0.25] [--spill-dir DIR] [--outs FILE.json] [--show on]
+//!                [--warm on]  (read every refinement that fits before the clock starts, as llama-bench's warmup run does)
 //!                [--lend-min-pause N]  (lend only pauses predicted to last N+ steps; 0: always lend)
 //!                [--spill incremental|full]  (incremental: a pause writes only the KV added since the last one)
 //!                [--kv-account reserve|used]  (used: charge each agent its KV pages, not --ctx; the cache
@@ -480,11 +481,19 @@ fn cmd_tasks(a: &Args) -> Result<()> {
     tasks::run(&r, &prompt, &tasks, &taus, &mut out)
 }
 
+/// `--prefix-blocks`, or as many blocks of this model's KV as fit 1 GiB: with a fixed count, f32
+/// KV held 17 GB for OLMoE.
+fn prefix_blocks(a: &Args, m: &Model, kv: KvMode) -> Result<usize> {
+    let block = tidal_core::kv::BLOCK * m.new_session(kv).kv.bytes_per_token();
+    a.n("prefix-blocks", ((1usize << 30) / block).max(1))
+}
+
 fn cmd_gen(a: &Args) -> Result<()> {
     let mut m = load_model(a)?;
     let kv = kv_mode(a)?;
     if a.on("prefix-cache", true) {
-        m.enable_prefix_cache(kv, a.n("prefix-blocks", 4096usize)?);
+        let cap = prefix_blocks(a, &m, kv)?;
+        m.enable_prefix_cache(kv, cap);
     }
     let tk = tokenizer(Path::new(&a.req("pack")?))?;
     let opts = run_opts(a)?;
@@ -806,7 +815,9 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let prefix_cache = a.on("prefix-cache", false);
     let shared_prefix = a.on("shared-prefix", false);
     if prefix_cache {
-        m.enable_prefix_cache(kv_mode(a)?, a.n("prefix-blocks", 4096usize)?);
+        let kv = kv_mode(a)?;
+        let cap = prefix_blocks(a, &m, kv)?;
+        m.enable_prefix_cache(kv, cap);
     }
     let mut opts = run_opts(a)?;
     let pack = PathBuf::from(a.req("pack")?);
@@ -937,6 +948,16 @@ fn cmd_bench(a: &Args) -> Result<()> {
         eng.kv_reserve as f64 / 1e6,
         lending
     );
+    // as llama-bench's warmup run: read every expert's refinement that fits before the clock starts
+    if a.on("warm", false) {
+        let (store, cfg) = (&eng.model.store, &eng.model.cfg);
+        for l in 0..cfg.layers {
+            for e in 0..cfg.experts {
+                store.fetch_blocking(l, e);
+            }
+        }
+        store.drain();
+    }
     // Time prompt forward passes and prefix reuse. Wait for speculative reads before
     // taking the prefill I/O snapshot, and report the wait separately.
     let prefill_start_bytes = eng.model.store.stats.bytes_read.load(Relaxed);
@@ -1214,7 +1235,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
         "lend_skipped": ls.lend_skipped, "resume_wait_s": ls.resume_wait_s, "resume_wait_max_s": ls.resume_wait_max_s,
         "spill": a.s("spill", "incremental"),
         "direct_io": eng.model.store.direct, "io": eng.model.store.io_name(), "kernels": quant::simd_name(),
-        "threads": rayon::current_num_threads(),
+        "threads": rayon::current_num_threads(), "warm": a.on("warm", false),
         "gpu": gpu_info(&eng.model), "gpu_uploads": gpu_misses(&eng.model), "gpu_share": a.s("gpu-share", "1.0"),
         "priority": priority, "fg_share": if priority { fg_share } else { 0.0 },
         "cand_refined_pct_per_agent": per_agent,

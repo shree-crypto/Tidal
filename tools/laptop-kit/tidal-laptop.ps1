@@ -123,8 +123,8 @@ function Get-LlamaCpp {
 function Step-Pack {
   $ErrorActionPreference = 'Continue' # with Stop, Windows PowerShell ends the script at the first line a program writes to a redirected stderr
   if(Test-Path (Join-Path $Pack 'tidal.json')){ Log 'Pack exists'; return }
-  Log 'Packing OLMoE into the Tidal layout (2-bit base planes + 2-bit refinement planes, llama.cpp Q4_K dense weights, searched scales; about 15 minutes)'
-  & $Tidal pack --src $Ck --out $Pack --dense q4k --quant search 2>&1 | ForEach-Object { Log "  $_" }
+  Log 'Packing OLMoE into the Tidal layout (2-bit base planes + 2-bit refinement planes, llama.cpp Q4_K dense weights)'
+  & $Tidal pack --src $Ck --out $Pack --dense q4k 2>&1 | ForEach-Object { Log "  $_" }
   if($LASTEXITCODE -ne 0){ throw 'pack failed' }
 }
 

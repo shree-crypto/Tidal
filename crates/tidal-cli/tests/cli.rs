@@ -244,6 +244,65 @@ fn run_ppl_and_bench() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Scoring a task's answer must not change what the model then writes, and `--warm on` must leave
+/// nothing to read from the SSD.
+#[test]
+fn gen_scores_answers_and_bench_starts_warm() {
+    let root = temp_dir("cli-gen");
+    let pack = packed(&root, "bf16");
+    let p = pack.to_str().unwrap();
+    let (tasks, out) = (root.join("t.jsonl"), root.join("o.jsonl"));
+    let task = |answer: serde_json::Value| serde_json::json!({"id": "a", "prompt": "w5 w6 w7 w8", "max_tokens": 4, "answer": answer});
+    let lines = [task("w9 w10 w11".into()), task(serde_json::Value::Null)];
+    std::fs::write(&tasks, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+    let (tasks, o) = (tasks.to_str().unwrap(), out.to_str().unwrap());
+    // no prefix cache, so both rows run the same prompt pass
+    ok(&[
+        "gen",
+        "--pack",
+        p,
+        "--prompts",
+        tasks,
+        "--out",
+        o,
+        "--mode",
+        "full",
+        "--prefix-cache",
+        "off",
+    ]);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows[0]["text"], rows[1]["text"]);
+    assert_eq!(rows[0]["gen_tokens"], rows[1]["gen_tokens"]);
+    assert!(rows[0]["answer_nll"].as_f64().unwrap() > 0.0);
+    assert!(rows[1]["answer_nll"].is_null());
+    let spill = root.join("spill");
+    let report: serde_json::Value = serde_json::from_str(&ok(&[
+        "bench",
+        "--pack",
+        p,
+        "--agents",
+        "1",
+        "--tokens",
+        "4",
+        "--ctx",
+        "256",
+        "--mode",
+        "full",
+        "--warm",
+        "on",
+        "--spill-dir",
+        spill.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert_eq!(report["prefill_ssd_mb"].as_f64(), Some(0.0));
+    assert_eq!(report["ssd_mb_per_token"].as_f64(), Some(0.0));
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn bad_options_give_clear_errors() {
     let root = temp_dir("cli-errors");
