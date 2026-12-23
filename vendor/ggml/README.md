@@ -26,5 +26,8 @@ With the `vulkan` or `cuda` feature, `build.rs` builds the ggml core and the bac
 `crates/tidal-core/csrc/ggml_gpu.c` and `crates/tidal-core/src/ggml_gpu.rs`. The other ggml
 backends (Metal, SYCL, CANN, OpenCL and so on) are not vendored.
 
-Changes made here: none. If a file must change to fix a build or a bug, list the change in this
-file.
+Changes made here (list every change to a vendored file):
+
+- `src/ggml-vulkan/ggml-vulkan.cpp`: `ggml_vk_use_mul_mat_vec_id` reads its token limit (upstream:
+  8) from `GGML_VK_MUL_MAT_VEC_ID_MAX` when set, so the PC kit can measure where the matrix-matrix
+  expert kernel overtakes the matrix-vector one on a given GPU. Unset, behaviour is upstream's.

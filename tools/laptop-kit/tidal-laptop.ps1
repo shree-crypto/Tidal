@@ -15,8 +15,9 @@ Steps: check | setup | pack | bench | gpu | gpuquick | gpusweep | quality | llam
              .\tidal-laptop.ps1 -Step gpuquick -Work X:\tidal-kit -Repeats 3
   gpusweep = GPU speed only, downloads nothing: Tidal's whole forward pass and llama.cpp's Vulkan
              llama-bench under each of llama.cpp's Vulkan switches in turn (integer-dot matrix-vector on
-             or off, fused ops off, cooperative matrices off, host-visible memory off), then llama.cpp's
-             cost of a pass at 1, 2, 4 and 8 tokens. About 15 minutes; plug the laptop in. Example:
+             or off, fused ops off, cooperative matrices off, host-visible memory off), then the cost of
+             one pass of 1-8 tokens in Tidal (both expert kernels) and llama.cpp. About 20 minutes; plug
+             the laptop in. Example:
              .\tidal-laptop.ps1 -Step gpusweep -Work X:\tidal-kit
   glimmer = optional: Muse-Glimmer 1.5 30B (dense, 10.7 GB download) on llama.cpp CPU and iGPU
   tasks = optional: tool-call tasks for selective escalation, then 40 of them on battery for energy
@@ -285,6 +286,15 @@ function Step-GpuSweep {
     $d = @($_.Group | ForEach-Object { [double]$_.decode_tok_s })
     Log ("  {0}: {1} tok/s" -f $_.Name, (($d | ForEach-Object { '{0:N2}' -f $_ }) -join ' / '))
   }
+  # Tidal's cost of one pass of n tokens (what guess-ahead pays to check n guesses), with the
+  # matrix-vector expert kernel up to 8 tokens (upstream) and with the matrix-matrix one from 2
+  foreach($mx in @('8','1')){
+    $env:GGML_VK_MUL_MAT_VEC_ID_MAX = $mx
+    $out = Join-Path $Res "gs-tidal-pass-cost-vecmax$mx.json"
+    & $Tidal pass-cost --pack $Pack --threads $Threads --ns 1,2,3,4,5,8 --reps 5 --mode full --cache-mb 1700 --gpu-graph on --gpu-ctx 1024 2> "$out.err" | Set-Content $out
+    Log "  Tidal pass cost (expert kernel vec up to $mx tokens): $(Get-Content $out -Raw)"
+  }
+  Remove-Item Env:\GGML_VK_MUL_MAT_VEC_ID_MAX
   if($vbb -and (Test-Path $q4)){
     Log 'GPU sweep: llama.cpp pass cost at 1, 2, 4 and 8 tokens at once (gs-llama-batched.txt)'
     & $vbb.FullName -m $q4 -c 4096 -npp 64 -ntg 32 -npl 1,2,4,8 -ngl 99 *> (Join-Path $Res 'gs-llama-batched.txt')

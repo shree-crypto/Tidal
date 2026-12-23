@@ -8,6 +8,7 @@
 //!                (rank each expert's channels by refinement error on real text, for pack --channel-order)
 //!   tidal run    --pack DIR --prompt TEXT [--n 64] [run options]
 //!   tidal ppl    --pack DIR --text FILE [--ctx 512] [--prefix 64] [--max-tokens N] [run options]
+//!   tidal pass-cost --pack DIR [--ns 1,2,3,4,5,8] [--reps 5] [--prompt-len 64] [run options]
 //!   tidal logits --pack DIR --ids 1,2,3 | --text-in TEXT  --out FILE.json  [--stepwise on] [run options]
 //!   tidal bench  --pack DIR [--agents 4] [--tokens 64] [--pause-every 16] [--pause-len 8] [--lending on|off] [--batch on|off] [run options]
 //!                [--shared-prefix on] [--prefix-cache on] [--prefix-blocks N]  (agents share a system prompt; reuse its KV blocks)
@@ -463,6 +464,7 @@ fn main() -> Result<()> {
         "bundle-order" => cmd_bundle_order(&a),
         "run" => cmd_run(&a),
         "ppl" => cmd_ppl(&a),
+        "pass-cost" => cmd_pass_cost(&a),
         "logits" => cmd_logits(&a),
         "bench" => cmd_bench(&a),
         "tasks" => cmd_tasks(&a),
@@ -637,6 +639,56 @@ fn cmd_run(a: &Args) -> Result<()> {
             more * 1e3
         );
     }
+    Ok(())
+}
+
+/// Time one forward pass of n tokens at once (as guess-ahead checks n guesses), for each n in
+/// `--ns`, after a `--prompt-len`-token prompt; each pass is rolled back so every one starts from
+/// the same position. Prints one JSON line with the median ms per pass for each n.
+fn cmd_pass_cost(a: &Args) -> Result<()> {
+    let m = load_model(a)?;
+    let opts = run_opts(a)?;
+    let ns: Vec<usize> = a
+        .s("ns", "1,2,3,4,5,8")
+        .split(',')
+        .map(|v| v.trim().parse::<usize>())
+        .collect::<std::result::Result<_, _>>()
+        .context("--ns is a list of token counts, like 1,2,4,8")?;
+    let reps: usize = a.n("reps", 5)?;
+    let plen: usize = a.n("prompt-len", 64)?;
+    let vocab = m.cfg.vocab as u32;
+    // fixed, ordinary-looking token ids: the cost does not depend on which tokens they are
+    let tok = |i: usize| ((i as u32).wrapping_mul(2_654_435_761) >> 8) % vocab.min(32_000);
+    let prompt: Vec<u32> = (0..plen).map(tok).collect();
+    let mut s = m.new_session(kv_mode(a)?);
+    m.prefill(&mut s, &prompt, &opts, false);
+    let base = s.kv.len;
+    let mut rows = Vec::new();
+    for &n in &ns {
+        anyhow::ensure!(n > 0, "--ns entries must be at least 1");
+        let toks: Vec<u32> = (0..n).map(|i| tok(plen + i)).collect();
+        let mut ms = Vec::new();
+        for r in 0..=reps {
+            let t0 = Instant::now();
+            m.forward(&mut s, &toks, &opts, true);
+            let dt = t0.elapsed().as_secs_f64() * 1e3;
+            s.rollback(base);
+            if r > 0 {
+                ms.push(dt); // the first pass of each n warms up and is not counted
+            }
+        }
+        ms.sort_by(|x, y| x.total_cmp(y));
+        let med = ms[ms.len() / 2];
+        eprintln!(
+            "{n} tokens per pass: {med:.2} ms ({:.2} ms per token)",
+            med / n as f64
+        );
+        rows.push(serde_json::json!({"n": n, "ms": med, "ms_per_token": med / n as f64}));
+    }
+    println!(
+        "{}",
+        serde_json::json!({"prompt_len": plen, "reps": reps, "mode": a.s("mode", "tidal"), "passes": rows})
+    );
     Ok(())
 }
 
