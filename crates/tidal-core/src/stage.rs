@@ -447,6 +447,7 @@ impl Stage {
         let kv = match rd.u8()? {
             0 => KvMode::F32,
             1 => KvMode::Q4,
+            2 => KvMode::K8V4,
             k => bail!("unknown KV mode {k}"),
         };
         let n = rd.u32()? as usize;
@@ -849,6 +850,7 @@ fn kv_code(k: KvMode) -> u8 {
     match k {
         KvMode::F32 => 0,
         KvMode::Q4 => 1,
+        KvMode::K8V4 => 2,
     }
 }
 

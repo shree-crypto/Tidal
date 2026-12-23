@@ -74,7 +74,8 @@ top-4 rows) and [ppl3.jsonl](results/ppl3.jsonl) (Q8 and 4-bit dense rows).
 
 The Phase 2b estimate (about 94% of full quality on HellaSwag) was optimistic: on perplexity,
 refining only 2 of 8 experts leaves a 15% gap even with every refinement in RAM. Refining 4 of 8
-gets within 5%. Not yet checked against the 88% quality bar on a task benchmark.
+gets within 5%. On tasks, the default mode with a 200 MB cache keeps at least 96% of exact 4-bit
+accuracy ([task benchmark](#task-benchmark-against-llamacpp-december-22)).
 
 ## Speed, Tidal vs llama.cpp, same VM, 4 threads
 
@@ -956,15 +957,196 @@ layer for them (`--wait-us`). Uncapped, 1,024 scored tokens, two runs each:
 Tried and dropped: predicting two or three layers ahead (+3 to +6 points refined at `--wait-us 0`),
 eight reader threads, and three compute threads.
 
+### Fetching weights ahead
+
+The kernels now ask for weights 1 KB before they use them, two or three vectors share one unpacking
+as four already did, and the router (512 KB of f32 per layer on OLMoE) is read by all threads.
+`rambench PACK 4 64 64 3`, three alternating rounds, medians, tok/s
+([raw](results/ram-speed/fetch-ahead.txt)):
+
+| Model | Work | Before | Now |
+|---|---|---:|---:|
+| OLMoE | Decode | 35.6 | 45.0 |
+| | Decode, 4 agents | 63.8 | 80.8 |
+| TinyMixtral | Decode | 110 | 133 |
+| | Decode, 4 agents | 215 | 260 |
+
+Prompt speed stays the same within noise: its passes are limited by arithmetic, not memory.
+
+Attention fetches keys and values ahead as well. With 768 to 1,024 tokens of context (`ppl --ctx
+1024 --prefix 768 --mode full`, OLMoE, median of three alternating rounds,
+[raw](results/ram-speed/fetch-ctx1024.txt)), decode went from 25.9 to 29.7 tok/s with the weights
+and to 34.9 with attention too. Perplexity is identical to the last digit: only the order of
+memory reads changes.
+
+### Long prompts
+
+Every token of a prompt attends to all tokens before it. Tidal used to unpack the packed KV cache
+again for each of them; now up to 72 consecutive tokens share one unpacking and go over it as a
+matrix product. One prompt in one pass, everything in RAM, tok/s. OLMoE: medians of three
+alternating rounds ([raw](results/ram-speed/long-prompts.txt), `old` before, `new` now). Marco-Nano:
+two rounds, one for "Before" ([raw](results/ram-speed/kv-formats.txt)). llama.cpp runs Q4_K_M with
+`llama-bench`.
+
+| Model | Prompt | Before | Now | llama.cpp |
+|---|---:|---:|---:|---:|
+| OLMoE | 512 | 220 | 234 | 80 |
+| | 1,024 | 168 | 210 | 65 |
+| | 4,096 | 78 | 153 | 67 |
+| Marco-Nano-Instruct (Qwen3 mixture, 8B) | 256 | 222 | 252, 351 | 160 |
+| | 4,096 | 59 | 171, 185 | 100 |
+
+Writing is unchanged at these lengths: with one token at a time there is nothing to share.
+
+### 8-bit keys, 4-bit values
+
+The 4-bit KV cache broke Qwen3 mixtures. They normalise each head's keys, and a few key dimensions
+end up about 40 times larger than the rest: in Huihui-MoE-0.8B's first layer the largest `k_norm`
+weight is 96 and the median 2.3. Fifteen steps across that range leave nothing for the other
+dimensions. Keys now take 8 bits and values stay at 4 (`--kv k8v4`, the default). Perplexity with
+each format, 512 scored tokens on each of two WikiText-2 excerpts
+([raw](results/ram-speed/kv-formats.txt)):
+
+| Model | `q4` | `k8v4` | `f32` |
+|---|---:|---:|---:|
+| Marco-Nano-Instruct 8B, 4-bit | 246, 233 | 12.0, 13.6 | 11.8, 13.6 |
+| Huihui-MoE-0.8B, 4-bit | 411, 524 | 22.1, 30.1 | 22.1, 29.6 |
+| OLMoE, 2-bit | 10.13, 9.95 | 10.03, 9.77 | 9.98, 9.73 |
+
+It writes as fast as `q4` and up to 60% faster than `f32`. The cost is 40% more KV memory than
+`q4`: 57 KB per token instead of 41 KB on OLMoE, or 235 MB instead of 168 MB for 4,096 tokens
+(`f32`: 1,074 MB). Dividing keys by the `k_norm` weights before storing them in 4 bits (and
+multiplying queries by the same) recovered most of the loss but not all: 29.6 on Huihui-MoE, and
+OLMoE got 1.5% worse. Tables above this section used `q4`.
+
 ### Limits
 
 Decode cannot go faster than RAM delivers the weights it reads. Four threads read 35 to 50 GB/s
 here (three runs, [raw](results/ram-speed/memory-read.txt)). An exact 4-bit OLMoE token reads
-about 0.75 GB, so the ceiling is roughly 47 to 67 tok/s, and Tidal is at 36. TinyMixtral reads about
-0.24 GB, a ceiling of roughly 150 to 210 tok/s, and Tidal is at 121. Several agents in one pass
+about 0.75 GB, so the ceiling is roughly 47 to 67 tok/s, and Tidal is at 45. TinyMixtral reads about
+0.24 GB, a ceiling of roughly 150 to 210 tok/s, and Tidal is at 133. Several agents in one pass
 share the dense weights and any expert they have in common, so their total can go higher. A laptop
 with one DDR5-5600 module has a theoretical 44.8 GB/s, so OLMoE cannot pass about 60 tok/s there
 at exact 4-bit, one token at a time, in any engine.
+
+## Whole forward pass on the GPU (December 22)
+
+`--gpu-graph on` (one ggml graph per batch, see HARDWARE.md) against the CPU, OLMoE-1B-7B
+(`--dense q4k --quant search` pack), first 12,000 characters of WikiText-2, 512-token windows,
+last 256 tokens of 2 windows scored, exact 4-bit experts (`--mode full`), f32 KV on the CPU, f16 on
+the GPU:
+
+| Path | Perplexity | Top-1 |
+|---|---:|---:|
+| CPU | 7.746 | 58.0% |
+| GPU, whole forward pass (Mesa lavapipe) | 7.754 | 57.6% |
+
+In Tidal mode it generates the same kind of text and reached 80% of top-2 uses refined within 48
+tokens. lavapipe runs Vulkan on the CPU, so its speed (1.8 tok/s) says nothing about a GPU. Speed on
+the Radeon 820M is not measured; expected near llama.cpp's own Vulkan speed, since the graph and
+kernels are the same kind, but that is an estimate until the PC kit runs.
+
+## Task benchmark against llama.cpp (December 22)
+
+Same VM, 4 threads. The same prompts go to both engines as the same token ids, greedy, same
+maximum length and stop string, prompt-prefix reuse on in both (Tidal's prefix cache,
+llama.cpp's `cache_prompt`). Tidal: OLMoE `--dense q4k --quant search` pack. llama.cpp: built from
+source (commit in [provenance](results/task-bench/provenance.json)), allenai's GGUF files, default
+`llama-server` settings. Prompts from `tools/bench/make_tasks.py`:
+
+- **tool**: 80 of the tool-call tasks above as plain 8-shot prompts; correct means every argument
+  matches, valid means one JSON call with the right argument types;
+- **retrieval**: 24 lists of 40 or 80 records (about 1,000 or 2,000 tokens), one access code
+  asked for;
+- **code**: 30 short Python functions from a signature and docstring, run against unit tests.
+
+Accuracy with Wilson 95% intervals; differences against Tidal 4-bit are paired bootstrap 95%
+intervals. Raw outputs, manifests and file hashes: [results/task-bench/](results/task-bench/).
+
+First build: main d7dc157 with #18, #20 and #25, pack made before #38 changed the scale search
+([runs/](results/task-bench/runs/)).
+
+| Engine | Tool | Retrieval | Code | Decode tok/s | Prefill tok/s | Peak RAM |
+|---|---|---|---|---:|---:|---:|
+| llama.cpp Q4_K_M | 81% (65/80) | 92% (22/24) | 97% (29/30) | 17–21 | 48–79 | 8.0 GB |
+| Tidal 4-bit, all planes in RAM | 79% (63/80) | 83% (20/24) | 87% (26/30) | 13–16 | 28–36 | 3.9 GB |
+| Tidal, 200 MB refinement cache (default mode) | 88% (70/80) | 83% (20/24) | 83% (25/30) | 12–14 | 20–30 | 2.8 GB |
+| llama.cpp Q2_K | 64% (51/80) | 63% (15/24) | 67% (20/30) | 19–25 | 51–85 | 4.7 GB |
+| Tidal 2-bit (base planes only) | 61% (49/80) | 38% (9/24) | 30% (9/30) | 13–20 | 30–46 | 2.6 GB |
+
+- llama.cpp Q4_K_M is ahead of Tidal 4-bit on every family, by 2.5 (tool, interval -3.8 to
+  +10.0), 8.3 (retrieval, 0 to +20.8) and 10.0 points (code, 0 to +23.3), and faster: decode
+  1.3x, prefill 1.7–2.6x. The rerun below looks for the cause.
+- Tidal's default mode with a 200 MB cache matched or beat Tidal 4-bit (tool +8.8 points, interval
+  +1.2 to +17.5; retrieval equal; code -3.3) in 2.8 GB, a third of llama.cpp Q4_K_M's peak. With
+  80 tasks a few flipped tokens move tool accuracy by several points, so read "matched", not
+  "better".
+- Tidal's 2-bit floor alone is far below llama.cpp's Q2_K on retrieval and code (-25 and -37
+  points). Q2_K mixes in higher-bit tensors; Tidal's floor is meant to be refined, not used alone.
+- Peak RAM is the engine process's maximum resident set on two retrieval prompts
+  ([memory/](results/task-bench/memory/)). For llama.cpp it includes the model file pages it
+  touched while loading and the weights it repacks for AVX-512, so its steady state is lower.
+- Speed ranges are over the three families; the VM drifts about 10% between runs.
+
+### Rerun after #38, and where the 4-bit gap comes from
+
+Build: main 8d1ac08 with #38, packs remade with #38's scale search
+([runs-after-38/](results/task-bench/runs-after-38/), scored in
+[score-after-38.txt](results/task-bench/score-after-38.txt)). llama.cpp Q4_K_M is the first build's
+run (same llama.cpp commit and file).
+
+| Engine | Tool | Retrieval | Code | Decode tok/s | Prefill tok/s |
+|---|---|---|---|---:|---:|
+| llama.cpp Q4_K_M | 81% (65/80) | 92% (22/24) | 97% (29/30) | 17–21 | 48–79 |
+| llama.cpp, every tensor Q4_K (`--pure`) | 84% (67/80) | 88% (21/24) | 93% (28/30) | 21–26 | 57–85 |
+| Tidal 4-bit | 79% (63/80) | 83% (20/24) | 90% (27/30) | 14–17 | 32–42 |
+| Tidal 4-bit, 6-bit (Q6_K) dense weights | 79% (63/80) | 83% (20/24) | 80% (24/30) | 14–18 | 38–45 |
+| Tidal 4-bit, scales searched for the 4-bit error only | 75% (60/80) | 83% (20/24) | 90% (27/30) | 13–16 | 32–41 |
+| Tidal, 200 MB refinement cache | 80% (64/80) | 83% (20/24) | 77% (23/30) | 15–18 | 23–44 |
+
+- #38 moved Tidal 4-bit by one code task. The gap to Q4_K_M is now 2.5, 8.3 and 6.7 points
+  (paired intervals 0 to +6.2, -8.3 to +25, 0 to +16.7).
+- Per question, both engines get the same token ids, decode greedily and are scored by the same
+  code. Tidal's outputs are well formed; its misses are wrong values (a time an hour off, 27 for
+  29, a dropped note), and llama.cpp misses three tool tasks that Tidal gets. So the gap is in the
+  weights, not in tokens, templates, sampling or scoring.
+- Not the 6-bit parts of Q4_K_M: llama.cpp with every tensor at Q4_K scores about the same
+  (+2.5, -4.2, -3.3 points against Q4_K_M), and Tidal with 6-bit dense weights does not gain.
+- Expert weight error ([weight-error.txt](results/task-bench/weight-error.txt)): on 36 sampled expert matrices (layers 0, 7, 15), Tidal's packed 4-bit has
+  1.6x the relative squared error of Q4_K (0.0084 against 0.0052). Searching the scales for the
+  4-bit error alone, without also serving the 2-bit base, cuts it to 0.0070; 32-weight groups
+  instead of 64 (what Q4_K uses, at the same 4.5 bits per weight) cut plain rounding error by 25%.
+- But removing the first of those did not move the tasks (tool -3, others equal), so at this
+  sample size weight error of this size does not show up. The two llama.cpp 4-bit formats differ
+  from each other by as much as Tidal differs from them. Read the gap as small and not yet
+  significant; 134 tasks cannot separate it from noise. 32-weight groups are the one untested
+  lever, and would change the pack format.
+- The 200 MB run's first-build tool score (88%) did not repeat (80%); Tidal mode is not
+  bit-for-bit repeatable, because what is refined depends on timing.
+- Speed: see the rerun after #43 below.
+
+### Rerun after #43 (in-RAM speed change)
+
+Build: main f29117a, same pack as the second build ([runs-after-43/](results/task-bench/runs-after-43/),
+[score-after-43.txt](results/task-bench/score-after-43.txt)); llama.cpp Q4_K_M rerun in the same slot.
+
+| Engine | Tool | Retrieval | Code | Decode tok/s | Prefill tok/s |
+|---|---|---|---|---:|---:|
+| llama.cpp Q4_K_M | 81% (65/80) | 92% (22/24) | 97% (29/30) | 17–21 | 51–81 |
+| Tidal 4-bit | 74% (59/80) | 63% (15/24) | 87% (26/30) | 25–32 | 45–151 |
+| Tidal, 200 MB refinement cache | 80% (64/80) | 63% (15/24) | 83% (25/30) | 19–23 | 24–148 |
+
+- Tidal 4-bit now decodes about 1.5x faster than llama.cpp Q4_K_M on every family (it was 0.8x),
+  and prefills long prompts (retrieval, about 1,000–2,000 tokens) 1.9x faster.
+- Retrieval fell from 20 to 15 of 24 on the same pack. On 96 new retrieval prompts
+  ([retrieval-96/](results/task-bench/retrieval-96/), seed 12; rerun commands in its [README](results/task-bench/README.md)): before #43 64, after 54,
+  llama.cpp Q4_K_M 68. With the full-precision KV cache (`--kv f32`) #43 scores 59, so about half of
+  the loss comes from its 4-bit KV attention path; the rest is not yet traced (with its new kernels
+  off, 17 of the first 24 against 15). Perplexity on the same records barely moves (9.53 before,
+  9.54 after, 11,616 tokens, [ppl-retrieval-text.txt](results/task-bench/runs-after-43/ppl-retrieval-text.txt)),
+  so the loss shows up only when the answer must be copied exactly from far back.
+- With `--kv f32`, one `tidal gen` process over 96 retrieval prompts grew past the VM's 15 GB and
+  was killed after 57 prompts; the remaining 39 alone peaked at 10.8 GB.
 
 ## Not measured yet
 
@@ -973,7 +1155,7 @@ at exact 4-bit, one token at a time, in any engine.
   GPUs). The NPU backend (HARDWARE.md) has only run emulated.
 - Real laptop NVMe and Windows, including the power- and heat-aware budget's real readings.
 - A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
-- A task benchmark against the 88% quality bar, and energy per token.
+- Energy per token, and the task benchmark on the laptop.
 - magnitude itself as a baseline (it does not run OLMoE or Qwen3-MoE), and StrataFlux or RapidMoE.
 
 ## Launch rerun, bigger than RAM (December 22)

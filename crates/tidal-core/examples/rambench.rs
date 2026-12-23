@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
     ];
     for r in 0..reps + 1 {
         for (k, agents) in [(0, 1usize), (2, 4)] {
-            let mut ss: Vec<_> = (0..agents).map(|_| m.new_session(KvMode::Q4)).collect();
+            let mut ss: Vec<_> = (0..agents).map(|_| m.new_session(KvMode::K8V4)).collect();
             let toks: Vec<(usize, u32)> = (0..agents)
                 .flat_map(|s| (0..prompt).map(move |_| s))
                 .map(|s| (s, tok()))

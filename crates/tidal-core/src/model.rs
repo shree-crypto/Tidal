@@ -5,7 +5,7 @@
 
 use crate::config::{ModelConfig, QkNorm, Routing};
 use crate::dio::AlignedBuf;
-use crate::kv::{KvCache, KvMode};
+use crate::kv::{KvCache, KvMode, RUN};
 use crate::pack::{DType, PackMeta};
 use crate::panel;
 use crate::pool::{for_chunks, pool, SendPtr};
@@ -256,12 +256,23 @@ pub struct Session {
     /// Decayed gate mass per expert record (`layer * experts + expert`) of this session's recent
     /// tokens, prefill and decode: its working set (half-life [`WS_HALF_LIFE`] tokens).
     pub mass: HashMap<u32, f32>,
+    /// unique per session: which KV cache the GPU forward pass keeps for it
+    pub gpu_id: u64,
 }
 
 /// Half-life, in the session's own tokens, of [`Session::mass`].
 pub const WS_HALF_LIFE: f32 = 64.0;
 
 impl Session {
+    /// Keep only the first `n` positions, for example to drop guessed tokens a check rejected
+    /// (speculative decoding). Works with the KV cache on the CPU or on the GPU: the GPU
+    /// forward pass writes over the dropped positions next time.
+    pub fn rollback(&mut self, n: usize) {
+        let n = n.min(self.kv.len);
+        self.kv.truncate(n);
+        self.tokens.truncate(n);
+    }
+
     /// The session's `n` heaviest expert records by recent gate mass, heaviest first.
     pub fn working_set(&self, n: usize) -> Vec<u32> {
         let mut v: Vec<(f32, u32)> = self.mass.iter().map(|(&k, &m)| (m, k)).collect();
@@ -329,6 +340,9 @@ pub struct Model {
     /// Refinement counters.
     pub stats: ModelStats,
     names: BTreeMap<String, DenseRec>,
+    /// The pack's folder, for reading tensors again in their stored layout.
+    #[cfg(feature = "ggml-gpu")]
+    dir: std::path::PathBuf,
     scratch: parking_lot::Mutex<Scratch>,
     /// shared prefix KV blocks across sessions (vLLM-style prefix caching), if enabled
     pub prefix: Option<parking_lot::Mutex<crate::kv::PrefixPool>>,
@@ -345,6 +359,9 @@ pub struct Model {
     /// CPU at the same time
     #[cfg(feature = "gpu-any")]
     pub gpu_share: f32,
+    /// the whole forward pass on the GPU (see gpu_graph.rs)
+    #[cfg(feature = "ggml-gpu")]
+    pub graph: Option<crate::gpu_graph::GraphGpu>,
     /// busy experts of prefill passes on the NPU (see npu/mod.rs)
     #[cfg(feature = "npu")]
     pub npu: Option<crate::npu::Experts>,
@@ -603,6 +620,8 @@ impl Model {
             stats: ModelStats::default(),
             rate: parking_lot::Mutex::new(RateState::default()),
             names,
+            #[cfg(feature = "ggml-gpu")]
+            dir: dir.to_path_buf(),
             scratch: Default::default(),
             prefix: None,
             offload: None,
@@ -611,6 +630,8 @@ impl Model {
             gpu: None,
             #[cfg(feature = "gpu-any")]
             gpu_share: 1.0,
+            #[cfg(feature = "ggml-gpu")]
+            graph: None,
             #[cfg(feature = "npu")]
             npu: None,
         })
@@ -713,6 +734,124 @@ impl Model {
         let info = g.info().to_owned();
         self.gpu = Some(g);
         Ok(info)
+    }
+
+    /// Run the whole forward pass on the GPU (llama.cpp's ggml, Vulkan or CUDA): every layer in
+    /// one graph per batch, every expert held on the GPU at 4 bits, starting from its base plane
+    /// and refined in place as Tidal reads refinement planes. Needs GPU memory for the dense
+    /// weights, all experts at 4 bits and `sessions` KV caches of `ctx_len` positions.
+    #[cfg(feature = "ggml-gpu")]
+    pub fn enable_gpu_graph(&mut self, ctx_len: usize, sessions: usize) -> Result<String> {
+        use crate::gpu_graph::{ty, GpuWeight, GraphGpu, GraphShape};
+        use std::borrow::Cow;
+        let c = &self.cfg;
+        anyhow::ensure!(
+            self.layers == (0..c.layers),
+            "the GPU forward pass needs every layer of the model in this process"
+        );
+        // the graph reads the pack's row layout, not the CPU's interleaved panels
+        self.store.use_panels(false);
+        let c = &self.cfg;
+        let shape = GraphShape {
+            vocab: c.vocab,
+            hidden: c.hidden,
+            layers: c.layers,
+            heads: c.heads,
+            kv_heads: c.kv_heads,
+            head_dim: c.head_dim,
+            experts: c.experts,
+            top_k: c.top_k,
+            inter: c.inter,
+            rope_theta: c.rope_theta,
+            eps: c.rms_eps,
+            qk_norm: c.qk_norm,
+            routing: c.routing,
+        };
+        let (eoff, _) = PackMeta::expert_offsets(c);
+        let nb = [
+            quant::base_bytes(c.inter, c.hidden),
+            quant::base_bytes(c.inter, c.hidden),
+            quant::base_bytes(c.hidden, c.inter),
+        ];
+        let gg_ty = |gt: crate::ggml::GgType| match gt {
+            crate::ggml::GgType::Q8_0 => ty::Q8_0,
+            crate::ggml::GgType::Q4K => ty::Q4_K,
+            crate::ggml::GgType::Q6K => ty::Q6_K,
+        };
+        let dense = |name: &str| -> Option<GpuWeight<'_>> {
+            if !self.names.contains_key(name) {
+                return None;
+            }
+            let (d, rows, cols) = self.mat(name);
+            let vector = rows == 1 || cols == 1;
+            let (ty, data) = match d {
+                // norm vectors stay f32
+                Dense::F32(w) if vector => (
+                    ty::F32,
+                    Cow::Borrowed(unsafe {
+                        // SAFETY: plain f32 data reinterpreted as bytes
+                        std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4)
+                    }),
+                ),
+                Dense::Gg(gt, w) => (gg_ty(gt), Cow::Borrowed(w)),
+                // interleaved for the CPU's panel kernels: read the stored ggml blocks again
+                Dense::Panel(gt, _) => {
+                    let r = &self.meta.dense[name];
+                    let mut b = vec![0u8; r.bytes];
+                    let read = std::fs::File::open(self.dir.join("dense.bin")).and_then(|mut f| {
+                        use std::io::{Read, Seek};
+                        f.seek(std::io::SeekFrom::Start(r.offset as u64))?;
+                        f.read_exact(&mut b)
+                    });
+                    if let Err(e) = read {
+                        panic!("read {name} from dense.bin again: {e}");
+                    }
+                    (gg_ty(gt), Cow::Owned(b))
+                }
+                // Tidal's own formats and f32 matrices: ggml Q8_0 on the GPU, a kernel path real
+                // packs (Q4_K, Q6_K, Q8_0) use too (suspected: ggml's f16 and f32 matmuls with
+                // cooperative matrices gave wrong rows past the eighth token on CI's lavapipe)
+                _ => {
+                    let (w, _, _) = self.dense_f32(name);
+                    let q = if cols.is_multiple_of(32) {
+                        (
+                            ty::Q8_0,
+                            crate::ggml::quantize(crate::ggml::GgType::Q8_0, &w, rows, cols),
+                        )
+                    } else {
+                        let b: Vec<u8> = w
+                            .iter()
+                            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                            .collect();
+                        (ty::F16, b)
+                    };
+                    (q.0, Cow::Owned(q.1))
+                }
+            };
+            let vec1 = ty == ty::F32 && vector;
+            Some(GpuWeight {
+                ty,
+                cols: if vec1 { rows * cols } else { cols },
+                rows: if vec1 { 1 } else { rows },
+                data,
+            })
+        };
+        let store = &self.store;
+        let base = |l: usize, e: usize, k: usize| &store.base(l, e)[eoff[k]..eoff[k] + nb[k]];
+        let g = GraphGpu::new(shape, ctx_len, sessions, dense, base)?;
+        // one token through the whole graph now, so an op the GPU lacks shows up here
+        let x = vec![0f32; self.cfg.hidden];
+        let (slot, _) = g.slot(0);
+        g.eval(slot, 0, &x, 1)?;
+        let info = g.info.clone();
+        self.graph = Some(g);
+        Ok(info)
+    }
+
+    /// Bytes the GPU forward pass holds, and refined experts uploaded so far.
+    #[cfg(feature = "ggml-gpu")]
+    pub fn gpu_graph_stats(&self) -> Option<(usize, u64)> {
+        self.graph.as_ref().map(|g| (g.bytes(), g.uploads()))
     }
 
     /// Share full 16-token KV blocks between sessions with the same prompt prefix.
@@ -907,17 +1046,11 @@ impl Model {
 
     /// Rotary position embedding, "rotate half" layout (pairs i and i + head_dim/2), as in
     /// Hugging Face's Llama-style models.
-    fn rope(&self, x: &mut [f32], nheads: usize, pos: usize) {
-        let hd = self.cfg.head_dim;
-        let half = hd / 2;
-        for h in 0..nheads {
-            let v = &mut x[h * hd..(h + 1) * hd];
-            for i in 0..half {
-                let a = pos as f32 * self.inv_freq[i];
-                let (s, c) = a.sin_cos();
-                let (x1, x2) = (v[i], v[i + half]);
-                v[i] = x1 * c - x2 * s;
-                v[i + half] = x2 * c + x1 * s;
+    fn rope(&self, x: &mut [f32], turns: &[(f32, f32)]) {
+        for v in x.chunks_exact_mut(self.cfg.head_dim) {
+            let (a, b) = v.split_at_mut(turns.len());
+            for ((x1, x2), (s, c)) in a.iter_mut().zip(b).zip(turns) {
+                (*x1, *x2) = (*x1 * c - *x2 * s, *x2 * c + *x1 * s);
             }
         }
     }
@@ -930,6 +1063,10 @@ impl Model {
             cand_uses: 0,
             cand_refined: 0,
             mass: HashMap::new(),
+            gpu_id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, Relaxed)
+            },
         }
     }
 
@@ -1597,6 +1734,191 @@ impl Model {
     }
 
     /// One expert (gate, up, SiLU, down) on the CPU for the tokens in `uses`; returns their rows.
+    /// Copy every refinement that is ready in RAM to the GPU's expert banks (Tidal mode), or all
+    /// of them (full mode: read from the SSD first). Base mode keeps the base planes.
+    #[cfg(feature = "ggml-gpu")]
+    fn graph_refresh(&self, g: &crate::gpu_graph::GraphGpu, opts: &RunOpts) {
+        let c = &self.cfg;
+        if opts.decode == Precision::Base {
+            return;
+        }
+        let (eb, el) = PackMeta::expert_offsets(c);
+        let nb = [
+            quant::base_bytes(c.inter, c.hidden),
+            quant::base_bytes(c.inter, c.hidden),
+            quant::base_bytes(c.hidden, c.inter),
+        ];
+        let nl = [
+            quant::low_bytes(c.inter, c.hidden),
+            quant::low_bytes(c.inter, c.hidden),
+            quant::low_bytes(c.hidden, c.inter),
+        ];
+        let refined = g.refined();
+        for l in 0..c.layers {
+            for e in 0..c.experts {
+                if refined[l * c.experts + e] {
+                    continue;
+                }
+                let low = if opts.decode == Precision::Full {
+                    self.store.fetch_blocking(l, e)
+                } else if self.store.state(l, e) == 2 {
+                    self.store.try_low(l, e)
+                } else {
+                    None
+                };
+                let Some(low) = low else { continue };
+                let (b, lo) = (self.store.base(l, e), low.as_slice());
+                let base: [&[u8]; 3] = std::array::from_fn(|k| &b[eb[k]..eb[k] + nb[k]]);
+                let lows: [&[u8]; 3] = std::array::from_fn(|k| &lo[el[k]..el[k] + nl[k]]);
+                if let Err(err) = g.refine(l, e, base, lows) {
+                    eprintln!("warning: {err:#}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One batch through the GPU forward pass: replays history the GPU does not hold, runs the
+    /// new tokens in chunks, then does Tidal's bookkeeping from the experts the GPU chose
+    /// (usage, refinement reads within the budget, counters). Logits as `forward_batch_inner`.
+    #[cfg(feature = "ggml-gpu")]
+    #[allow(clippy::too_many_arguments)]
+    fn graph_pass(
+        &self,
+        g: &crate::gpu_graph::GraphGpu,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        decode: bool,
+        opts: &RunOpts,
+        pc: &mut PassCtx,
+        all_logits: bool,
+    ) -> Vec<Vec<f32>> {
+        const CHUNK: usize = 256;
+        let c = &self.cfg;
+        let h = c.hidden;
+        self.graph_refresh(g, opts);
+        let refined = g.refined();
+        let embed = |ts: &[u32]| {
+            let mut x = vec![0f32; ts.len() * h];
+            for (i, &t) in ts.iter().enumerate() {
+                self.embed(t, &mut x[i * h..(i + 1) * h]);
+            }
+            x
+        };
+        let fail = |e: anyhow::Error| -> ! { panic!("GPU forward pass failed: {e:#}") };
+        let mut out = vec![Vec::new(); sessions.len()];
+        for (s, sess) in sessions.iter_mut().enumerate() {
+            let idx: Vec<usize> = (0..toks.len()).filter(|&i| toks[i].0 == s).collect();
+            if idx.is_empty() {
+                continue;
+            }
+            let (slot, held) = g.slot(sess.gpu_id);
+            let len = sess.kv.len;
+            let mut have = held.min(len);
+            while have < len {
+                let m = (len - have).min(CHUNK);
+                let x = embed(&sess.tokens[have..have + m]);
+                g.eval(slot, have, &x, 0).unwrap_or_else(|e| fail(e));
+                have += m;
+            }
+            let mut done = 0;
+            while done < idx.len() {
+                let m = (idx.len() - done).min(CHUNK);
+                let part = &idx[done..done + m];
+                let ts: Vec<u32> = part.iter().map(|&i| toks[i].1).collect();
+                let lr = if all_logits {
+                    m
+                } else if done + m == idx.len() {
+                    1
+                } else {
+                    0
+                };
+                let r = g
+                    .eval(slot, len + done, &embed(&ts), lr)
+                    .unwrap_or_else(|e| fail(e));
+                out[s].extend_from_slice(&r.logits);
+                self.graph_account(&r, part, decode, opts, pc, &refined);
+                done += m;
+            }
+        }
+        out
+    }
+
+    /// Tidal's per-layer bookkeeping for a batch the GPU ran (what `moe` does on the CPU path,
+    /// without lookahead): `part[i]` is the batch index of row i of `r`.
+    #[cfg(feature = "ggml-gpu")]
+    fn graph_account(
+        &self,
+        r: &crate::gpu_graph::EvalOut,
+        part: &[usize],
+        decode: bool,
+        opts: &RunOpts,
+        pc: &mut PassCtx,
+        refined: &[bool],
+    ) {
+        let c = &self.cfg;
+        let (n, k) = (part.len(), c.top_k);
+        let rec = self.store.low_rec;
+        let vote = self.store.vote_top();
+        let by_profile = opts.refine_rank == RefineRank::Profile;
+        let tidal = opts.decode == Precision::Tidal;
+        for l in 0..c.layers {
+            let routes: Vec<Vec<(usize, f32)>> = (0..n)
+                .map(|i| {
+                    let o = (l * n + i) * k;
+                    (0..k)
+                        .map(|j| (r.sel[o + j] as usize, r.wts[o + j]))
+                        .filter(|&(e, _)| e < c.experts)
+                        .collect()
+                })
+                .collect();
+            self.store
+                .observe(l, routes.iter().flat_map(|r| r.iter().take(vote).copied()));
+            for (i, rt) in routes.iter().enumerate() {
+                let t = part[i];
+                let u = &mut pc.usage[pc.sess[t]];
+                for &(e, w) in rt {
+                    *u.entry((l * c.experts + e) as u32).or_insert(0.0) += w;
+                }
+                let mut ord = rt.clone();
+                if let (true, Some(p)) = (by_profile, &self.profile) {
+                    let key = |&(e, w): &(usize, f32)| w * w * p.score(l, e);
+                    ord.sort_by(|a, b| key(b).total_cmp(&key(a)));
+                }
+                let b = pc.bucket[t];
+                for (rank, &(e, _)) in ord.iter().enumerate() {
+                    let is_ref = refined[l * c.experts + e];
+                    let cand = rank < opts.refine_top;
+                    if tidal
+                        && cand
+                        && !is_ref
+                        && pc.budget[b] >= rec
+                        && self.store.state(l, e) == 0
+                        && self.store.request(l, e)
+                    {
+                        pc.budget[b] -= rec;
+                        self.stats.issued.fetch_add(1, Relaxed);
+                    }
+                    if decode {
+                        self.stats.all_uses.fetch_add(1, Relaxed);
+                        if is_ref {
+                            self.stats.all_refined.fetch_add(1, Relaxed);
+                        }
+                        if cand {
+                            self.stats.cand_uses.fetch_add(1, Relaxed);
+                            let cs = &mut pc.cand[pc.sess[t]];
+                            cs.0 += 1;
+                            if is_ref {
+                                self.stats.cand_refined.fetch_add(1, Relaxed);
+                                cs.1 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn expert_cpu(
         &self,
         l: usize,
@@ -1791,6 +2113,13 @@ impl Model {
         } else {
             self.stats.prefill_tokens.fetch_add(n as u64, Relaxed);
         }
+        #[allow(unused_mut)]
+        let mut gpu_logits: Option<Vec<Vec<f32>>> = None;
+        #[cfg(feature = "ggml-gpu")]
+        if let (Some(g), None) = (&self.graph, input) {
+            gpu_logits =
+                Some(self.graph_pass(g, sessions, toks, decode, opts, &mut pc, all_logits));
+        }
         let mut hs = match input {
             Some(x) => {
                 assert_eq!(x.len(), n * hdim, "stage input must be [tokens, hidden]");
@@ -1808,8 +2137,20 @@ impl Model {
                 hs
             }
         };
+        // the rotations of each position, once for all heads and layers
+        let half = self.inv_freq.len();
+        let turns: Vec<(f32, f32)> = pos
+            .iter()
+            .flat_map(|&p| self.inv_freq.iter().map(move |f| (p as f32 * f).sin_cos()))
+            .collect();
         let l0 = self.layers.start;
-        for l in self.layers.clone() {
+        // the GPU forward pass ran every layer already
+        let run = if gpu_logits.is_some() {
+            l0..l0
+        } else {
+            self.layers.clone()
+        };
+        for l in run {
             let kl = l - l0;
             let mut x = hs.clone();
             let an = self.vecf(&format!("l{l}.attn_norm"));
@@ -1850,30 +2191,41 @@ impl Model {
             }
             for i in 0..n {
                 let s = toks[i].0;
-                self.rope(&mut q[i * qd..(i + 1) * qd], cfg.heads, pos[i]);
-                self.rope(&mut k[i * kvd..(i + 1) * kvd], cfg.kv_heads, pos[i]);
+                let turns = &turns[i * half..(i + 1) * half];
+                self.rope(&mut q[i * qd..(i + 1) * qd], turns);
+                self.rope(&mut k[i * kvd..(i + 1) * kvd], turns);
                 sessions[s]
                     .kv
                     .push(kl, &k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
             }
             let mut att = vec![0f32; n * qd];
             {
-                // every head of every token is one unit of work; several to a chunk when there
-                // are many
-                let units = n * cfg.heads;
-                let per = units.div_ceil(8 * pool().threads());
+                // one head of a run of a session's consecutive tokens is one unit of work
+                let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+                for i in 0..n {
+                    match runs.last_mut() {
+                        Some(r) if r.len() < RUN && toks[r.start].0 == toks[i].0 => r.end += 1,
+                        _ => runs.push(i..i + 1),
+                    }
+                }
                 let hd = cfg.head_dim;
                 let sessions = &*sessions;
                 let o = SendPtr(att.as_mut_ptr());
-                pool().run(units.div_ceil(per), |c| {
-                    for u in c * per..((c + 1) * per).min(units) {
-                        let (i, h) = (u / cfg.heads, u % cfg.heads);
-                        // SAFETY: unit `u`'s part of `att`, which holds `units * hd` floats; no
-                        // other unit touches it.
-                        let o = unsafe { std::slice::from_raw_parts_mut(o.at(u * hd), hd) };
-                        let qh = &q[u * hd..(u + 1) * hd];
-                        let kv = &sessions[toks[i].0].kv;
-                        kv.attend_head(kl, qh, h, cfg.heads, pos[i] + 1, o);
+                pool().run(runs.len() * cfg.heads, |u| {
+                    let (r, h) = (runs[u / cfg.heads].clone(), u % cfg.heads);
+                    let at = |i: usize| (i * cfg.heads + h) * hd;
+                    let mut qh = vec![0f32; 2 * r.len() * hd];
+                    let (qh, out) = qh.split_at_mut(r.len() * hd);
+                    for (i, x) in r.clone().zip(qh.chunks_mut(hd)) {
+                        x.copy_from_slice(&q[at(i)..at(i) + hd]);
+                    }
+                    let kv = &sessions[toks[r.start].0].kv;
+                    kv.attend_run(kl, qh, h, cfg.heads, pos[r.start] + 1, out);
+                    for (i, x) in r.zip(out.chunks(hd)) {
+                        // SAFETY: head `h` of token `i` in `att`, which holds `n * heads * hd`
+                        // floats; no other unit touches it.
+                        unsafe { std::slice::from_raw_parts_mut(o.at(at(i)), hd) }
+                            .copy_from_slice(x);
                     }
                 });
             }
@@ -1955,12 +2307,15 @@ impl Model {
         for &(s, t) in toks {
             sessions[s].tokens.push(t);
         }
-        if let Some(p) = &self.prefix {
+        if let (Some(p), None) = (&self.prefix, &gpu_logits) {
             let mut p = p.lock();
             for s in sessions.iter_mut() {
                 let Session { kv, tokens, .. } = &mut **s;
                 p.publish(kv, tokens);
             }
+        }
+        if let Some(o) = gpu_logits {
+            return StageOut::Logits(o);
         }
         if self.layers.end < cfg.layers {
             return StageOut::Hidden(hs);

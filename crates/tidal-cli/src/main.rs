@@ -79,7 +79,7 @@
 //!                              expert colder than every cached one)
 //!   --half-life H              mass: tokens (default 1024); freq: forward passes (default 16)
 //!   --prefetch-hot on|off      mass/freq policy: spend leftover budget on hot experts (default on)
-//!   --kv q4|f32                KV cache format (default q4)
+//!   --kv k8v4|q4|f32           KV cache format (default k8v4: 8-bit keys, 4-bit values)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
 //!   --readers 4                SSD reader threads
@@ -94,6 +94,14 @@
 //!                              (1.5 MB each), base planes always on the GPU
 //!   --gpu-share 1.0            share of expert work sent to the GPU; the CPU runs the rest at the
 //!                              same time (0.5: the busiest experts on the GPU, the others on the CPU)
+//!   --gpu-graph on|off         the whole forward pass on the GPU as one llama.cpp ggml graph per
+//!                              batch (builds with --features vulkan or cuda). Every expert sits
+//!                              on the GPU at 4 bits, refined in place as Tidal reads refinement
+//!                              planes; needs GPU memory for the dense weights, all experts at
+//!                              4 bits and the KV cache. KV lives on the GPU: prefix sharing and
+//!                              KV spill/restore are off.
+//!   --gpu-ctx 4096             KV positions per session on the GPU (--gpu-graph)
+//!   --gpu-sessions 1           sessions whose KV the GPU keeps at once; others are replayed
 //!   --npu on|off|emulate       read prompts with the NPU: the busiest experts of each layer run
 //!                              there, the others on the CPU at the same time (AMD Ryzen AI chips
 //!                              with an XDNA 2 NPU, Windows, builds with --features npu). emulate:
@@ -214,7 +222,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
 }
 
 fn kv_mode(a: &Args) -> Result<KvMode> {
-    KvMode::parse(&a.s("kv", "q4")).context("--kv must be q4 or f32")
+    KvMode::parse(&a.s("kv", "k8v4")).context("--kv must be k8v4, q4 or f32")
 }
 
 fn bytes_arg(a: &Args, key: &str, default: f64, unit: f64) -> Result<usize> {
@@ -296,6 +304,24 @@ fn load_model(a: &Args) -> Result<Model> {
         bail!(
             "--gpu on: this build has no GPU support (build with --features vulkan, cuda or gpu)"
         );
+    }
+    if a.on("gpu-graph", false) {
+        #[cfg(feature = "ggml-gpu")]
+        {
+            let ctx = a.n("gpu-ctx", 4096usize)?;
+            match m.enable_gpu_graph(ctx, a.n("gpu-sessions", 1usize)?) {
+                Ok(info) => {
+                    eprintln!("gpu: {info}");
+                    #[cfg(feature = "gpu-any")]
+                    {
+                        m.gpu = None; // experts run inside the graph
+                    }
+                }
+                Err(e) => eprintln!("warning: --gpu-graph unavailable ({e:#}); not using it"),
+            }
+        }
+        #[cfg(not(feature = "ggml-gpu"))]
+        bail!("--gpu-graph on: this build has no ggml GPU code (build with --features vulkan or cuda)");
     }
     match a.s("npu", "off").as_str() {
         "off" => {}
@@ -695,7 +721,7 @@ fn cmd_ppl(a: &Args) -> Result<()> {
     let dec_bytes = (m.store.stats.bytes_read.load(Relaxed) - b0 - pre_bytes) as f64;
     let res = serde_json::json!({
         "mode": a.s("mode", "tidal"), "budget_mb": opts.budget_bytes as f64 / 1e6, "refine_top": opts.refine_top,
-        "kv": a.s("kv", "q4"), "lookahead": opts.lookahead, "cache_mb": a.n("cache-mb", 1024.0f64)?,
+        "kv": a.s("kv", "k8v4"), "lookahead": opts.lookahead, "cache_mb": a.n("cache-mb", 1024.0f64)?,
         "refine_rank": format!("{:?}", opts.refine_rank), "use_resident": opts.use_resident,
         "profile": m.profile.is_some(),
         "tokens_scored": cnt, "ppl": ppl, "top1_acc": agree_n as f64 / cnt.max(1) as f64,
@@ -1178,7 +1204,7 @@ fn cmd_bench(a: &Args) -> Result<()> {
     let res = serde_json::json!({
         "family": eng.model.cfg.family, "agents": n_agents, "tokens_per_agent": tokens,
         "mode": a.s("mode", "tidal"), "budget_mb_per_token": opts.budget_bytes as f64 / 1e6, "refine_top": opts.refine_top,
-        "lookahead": opts.lookahead, "kv": a.s("kv", "q4"), "lending": lending, "batch": batch,
+        "lookahead": opts.lookahead, "kv": a.s("kv", "k8v4"), "lending": lending, "batch": batch,
         "mem_budget_gb": budget as f64 / 1e9, "cache_mb_all_active": cap0 as f64 / 1e6, "cache_mb_avg": cap_sum / cap_n.max(1.0) / 1e6,
         "prefill_tokens": ptoks, "prefill_reused_tokens": reused, "prefill_s": prefill_s, "prefill_ssd_mb": prefill_mb,
         "shared_prefix": shared_prefix, "prefix_cache": prefix_cache,
@@ -1312,6 +1338,10 @@ fn default_spill_dir() -> PathBuf {
 
 #[cfg(feature = "gpu-any")]
 fn gpu_info(m: &Model) -> Option<String> {
+    #[cfg(feature = "ggml-gpu")]
+    if let Some(g) = &m.graph {
+        return Some(g.info.clone());
+    }
     m.gpu.as_ref().map(|g| g.info().to_owned())
 }
 #[cfg(not(feature = "gpu-any"))]
@@ -1320,6 +1350,10 @@ fn gpu_info(_m: &Model) -> Option<String> {
 }
 #[cfg(feature = "gpu-any")]
 fn gpu_misses(m: &Model) -> u64 {
+    #[cfg(feature = "ggml-gpu")]
+    if let Some(g) = &m.graph {
+        return g.uploads();
+    }
     m.gpu.as_ref().map_or(0, |g| g.uploads())
 }
 #[cfg(not(feature = "gpu-any"))]

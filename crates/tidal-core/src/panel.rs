@@ -439,7 +439,7 @@ fn run_on(isa: Isa, jobs: &mut [Job<'_>]) {
         for p in p0..p1 {
             let mut t = 0;
             while t < j.vx.len() {
-                let n = if j.vx.len() - t >= 4 { 4 } else { 1 };
+                let n = (j.vx.len() - t).min(4);
                 let mut buf = [[0f32; ROWS]; 4];
                 // SAFETY: panel `p` is inside the weights, and the vectors hold `cols` codes
                 // (asserted above); `isa` was detected on this CPU.
@@ -463,7 +463,7 @@ fn run_on(isa: Isa, jobs: &mut [Job<'_>]) {
     });
 }
 
-/// Panel `p` against one or four vectors.
+/// Panel `p` against one to four vectors.
 ///
 /// # Safety
 /// The panel must be inside the weights, the vectors `cols` long, and the CPU have `isa`.
@@ -475,22 +475,33 @@ unsafe fn panel(isa: Isa, w: &Fmt, p: usize, cols: usize, x: &[Vx], out: &mut [[
             match *w {
                 Fmt::Nested(b, l) => {
                     let b = b.as_ptr().add(p * g * ROWS * BASE_GROUP);
-                    match (l.map(|l| l.as_ptr().add(p * g * ROWS * LOW_GROUP)), x) {
-                        (Some(l), &[a, b1, c, d]) => {
-                            x86::$m::nested::<4, true>(b, l, g, &[a, b1, c, d], out)
-                        }
-                        (Some(l), _) => x86::$m::nested::<1, true>(b, l, g, &[x[0]], out),
-                        (None, &[a, b1, c, d]) => {
-                            x86::$m::nested::<4, false>(b, b, g, &[a, b1, c, d], out)
-                        }
-                        (None, _) => x86::$m::nested::<1, false>(b, b, g, &[x[0]], out),
+                    match l.map(|l| l.as_ptr().add(p * g * ROWS * LOW_GROUP)) {
+                        Some(l) => match *x {
+                            [a] => x86::$m::nested::<1, true>(b, l, g, &[a], out),
+                            [a, c] => x86::$m::nested::<2, true>(b, l, g, &[a, c], out),
+                            [a, c, d] => x86::$m::nested::<3, true>(b, l, g, &[a, c, d], out),
+                            [a, c, d, e] => x86::$m::nested::<4, true>(b, l, g, &[a, c, d, e], out),
+                            _ => unreachable!("one to four vectors"),
+                        },
+                        None => match *x {
+                            [a] => x86::$m::nested::<1, false>(b, b, g, &[a], out),
+                            [a, c] => x86::$m::nested::<2, false>(b, b, g, &[a, c], out),
+                            [a, c, d] => x86::$m::nested::<3, false>(b, b, g, &[a, c, d], out),
+                            [a, c, d, e] => {
+                                x86::$m::nested::<4, false>(b, b, g, &[a, c, d, e], out)
+                            }
+                            _ => unreachable!("one to four vectors"),
+                        },
                     }
                 }
                 Fmt::Dense(GgType::Q4K, w) => {
                     let w = w.as_ptr().add(p * (g / 4) * Q4K_BLOCK);
-                    match x {
-                        &[a, b, c, d] => x86::$m::q4k::<4>(w, g / 4, &[a, b, c, d], out),
-                        _ => x86::$m::q4k::<1>(w, g / 4, &[x[0]], out),
+                    match *x {
+                        [a] => x86::$m::q4k::<1>(w, g / 4, &[a], out),
+                        [a, b] => x86::$m::q4k::<2>(w, g / 4, &[a, b], out),
+                        [a, b, c] => x86::$m::q4k::<3>(w, g / 4, &[a, b, c], out),
+                        [a, b, c, d] => x86::$m::q4k::<4>(w, g / 4, &[a, b, c, d], out),
+                        _ => unreachable!("one to four vectors"),
                     }
                 }
                 Fmt::Dense(_, w) => {
@@ -525,6 +536,20 @@ unsafe fn panel(_: Isa, _: &Fmt, _: usize, _: usize, _: &[Vx], _: &mut [[f32; RO
 mod x86 {
     use super::*;
     use std::arch::x86_64::*;
+
+    /// How far ahead of use weights are fetched, in bytes. The hardware prefetcher stops at each
+    /// 4 KB page and restarts slowly; asking ahead made OLMoE decode about 15% faster.
+    const AHEAD: usize = 1024;
+
+    /// Fetch the `n` bytes that lie [`AHEAD`] bytes after `p`. They may be past the matrix: a
+    /// prefetch never faults.
+    #[inline(always)]
+    unsafe fn ahead(p: *const u8, n: usize) {
+        for i in (0..n).step_by(64) {
+            // SAFETY: SSE is part of x86-64, and any address may be prefetched.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(AHEAD + i) as *const i8) }
+        }
+    }
 
     /// The next four codes of an input vector, for every row.
     #[inline(always)]
@@ -573,6 +598,10 @@ mod x86 {
                 for g in 0..groups {
                     let b = base.add(g * ROWS * BASE_GROUP);
                     let l = low.add(g * ROWS * LOW_GROUP);
+                    ahead(b, ROWS * BASE_GROUP);
+                    if LOW {
+                        ahead(l, ROWS * LOW_GROUP);
+                    }
                     // two sums per vector: one chain of dependent vpdpbusd would run at the
                     // instruction's latency, not its throughput
                     let mut a = [[_mm512_setzero_si512(); 2]; T];
@@ -649,6 +678,7 @@ mod x86 {
                 let mut fa = [_mm512_setzero_ps(); T];
                 for b in 0..blocks {
                     let w = w.add(b * Q4K_BLOCK);
+                    ahead(w, Q4K_BLOCK);
                     let d = halves(w);
                     let dmin = halves(w.add(32));
                     for g in 0..4 {
@@ -707,6 +737,7 @@ mod x86 {
                 let mut fa = _mm512_setzero_ps();
                 for b in 0..blocks {
                     let w = w.add(b * Q6K_BLOCK);
+                    ahead(w, Q6K_BLOCK);
                     let d = halves(w);
                     for g in 0..4 {
                         let cp = w.add(320 + g * 768);
@@ -803,6 +834,10 @@ mod x86 {
                             for g in 0..groups {
                                 let b = base.add(g * ROWS * BASE_GROUP);
                                 let l = low.add(g * ROWS * LOW_GROUP);
+                                ahead(b, ROWS * BASE_GROUP);
+                                if LOW {
+                                    ahead(l, ROWS * LOW_GROUP);
+                                }
                                 let mut a = [_mm256_setzero_si256(); T];
                                 for i in 0..4 {
                                     let h = load(b.add(64 + i * 64 + half * 32));
@@ -878,6 +913,7 @@ mod x86 {
                             let mut fa = [_mm256_setzero_ps(); T];
                             for b in 0..blocks {
                                 let w = w.add(b * Q4K_BLOCK);
+                                ahead(w, Q4K_BLOCK);
                                 let d = halves(w.add(half * 16));
                                 let dmin = halves(w.add(32 + half * 16));
                                 for g in 0..4 {
@@ -938,6 +974,7 @@ mod x86 {
                             let mut fa = _mm256_setzero_ps();
                             for b in 0..blocks {
                                 let w = w.add(b * Q6K_BLOCK);
+                                ahead(w, Q6K_BLOCK);
                                 let d = halves(w.add(half * 16));
                                 for g in 0..4 {
                                     let cp = w.add(320 + g * 768 + half * 32);
@@ -1055,7 +1092,7 @@ mod tests {
         base_convert(&mut pb, cols, &mut Vec::new(), true);
         low_to_panels(&mut pl, cols, &mut Vec::new());
         assert_ne!(pb, base);
-        // six of seven vectors, out of order: one block of four and two singles
+        // vectors out of order, in blocks of one to four
         let x = Xq::new(&floats(7 * cols, 5), 7, cols);
         let pick = [6u32, 0, 3, 2, 5, 1];
         let (rb, rl) = (base.len() / rows, low.len() / rows);
@@ -1069,18 +1106,20 @@ mod tests {
                         o
                     })
                     .collect();
-                let mut out = vec![0f32; pick.len() * rows];
-                run_on(
-                    isa,
-                    &mut [Job {
-                        w: Fmt::Nested(&pb, full.then_some(&pl)),
-                        rows,
-                        x: &x,
-                        pick: &pick,
-                        out: &mut out,
-                    }],
-                );
-                check(&format!("{isa:?} full={full}"), &deq, &x, &pick, &out);
+                for pick in [&pick[..], &pick[..1], &pick[..3]] {
+                    let mut out = vec![0f32; pick.len() * rows];
+                    run_on(
+                        isa,
+                        &mut [Job {
+                            w: Fmt::Nested(&pb, full.then_some(&pl)),
+                            rows,
+                            x: &x,
+                            pick,
+                            out: &mut out,
+                        }],
+                    );
+                    check(&format!("{isa:?} full={full}"), &deq, &x, pick, &out);
+                }
             }
         }
         base_convert(&mut pb, cols, &mut Vec::new(), false);
@@ -1111,17 +1150,17 @@ mod tests {
                     a
                 })
                 .collect();
-            for isa in isas() {
-                let mut out = vec![0f32; pick.len() * rows];
+            for (isa, k) in isas().into_iter().flat_map(|i| [(i, 5), (i, 3), (i, 2)]) {
+                let mut out = vec![0f32; k * rows];
                 let job = Job {
                     w: Fmt::Dense(t, &p),
                     rows,
                     x: &x,
-                    pick: &pick,
+                    pick: &pick[..k],
                     out: &mut out,
                 };
                 run_on(isa, &mut [job]);
-                check(&format!("{t:?} {isa:?}"), &deq, &x, &pick, &out);
+                check(&format!("{t:?} {isa:?}"), &deq, &x, &pick[..k], &out);
             }
         }
     }

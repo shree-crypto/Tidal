@@ -31,6 +31,8 @@
 //! Typical use, as in the `tidal` command: [`pack::pack_with`] once, then [`model::Model::load`],
 //! [`model::Model::new_session`] and [`model::Model::forward`] for each step.
 
+#[cfg(target_arch = "x86_64")]
+mod attn;
 pub mod bundles;
 pub mod config;
 pub mod dio;
@@ -41,6 +43,8 @@ pub mod ggml;
 pub mod ggml_gpu;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "ggml-gpu")]
+pub mod gpu_graph;
 #[cfg(all(feature = "hf3fs", target_os = "linux"))]
 pub mod hf3fs;
 pub mod kv;

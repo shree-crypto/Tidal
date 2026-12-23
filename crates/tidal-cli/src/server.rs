@@ -945,6 +945,8 @@ fn run_engine(
                         // a cancelled job's client never saw the end of its output
                         !matches!(why, "cancelled" | "disconnected")
                     });
+                    // before the reply ends, so a client that asks `/health` next sees it
+                    st.busy.store(act.len(), Relaxed);
                     a.finish(why, st);
                     slots[slot] = match keep {
                         Some(id) if eng.pause(slot).is_ok() => Slot::Parked {

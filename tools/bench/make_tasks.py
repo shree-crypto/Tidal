@@ -7,7 +7,7 @@ usage: make_tasks.py OUT_DIR
 Writes one JSONL per family; each line: id, prompt, max_tokens, stop, and what scoring needs.
   retrieval.jsonl  long-context lookup: ~N key/value lines, ask for one value (exact match)
   code.jsonl       short Python functions checked by unit tests (run by score_bench.py)
-  tool.jsonl       the tool-call tasks from tools/tasks, as plain prompts (gold call match)
+  tool.jsonl       80 of the tool-call tasks from tools/tasks, as plain prompts (gold call match)
 """
 import json, os, random, sys
 
@@ -113,7 +113,8 @@ def code():
 def tool():
     shot = open(os.path.join(HERE, "..", "tasks", "tool_prompt.txt")).read()
     out = []
-    for l in open(os.path.join(HERE, "..", "tasks", "tool_calls.jsonl")):
+    # every other task (80): the 160 are measured in full by `tidal tasks`
+    for l in list(open(os.path.join(HERE, "..", "tasks", "tool_calls.jsonl")))[::2]:
         t = json.loads(l)
         out.append({"id": t["id"], "prompt": shot + f"Request: {t['request']}\nCall:", "max_tokens": 64,
                     "stop": "\n", "request": t["request"], "gold": t["gold"]})

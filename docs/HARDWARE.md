@@ -93,6 +93,35 @@ the base planes are held twice (about 2 GB more RAM), and decode may not beat th
 read the same memory. The PC kit's `gpu` step measures this. GPU scratch buffers are reused between calls
 (on lavapipe this cut the GPU model test from 1.75 s to 0.26 s).
 
+### Whole forward pass on the GPU (`--gpu-graph on`, ggml builds)
+
+    tidal run --pack olmoe.tidal --gpu-graph on --gpu-ctx 4096 --prompt "..."
+
+The per-layer paths above wait on the GPU several times per layer (inputs, compute, read-back,
+expert uploads), while llama.cpp runs a token as one graph and waits once. `--gpu-graph` does what
+llama.cpp does: attention (flash attention, KV cache on the GPU), norms, router and experts of every
+layer go into one ggml graph per batch of tokens (`csrc/ggml_graph.c`, built the way llama.cpp's
+`llm_graph_context` builds it), with one wait. The CPU embeds tokens, reads refinement planes from
+the SSD and queues their upload.
+
+- Every expert sits on the GPU at 4 bits (Q4_1), first from its 2-bit base plane, and is replaced in
+  place by its refined version once Tidal has read the plane (within the same per-token budget).
+  A token never waits for a read. Once refined, an expert stays refined, so SSD reads fall to zero
+  as the model warms up.
+- The cost is GPU memory: dense weights, all experts at 4 bits and the KV cache (OLMoE: 4.2 GB with
+  a 1024-position cache, about the size of llama.cpp's Q4_K_M). On a shared-memory iGPU this is
+  system RAM, so this mode gives up Tidal's RAM saving for speed. Models that do not fit keep the
+  per-layer paths.
+- KV lives on the GPU in f16 (`--kv` applies to the CPU paths). `--gpu-sessions` caches are held at
+  once (default 1); a session whose cache was given to another is replayed from its tokens. Prefix
+  sharing and KV spill to disk work on the CPU cache only and are off in this mode.
+- Lookahead (next-layer prediction) does not apply: routing is read back once per token, and the
+  refinements it asks for are used from the next token on.
+
+Checked on lavapipe: GPU vs CPU on tiny OLMoE, Mixtral and Qwen3-MoE models (prefill, decode and a
+replayed session), and OLMoE perplexity (RESULTS.md). Its speed on the Radeon 820M is unmeasured;
+the PC kit's `gpu` step runs it (`g7`, `g8`).
+
 ## NPU prompt reading (built, checked on an emulated NPU only)
 
     cargo build --release -p tidal-cli --features npu        # Windows, for the real NPU

@@ -1,0 +1,2 @@
+{"id": "retrieval-2", "text": " 710983.", "prompt_tokens": 463, "reused_tokens": 0, "gen_tokens": 5, "prefill_secs": 5.487607, "decode_secs": 0.181781, "wall_secs": 5.6867570877075195}
+{"id": "retrieval-3", "text": " 935471.", "prompt_tokens": 909, "reused_tokens": 10, "gen_tokens": 5, "prefill_secs": 10.593939, "decode_secs": 0.242435, "wall_secs": 10.875707864761353}
