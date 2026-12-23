@@ -6,6 +6,8 @@
 use safetensors::tensor::{Dtype, TensorView};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use tidal_core::model::{Model, RunOpts, Session};
+use tidal_core::spec::Guesser;
 
 /// Supported model families, as written in `config.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,4 +237,24 @@ pub fn max_rel_diff(a: &[f32], b: &[f32]) -> f32 {
         .zip(b)
         .map(|(x, y)| (x - y).abs() / (1.0 + x.abs()))
         .fold(0.0, f32::max)
+}
+
+/// [`Model::next_logits`] without a clock: a pass over a tiny model takes microseconds, so what
+/// a guess is measured to cost, and with it the number of passes, would vary from run to run.
+pub fn next_logits_untimed(
+    m: &Model,
+    s: &mut Session,
+    t: u32,
+    opts: &RunOpts,
+    g: &mut Guesser,
+) -> Vec<f32> {
+    let len = s.kv.len - g.held();
+    if let Some(logits) = g.ready(t) {
+        return logits;
+    }
+    s.rollback(len);
+    let toks = g.plan(t, 64);
+    let batch: Vec<(usize, u32)> = toks.iter().map(|&t| (0, t)).collect();
+    let rows = m.decode_batch(&mut [s], &batch, opts).pop().unwrap();
+    g.ran(&toks, rows, None)
 }

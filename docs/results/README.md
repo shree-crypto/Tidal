@@ -26,11 +26,15 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `six_au_prio.jsonl`, `six_au_resume.jsonl`, `six_au_fc.jsonl` | Audit follow-up: starvation cap, missed and overlapping returns, forecast vs LRU, mass and lookahead |
 | `six_recheck.jsonl` | Six techniques: priority, forecast and restore rechecked on the PagedMoE defaults |
 | `cross-field/` | Rate control and the other cross-field techniques (December 22); see [cross-field/README.md](cross-field/README.md) |
+| `guess-ahead/` | Guessing ahead: `tidal gen` output per task, `FAMILY.DRAFT.ROUND.jsonl` |
 | `missed/` | Three techniques from the December 22 paper sweep, tried and dropped (`ppl.jsonl`, `ppl.sh`) |
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
 | `cpu-kernels/` | CPU kernel options (December 22); see [cpu-kernels/README.md](cpu-kernels/README.md) |
 | `ram-speed/` | In-RAM speed against llama.cpp (December 22): `ab-*.txt` alternating runs (`ab.sh`), `before-now.txt` (`rambench`), `llama-amx.txt`, `fetch-ctx1024.txt` (`fetch` prefetches weights, `fetch2` also attention), `fetch-ahead.txt` (`rb-new` before, `rb-fetch` with prefetching), `long-prompts.txt` (prompts of 512 to 4,096 tokens), `kv-formats.txt` (KV formats, long prompts on Marco-Nano), `memory-read.txt`, `quality.jsonl`, `capped.txt` (`capped.sh`) |
+| `big-model-dec23/` | Models bigger than memory (December 23, development build): Qwen3-Next-80B on 16.9 GB (`res80*.jsonl`, `ppl80*`, `cfg80.txt`, `sum.py` makes `summary80.md`), disk speed, Bienenelfe-Mini in RAM and at 5 GB |
+| `big-model-dec23/qwen3-30b.jsonl`, `ppl30*` | Qwen3-30B-A3B at 6 GB, 12 GB and no limit (`tools/bench/capped.py --summary` makes the table); `ppl30.jsonl` is `tidal ppl`, `ppl30-llama.txt` is `llama-perplexity` |
 | `escalation/` | Selective escalation (December 22): raw `tidal tasks` output, per-token costs, scores |
+| `espa/` | Techniques from the ESPA paper (December 23); see [espa/README.md](espa/README.md) |
 | `task-bench/` | Task benchmark against llama.cpp (December 22); see [task-bench/README.md](task-bench/README.md) |
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3
