@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::time::Instant;
 use tidal_core::kv::KvMode;
-use tidal_core::model::{argmax, Model, Precision, RunOpts, Session};
+use tidal_core::model::{argmax, logprob, Model, Precision, RunOpts, Session};
 
 const DAYS: [&str; 7] = [
     "Monday",
@@ -572,6 +572,9 @@ pub fn run(
 /// the text and timings. Prompts that share a prefix reuse its KV blocks when the model's prefix
 /// cache is on (as llama.cpp's server does with `cache_prompt`).
 /// Runs with `r.base` exactly as given (precision, prefill rule, budget).
+/// A prompt with a text `answer` also gets `answer_nll`, minus the log of the odds the model gives
+/// that answer: two builds can be compared prompt by prompt with far fewer prompts than right and
+/// wrong answers need.
 pub fn gen(r: &Runner, prompts: &[Value], out: &mut dyn std::io::Write) -> Result<()> {
     let o = &r.base;
     for (i, t) in prompts.iter().enumerate() {
@@ -593,6 +596,21 @@ pub fn gen(r: &Runner, prompts: &[Value], out: &mut dyn std::io::Write) -> Resul
         let reused = r.m.reuse_prefix(&mut s, &ids);
         let mut logits = r.m.forward(&mut s, &ids[reused..], o, false);
         let tp = t0.elapsed().as_secs_f64();
+        let mut nll = None;
+        if let Some(answer) = t["answer"].as_str() {
+            let gold =
+                r.tk.encode(format!(" {answer}"), false)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .get_ids()
+                    .to_vec();
+            let mut rows = logits.clone();
+            if gold.len() > 1 {
+                rows.extend(r.m.forward(&mut s, &gold[..gold.len() - 1], o, true));
+                s.rollback(ids.len());
+            }
+            let odds = rows.chunks(r.m.cfg.vocab).zip(&gold);
+            nll = Some(-odds.map(|(row, &g)| logprob(row, g)).sum::<f64>());
+        }
         let t1 = Instant::now();
         let mut outt: Vec<u32> = Vec::new();
         let mut text = String::new();
@@ -621,7 +639,7 @@ pub fn gen(r: &Runner, prompts: &[Value], out: &mut dyn std::io::Write) -> Resul
         writeln!(
             out,
             "{}",
-            json!({"id": t["id"], "text": text, "prompt_tokens": ids.len(), "reused_tokens": reused,
+            json!({"id": t["id"], "text": text, "answer_nll": nll, "prompt_tokens": ids.len(), "reused_tokens": reused,
                    "gen_tokens": outt.len(), "prefill_secs": tp, "decode_secs": td, "ssd_bytes": ssd})
         )?;
         out.flush()?;

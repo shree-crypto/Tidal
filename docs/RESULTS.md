@@ -139,6 +139,8 @@ scoring the second half of each window (1,280 tokens), which matches `llama-perp
 
 Searched scales (`--quant search`) pick each group's scale and min to lower the error of the 4-bit
 and the 2-bit base reconstructions together. The base gets 5% better, exact 4-bit 1% worse.
+Since December 23 they are no longer recommended: they cost answers on
+[long prompts](#answers-on-long-prompts-december-23).
 
 Dense weights in llama.cpp's Q4_K format, multiplied with ggml's kernels, raise single-agent
 decode from 13.9 to 16.9 tok/s (medians of 3, alternating; last six lines of
@@ -1019,6 +1021,67 @@ It writes as fast as `q4` and up to 60% faster than `f32`. The cost is 40% more 
 multiplying queries by the same) recovered most of the loss but not all: 29.6 on Huihui-MoE, and
 OLMoE got 1.5% worse. Tables above this section used `q4`.
 
+### Answers on long prompts (December 23)
+
+The [task benchmark](#rerun-after-43-in-ram-speed-change) seemed to show #43 losing retrieval answers
+that perplexity does not show. The same 96 prompts, scored twice: right answers, and minus the log of the
+odds each build gives the right code (`answer_nll` in `tidal gen`; lower is better), which can be
+compared prompt by prompt. Main 2c7dcd6, OLMoE, this VM
+([raw](results/ram-speed/retrieval-odds.txt)):
+
+| Pack and KV | Right | Answer NLL | Against the second row, prompt by prompt |
+|---|---:|---:|---:|
+| llama.cpp Q4_K_M | 69/96 | 1.34 | +0.05 ± 0.09 |
+| default scales, `--kv f32` | 71/96 | 1.29 |  |
+| default scales, `--kv f32`, kernels from before #43 | 68/96 | 1.28 | -0.01 ± 0.04 |
+| default scales, `--kv k8v4` (default since #47) | 66/96 | 1.36 | +0.06 ± 0.05 |
+| default scales, `--kv q4` | 63/96 | 1.69 | +0.39 ± 0.10 |
+| `--quant search`, `--kv k8v4` | 62/96 | 1.64 | +0.34 ± 0.10 |
+| `--quant search`, `--kv q4` (what the benchmark ran) | 55/96 | 1.99 | +0.69 ± 0.13 |
+
+- #43 is not the cause. On the benchmark's own pack the build before it and today's with the same
+  4-bit KV give the right code equal odds (-0.05 ± 0.12 over 48 prompts), and with exact KV its
+  kernels match the older ones. A change of rounding alone moves one prompt's odds by a factor of
+  three there, so the gap between 64 and 54 right looks like chance.
+- 4-bit keys cost answers (+0.33 to +0.35 ± 0.11). #47 replaced them with 8-bit keys; what the
+  4-bit values still cost is within the noise.
+- `--quant search` costs answers too when experts run in exact 4-bit (+0.28 ± 0.09): it gives up
+  4-bit error for a better 2-bit base. With default scales Tidal is level with llama.cpp here.
+- The 2-bit base alone does worse with `--quant search` as well: 40 right against 57 with default
+  scales (+0.66 ± 0.22), though its perplexity is 5% better. Tool calls and code do not tell the two
+  apart (4-bit: 93 and 92 of 110 right, 2-bit: 80 and 80;
+  [scores](results/ram-speed/scales-tasks.txt)). The README and the laptop kit now pack with default
+  scales. Packs made before keep working.
+
+`default_kv_finds_one_record_among_a_thousand` (in `kv.rs`, run by CI) now holds the default cache
+to this: one record among a thousand similar keys, where 4-bit keys change the odds of the right
+record by 31% and 8-bit keys by 1%.
+
+`tidal gen --kv f32` also no longer grows past RAM. Nothing leaked: the shared-prefix pool kept up to
+4,096 blocks of 16 tokens whatever their size, which is 17 GB of exact KV for OLMoE. It now keeps as
+many blocks as fit 1 GiB.
+
+### More threads than free cores (December 23)
+
+The first laptop run fell from 32 to 17 tok/s going from 4 to 8 threads. A region used to end only
+when every worker had checked in, so a worker without a core stopped everyone. It now ends when its
+chunks are done, and threads that wait offer their core to others. OLMoE at 4-bit, one agent, 4
+cores, median of 5 runs of 32 tokens ([raw](results/ram-speed/busy-cores.txt)):
+
+| Threads | Other programs keeping a core busy | Before | After | llama.cpp |
+|---:|---:|---:|---:|---:|
+| 4 | 0 | 44 | 44 | 21 |
+| 8 | 0 | 18 | 42 | 11 |
+| 4 | 2 | 12 | 26 | 1 |
+| 8 | 2 | no run finished in 60 s | 28 | 9 |
+
+Two changes did it, about half each: not waiting for workers that never started, and giving up the
+core (`yield`) every few microseconds while waiting instead of every few hundred. This VM's four
+CPUs stand in for a busy laptop; the laptop itself has not been measured with the change.
+
+`tidal bench --warm on` reads every refinement before the clock starts, as `llama-bench` does with
+its warmup run. Without it, a 128-token run counts the first read of each expert from the SSD.
+
 ### Limits
 
 Decode cannot go faster than RAM delivers the weights it reads. Four threads read 35 to 50 GB/s
@@ -1145,6 +1208,7 @@ Build: main f29117a, same pack as the second build ([runs-after-43/](results/tas
   off, 17 of the first 24 against 15). Perplexity on the same records barely moves (9.53 before,
   9.54 after, 11,616 tokens, [ppl-retrieval-text.txt](results/task-bench/runs-after-43/ppl-retrieval-text.txt)),
   so the loss shows up only when the answer must be copied exactly from far back.
+  Traced since: see [Answers on long prompts](#answers-on-long-prompts-december-23).
 - With `--kv f32`, one `tidal gen` process over 96 retrieval prompts grew past the VM's 15 GB and
   was killed after 57 prompts; the remaining 39 alone peaked at 10.8 GB.
 

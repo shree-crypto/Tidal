@@ -358,7 +358,7 @@ unpacking of each tile of 128 positions (`attn.rs`). `--kv f32` keeps exact valu
 
 Shared prompt prefixes (`tidal bench --prefix-cache on`, after vLLM's prefix caching): full
 16-token blocks of KV get a chained hash (the parent block's hash plus the block's token ids, as in
-vLLM), are kept read-only in a pool (`--prefix-blocks`, default 4096 blocks, least recently used
+vLLM), are kept read-only in a pool (`--prefix-blocks`, default as many as fit 1 GiB, least recently used
 blocks that no session holds are evicted) and are attached to any session whose prompt starts with
 the same tokens. Positions after the shared blocks are private to each session.
 
@@ -372,6 +372,12 @@ order of size (measured in [RESULTS.md](RESULTS.md#in-ram-speed-december-22-ahea
    vectors. A model with two experts per token kept two of four threads idle.
 3. **Scalar code around the kernels**: 4-bit attention, SiLU, activation quantisation and the
    router were compiled for baseline x86-64.
+
+The pool ends a parallel region when its chunks are done, not when every worker has looked at it.
+Until December 23 the caller waited for all of them, so one thread whose core another program had
+taken held up the whole step, dozens of times per token. That is the likely reason eight
+threads on a laptop's four cores halved the speed. Now whichever threads have a core finish the region, and waiting threads
+yield theirs.
 
 An earlier note here called the step bound by memory bandwidth and a row split useless. That was
 wrong: with sleeping threads and row kernels, a row split only added more wake-ups.

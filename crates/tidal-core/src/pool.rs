@@ -6,6 +6,11 @@
 //! the workers stay awake between regions: they spin for a short while after a region ends and
 //! only then go to sleep. The calling thread always takes part.
 //!
+//! A region ends when its chunks are done, not when every worker has looked at it: a worker whose
+//! core another program took (up to 15 ms on Windows, longer than a whole layer) misses the
+//! region, and the threads still running do its share. Threads that wait yield every few
+//! microseconds, so with more threads than free cores the one everybody waits for gets a core.
+//!
 //! The pool has as many threads as rayon's global pool (`--threads`), read on first use.
 
 use std::cell::Cell;
@@ -26,21 +31,24 @@ struct Region {
 }
 
 struct Shared {
-    /// Written only by the owner of `busy` while no worker is inside a region.
+    /// Written only by the owner of `busy` while the region is closed.
     region: std::cell::UnsafeCell<Region>,
     /// Bumped once per region; workers wait for it to change.
     epoch: AtomicU64,
     next: AtomicUsize,
-    /// Workers that have not finished the current region yet.
-    active: AtomicUsize,
+    /// Workers may enter the current region.
+    open: AtomicBool,
+    /// Workers that entered; the region's closure outlives them.
+    inside: AtomicUsize,
     /// Workers asleep, or about to be.
     sleeping: AtomicUsize,
     panicked: AtomicBool,
     lock: std::sync::Mutex<()>,
     wake: std::sync::Condvar,
 }
-// SAFETY: `region` is written only between regions (no worker reads it then: every worker has
-// checked in through `active`) and published by the release store to `epoch`.
+// SAFETY: `region` is written only while `open` is false and published by setting it. A worker
+// reads it only after counting itself in `inside` and then seeing `open`, and `run` closes the
+// region and waits for `inside` to drop to 0 before it returns.
 unsafe impl Sync for Shared {}
 // SAFETY: as above; the raw pointer inside is only used while `Pool::run` keeps it alive.
 unsafe impl Send for Shared {}
@@ -74,7 +82,8 @@ impl Pool {
             }),
             epoch: AtomicU64::new(0),
             next: AtomicUsize::new(0),
-            active: AtomicUsize::new(0),
+            open: AtomicBool::new(false),
+            inside: AtomicUsize::new(0),
             sleeping: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
             lock: std::sync::Mutex::new(()),
@@ -118,10 +127,10 @@ impl Pool {
             call: call::<F>,
             chunks,
         };
-        // SAFETY: `busy` is ours and the previous region's workers have all checked out.
+        // SAFETY: `busy` is ours and the region is closed: no worker reads it (see `Shared`).
         unsafe { *s.region.get() = region };
         s.next.store(0, Relaxed);
-        s.active.store(self.workers, Relaxed);
+        s.open.store(true, SeqCst);
         s.epoch.fetch_add(1, SeqCst);
         if s.sleeping.load(SeqCst) > 0 {
             // taking the lock orders this against a worker between its last check and its wait
@@ -135,11 +144,12 @@ impl Pool {
             // take the remaining chunks away from the workers
             s.next.store(chunks, Relaxed);
         }
+        s.open.store(false, SeqCst);
         let mut n = 0u32;
-        while s.active.load(Acquire) > 0 {
+        while s.inside.load(SeqCst) > 0 {
             // a worker may have lost its core to another program: let it run
             n += 1;
-            if n.is_multiple_of(1 << 12) {
+            if n.is_multiple_of(1 << 6) {
                 std::thread::yield_now();
             }
             std::hint::spin_loop();
@@ -159,7 +169,7 @@ fn work(s: &Shared, r: Region) {
         if i >= r.chunks {
             return;
         }
-        // SAFETY: `run` keeps the closure alive until every worker has checked out.
+        // SAFETY: `run` keeps the closure alive until every worker inside has left.
         unsafe { (r.call)(r.data, i) }
     }
 }
@@ -170,13 +180,19 @@ fn worker(s: &'static Shared) {
     loop {
         let mut n = 0u32;
         let mut since = None;
-        while s.epoch.load(Acquire) == seen {
+        loop {
+            let e = s.epoch.load(Acquire);
+            if e != seen {
+                seen = e;
+                break;
+            }
             std::hint::spin_loop();
             n += 1;
             if !n.is_multiple_of(256) {
                 continue;
             }
             if since.get_or_insert_with(Instant::now).elapsed() < SPIN {
+                std::thread::yield_now();
                 continue;
             }
             s.sleeping.fetch_add(1, SeqCst);
@@ -187,16 +203,17 @@ fn worker(s: &'static Shared) {
             drop(g);
             s.sleeping.fetch_sub(1, SeqCst);
         }
-        // a new region starts only after every worker finished the last one, so the epoch moves
-        // by exactly one here
-        seen += 1;
-        // SAFETY: published by the epoch store; not rewritten until this worker checks out.
-        let r = unsafe { *s.region.get() };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(s, r))).is_err() {
-            s.panicked.store(true, Relaxed);
-            s.next.store(r.chunks, Relaxed);
+        s.inside.fetch_add(1, SeqCst);
+        if s.open.load(SeqCst) {
+            // SAFETY: counted in `inside` before seeing `open`, so `run` waits for this worker
+            // and the region is not rewritten until it leaves.
+            let r = unsafe { *s.region.get() };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(s, r))).is_err() {
+                s.panicked.store(true, Relaxed);
+                s.next.store(r.chunks, Relaxed);
+            }
         }
-        s.active.fetch_sub(1, Release);
+        s.inside.fetch_sub(1, SeqCst);
     }
 }
 
