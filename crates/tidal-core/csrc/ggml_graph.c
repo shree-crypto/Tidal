@@ -108,7 +108,8 @@ static struct ggml_tensor * W(tt_ctx * c, int64_t l, int k) { return c->w[l * TT
 //   x: [n, hidden] embeddings; rows: [n] KV rows (session slot * ctx + position);
 //   mask: [n, n_kv] F16 (0 or -inf), n_kv: positions attended (from kv_off);
 //   kv_off: first KV row of the session; logits_rows: 0 none, 1 last token, n every token;
-//   logits: [logits_rows, vocab]; sel/wts: [layers, n, top_k] chosen experts and weights.
+//   logits: [logits_rows, vocab]; sel/wts: [layers, n, top_k] chosen experts and weights, or both
+//   NULL when the caller needs no routing (then nothing extra is copied or read back).
 int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const uint16_t * mask,
             int32_t n_kv, int64_t kv_off, int32_t logits_rows, float * logits, int32_t * sel,
             float * wts, char * err, size_t errlen) {
@@ -190,7 +191,10 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             struct ggml_tensor * w2 = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, lg, 1, E, n), s), K, n);
             wsel = ggml_reshape_3d(g, ggml_soft_max(g, w2), 1, K, n);
         }
-        s = ggml_cont(g, s); // ids as a plain [K, n] tensor
+        // the routing goes into the graph now, before the experts, so its nodes stay in the order
+        // llama.cpp's graph has (softmax, reshape, argsort, view, get_rows) and the Vulkan backend
+        // runs them as one fused top-k step (llama-graph.cpp does the same)
+        ggml_build_forward_expand(gf, wsel);
         struct ggml_tensor * c3 = ggml_reshape_3d(g, cur, H, 1, n);
         struct ggml_tensor * gt = ggml_mul_mat_id(g, W(c, l, K_GATE), c3, s); // [inter, K, n]
         struct ggml_tensor * ut = ggml_mul_mat_id(g, W(c, l, K_UP), c3, s);
@@ -201,8 +205,14 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             moe = ggml_add(g, moe, ggml_view_2d(g, y, H, n, y->nb[2], j * y->nb[1]));
         if (K == 1) moe = ggml_cont(g, moe);
         hs = ggml_add(g, hs, moe);
-        osel[l] = s; ggml_set_output(osel[l]); ggml_build_forward_expand(gf, osel[l]);
-        ow[l] = ggml_cont(g, wsel); ggml_set_output(ow[l]); ggml_build_forward_expand(gf, ow[l]);
+        if (sel) {
+            // ids are a view of the argsort, which the allocator would reuse, so they are copied;
+            // the weights are read in place when they are a tensor of their own
+            osel[l] = ggml_cont(g, s);
+            ow[l] = wsel->view_src ? ggml_cont(g, wsel) : wsel;
+            ggml_set_output(osel[l]); ggml_set_output(ow[l]);
+            ggml_build_forward_expand(gf, osel[l]); ggml_build_forward_expand(gf, ow[l]);
+        }
     }
     struct ggml_tensor * out = NULL;
     if (logits_rows > 0) {
@@ -234,8 +244,8 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         // then the copies, the graph and the read-backs queue up and the batch waits once.
         size_t o_x = 0, o_row = o_x + ggml_nbytes(tx), o_pos = o_row + ggml_nbytes(trow),
                o_mask = o_pos + ggml_nbytes(tpos), o_sel = GGML_PAD(o_mask + ggml_nbytes(tmask), 64),
-               o_w = o_sel + (size_t)f->layers * n * K * sizeof(int32_t),
-               o_lg = o_w + (size_t)f->layers * n * K * sizeof(float),
+               o_w = o_sel + (sel ? (size_t)f->layers * n * K * sizeof(int32_t) : 0),
+               o_lg = o_w + (sel ? (size_t)f->layers * n * K * sizeof(float) : 0),
                total = o_lg + (out ? ggml_nbytes(out) : 0);
         if (!c->pin || ggml_backend_buffer_get_size(c->pin) < total) {
             if (c->pin) ggml_backend_buffer_free(c->pin);
@@ -257,14 +267,14 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             ggml_backend_synchronize(c->backend);
             free(heap); tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done;
         }
-        for (int64_t l = 0; l < f->layers; l++) {
+        for (int64_t l = 0; sel && l < f->layers; l++) {
             ggml_backend_tensor_get_async(c->backend, osel[l], b + o_sel + (size_t)l * n * K * sizeof(int32_t), 0, ggml_nbytes(osel[l]));
             ggml_backend_tensor_get_async(c->backend, ow[l], b + o_w + (size_t)l * n * K * sizeof(float), 0, ggml_nbytes(ow[l]));
         }
         if (out) ggml_backend_tensor_get_async(c->backend, out, b + o_lg, 0, ggml_nbytes(out));
         ggml_backend_synchronize(c->backend); // the one wait
-        memcpy(sel, b + o_sel, o_w - o_sel);
-        memcpy(wts, b + o_w, o_lg - o_w);
+        if (sel) memcpy(sel, b + o_sel, o_w - o_sel);
+        if (wts) memcpy(wts, b + o_w, o_lg - o_w);
         if (out) memcpy(logits, b + o_lg, ggml_nbytes(out));
         free(heap);
     }

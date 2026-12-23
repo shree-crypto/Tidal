@@ -882,8 +882,8 @@ impl Model {
         // the first prompt (id 0 is no session's, so the slot is free again for the first one)
         let x = vec![0f32; self.cfg.hidden * 64];
         let (slot, _) = g.slot(0);
-        g.eval(slot, 0, &x[..self.cfg.hidden], 1)?;
-        g.eval(slot, 0, &x, 0)?;
+        g.eval(slot, 0, &x[..self.cfg.hidden], 1, true)?;
+        g.eval(slot, 0, &x, 0, false)?;
         let info = g.info.clone();
         self.graph = Some(g);
         Ok(info)
@@ -1888,6 +1888,8 @@ impl Model {
         let h = c.hidden;
         self.graph_refresh(g, opts);
         let refined = g.refined();
+        // with every expert refined in full mode the routing changes nothing: skip reading it
+        let route = !(opts.decode == Precision::Full && refined.iter().all(|&r| r));
         let embed = |ts: &[u32]| {
             let mut x = vec![0f32; ts.len() * h];
             for (i, &t) in ts.iter().enumerate() {
@@ -1908,7 +1910,7 @@ impl Model {
             while have < len {
                 let m = (len - have).min(CHUNK);
                 let x = embed(&sess.tokens[have..have + m]);
-                g.eval(slot, have, &x, 0).unwrap_or_else(|e| fail(e));
+                g.eval(slot, have, &x, 0, false).unwrap_or_else(|e| fail(e));
                 have += m;
             }
             let mut done = 0;
@@ -1924,10 +1926,14 @@ impl Model {
                     0
                 };
                 let r = g
-                    .eval(slot, len + done, &embed(&ts), lr)
+                    .eval(slot, len + done, &embed(&ts), lr, route)
                     .unwrap_or_else(|e| fail(e));
                 out[s].extend_from_slice(&r.logits);
-                self.graph_account(&r, part, decode, opts, pc, &refined);
+                if route {
+                    self.graph_account(&r, part, decode, opts, pc, &refined);
+                } else if decode {
+                    self.graph_account_all_refined(part, opts, pc);
+                }
                 done += m;
             }
         }
@@ -2006,6 +2012,24 @@ impl Model {
                     }
                 }
             }
+        }
+    }
+
+    /// The counters `graph_account` keeps, for a batch where every expert is refined and the
+    /// routing was not read back: every use, and every top-`refine_top` use, was refined.
+    #[cfg(feature = "ggml-gpu")]
+    fn graph_account_all_refined(&self, part: &[usize], opts: &RunOpts, pc: &mut PassCtx) {
+        let c = &self.cfg;
+        let uses = (c.layers * c.top_k) as u64;
+        let cand = (c.layers * opts.refine_top.min(c.top_k)) as u64;
+        for &t in part {
+            self.stats.all_uses.fetch_add(uses, Relaxed);
+            self.stats.all_refined.fetch_add(uses, Relaxed);
+            self.stats.cand_uses.fetch_add(cand, Relaxed);
+            self.stats.cand_refined.fetch_add(cand, Relaxed);
+            let cs = &mut pc.cand[pc.sess[t]];
+            cs.0 += cand;
+            cs.1 += cand;
         }
     }
 
