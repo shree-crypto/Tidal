@@ -5,6 +5,9 @@
 
 mod common;
 
+#[cfg(feature = "ggml-gpu")]
+use common::next_logits_untimed;
+
 use common::{max_rel_diff, temp_dir, write_checkpoint, Family, Tiny};
 use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, Precision, RunOpts};
@@ -130,7 +133,7 @@ fn gpu_graph_matches_cpu() {
                 let text = [5u32, 99, 200, 7].repeat(5);
                 for &t in &text {
                     la.extend(cpu.forward(&mut a, &[t], &opts, false));
-                    lb.extend(gpu.next_logits(&mut b, t, &opts, &mut g));
+                    lb.extend(next_logits_untimed(&gpu, &mut b, t, &opts, &mut g));
                 }
                 assert!(g.passes < text.len() as u64, "{} passes", g.passes);
                 let dg = max_rel_diff(&ga, &gb);
