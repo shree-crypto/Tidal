@@ -10798,10 +10798,21 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 }
 
+// Tidal: the largest token count that uses the matrix-vector expert kernel (one read of each
+// chosen expert per token) instead of the matrix-matrix one (one read of each expert per pass),
+// from GGML_VK_MUL_MAT_VEC_ID_MAX; 8 as upstream when unset.
+static int64_t ggml_vk_mul_mat_vec_id_max() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_VK_MUL_MAT_VEC_ID_MAX");
+        return e ? std::max<int64_t>(0, std::atoll(e)) : (int64_t) 8;
+    }();
+    return v;
+}
+
 static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids = dst->src[2];
-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    return ids->ne[1] <= ggml_vk_mul_mat_vec_id_max() && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
 bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {
