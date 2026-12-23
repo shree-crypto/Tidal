@@ -14,6 +14,7 @@ use crate::quant::{BASE_GROUP, G, LOW_GROUP};
 use anyhow::{bail, ensure, Result};
 use half::f16;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -33,7 +34,6 @@ extern "C" {
         n_used: i32,
         out: *mut f32,
     ) -> i32;
-    fn tg_sync(c: *mut c_void);
     fn tg_close(c: *mut c_void);
 }
 
@@ -79,7 +79,6 @@ pub fn devices() -> Vec<String> {
 pub fn nested_to_q4_1(base: &[u8], low: Option<&[u8]>, rows: usize, cols: usize, out: &mut [u8]) {
     let groups = rows * cols / G;
     debug_assert_eq!(out.len(), groups * 2 * Q4_1_BLOCK);
-    let code = |b: &[u8], i: usize| (b[i % 16] >> (2 * (i / 16))) & 3;
     for g in 0..groups {
         let b = &base[g * BASE_GROUP..(g + 1) * BASE_GROUP];
         let s = f16::from_le_bytes([b[0], b[1]]);
@@ -93,16 +92,31 @@ pub fn nested_to_q4_1(base: &[u8], low: Option<&[u8]>, rows: usize, cols: usize,
                 f16::from_f32(m.to_f32() + 1.5 * s.to_f32()),
             ),
         };
-        let q = |i: usize| match lo {
-            Some(lo) => 4 * code(hi, i) + code(lo, i),
-            None => code(hi, i),
-        };
+        // Byte j holds codes j, j+16, j+32, j+48; a Q4_1 block's byte j holds codes j and j+16, so
+        // each output byte needs one byte of each plane and the loop vectorizes.
+        let hi: &[u8; 16] = hi.try_into().unwrap();
+        let lo: Option<&[u8; 16]> = lo.map(|l| l.try_into().unwrap());
         for half in 0..2 {
             let o = &mut out[(2 * g + half) * Q4_1_BLOCK..(2 * g + half + 1) * Q4_1_BLOCK];
             o[0..2].copy_from_slice(&d.to_le_bytes());
             o[2..4].copy_from_slice(&mn.to_le_bytes());
-            for j in 0..16 {
-                o[4 + j] = q(32 * half + j) | (q(32 * half + j + 16) << 4);
+            let q: &mut [u8; 16] = (&mut o[4..20]).try_into().unwrap();
+            // the pair of 2-bit codes in a nibble, spread to the bottom of each output nibble
+            let spread = |b: u8| {
+                let n = b >> (4 * half);
+                (n & 3) | ((n & 12) << 2)
+            };
+            match lo {
+                Some(lo) => {
+                    for j in 0..16 {
+                        q[j] = (spread(hi[j]) << 2) | spread(lo[j]);
+                    }
+                }
+                None => {
+                    for j in 0..16 {
+                        q[j] = spread(hi[j]);
+                    }
+                }
             }
         }
     }
@@ -113,6 +127,8 @@ struct Cache {
     map: HashMap<(u32, bool), (usize, u64)>,
     free: Vec<usize>,
     clock: u64,
+    /// buffers of finished uploads, reused
+    spare: Vec<Vec<u8>>,
 }
 
 pub struct GgmlExperts {
@@ -168,6 +184,7 @@ impl GgmlExperts {
                 map: HashMap::new(),
                 free: (0..slots).rev().collect(),
                 clock: 0,
+                spare: Vec::new(),
             }),
             info,
             shape,
@@ -176,26 +193,19 @@ impl GgmlExperts {
         })
     }
 
-    /// Queue one expert's copy to `slot`. The returned buffers back the queued copy: keep them
-    /// until the next `tg_moe` returns.
-    fn upload(&self, ctx: *mut c_void, slot: usize, job: &Job) -> Result<[Vec<u8>; 3]> {
+    /// One expert's gate, up and down as Q4_1, back to back.
+    fn convert(&self, job: &Job, out: &mut Vec<u8>) {
         let sh = &self.shape;
         let (h, inter) = (sh.hidden, sh.inter);
-        let conv = |k: usize, rows: usize, cols: usize| {
-            let nb = rows * cols / G * BASE_GROUP;
-            let nl = rows * cols / G * LOW_GROUP;
+        let q = h * inter / 32 * Q4_1_BLOCK;
+        out.resize(3 * q, 0);
+        let (nb, nl) = (h * inter / G * BASE_GROUP, h * inter / G * LOW_GROUP);
+        for (k, o) in out.chunks_exact_mut(q).enumerate() {
             let b = &job.base[sh.eoff_base[k]..sh.eoff_base[k] + nb];
             let lo = job.low.map(|l| &l[sh.eoff_low[k]..sh.eoff_low[k] + nl]);
-            let mut q = vec![0u8; rows * cols / 32 * Q4_1_BLOCK];
-            nested_to_q4_1(b, lo, rows, cols, &mut q);
-            q
-        };
-        let (g, u, d) = (conv(0, inter, h), conv(1, inter, h), conv(2, h, inter));
-        // SAFETY: each buffer holds one full matrix of the bank's shape
-        let rc = unsafe { tg_upload(ctx, slot as i32, g.as_ptr(), u.as_ptr(), d.as_ptr()) };
-        ensure!(rc == 0, "GPU upload failed ({rc})");
-        self.uploads.fetch_add(1, Relaxed);
-        Ok([g, u, d])
+            let (rows, cols) = if k == 2 { (h, inter) } else { (inter, h) };
+            nested_to_q4_1(b, lo, rows, cols, o);
+        }
     }
 }
 
@@ -224,7 +234,7 @@ impl ExpertGpu for GgmlExperts {
         c.clock += 1;
         let now = c.clock;
         let mut ids = Vec::with_capacity(total);
-        let mut queued = Vec::new(); // host copies of queued uploads, read until tg_moe returns
+        let mut miss: Vec<(usize, &Job, Vec<u8>)> = Vec::new();
         for j in jobs {
             let key = ((l * self.shape.experts + j.expert) as u32, j.low.is_some());
             let slot = match c.map.get_mut(&key) {
@@ -247,20 +257,30 @@ impl ExpertGpu for GgmlExperts {
                             s
                         }
                     };
-                    match self.upload(*ctx, s, j) {
-                        Ok(b) => queued.push(b),
-                        Err(e) => {
-                            unsafe { tg_sync(*ctx) }; // finish queued copies before their buffers go
-                            return Err(e);
-                        }
-                    }
+                    let buf = c.spare.pop().unwrap_or_default();
+                    miss.push((s, j, buf));
                     c.map.insert(key, (s, now));
                     s
                 }
             };
             ids.extend(std::iter::repeat_n(slot as i32, j.tokens));
         }
-        drop(c);
+        miss.par_iter_mut().for_each(|(_, j, b)| self.convert(j, b));
+        for (s, _, b) in &miss {
+            let q = b.len() / 3;
+            // SAFETY: b holds the slot's three matrices, q bytes each, and outlives tg_moe below
+            let rc = unsafe {
+                tg_upload(
+                    *ctx,
+                    *s as i32,
+                    b.as_ptr(),
+                    b[q..].as_ptr(),
+                    b[2 * q..].as_ptr(),
+                )
+            };
+            assert_eq!(rc, 0, "slot out of range");
+        }
+        self.uploads.fetch_add(miss.len() as u64, Relaxed);
         let w = vec![1f32; total];
         let mut y = vec![0f32; total * h];
         // SAFETY: x is [total, h], ids and w are [total], y is [total, h]
@@ -275,7 +295,7 @@ impl ExpertGpu for GgmlExperts {
                 y.as_mut_ptr(),
             )
         };
-        drop(queued);
+        c.spare.extend(miss.into_iter().map(|m| m.2));
         ensure!(rc == 0, "GPU compute failed ({rc})");
         Ok(y)
     }
