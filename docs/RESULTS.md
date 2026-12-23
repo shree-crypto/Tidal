@@ -1341,13 +1341,18 @@ Tidal: development build with the unreleased GGUF model support and `TIDAL_BASE=
 copy is paged from the SSD too). llama.cpp: `llama-server`, Q4_K_M, 4 threads. Each request: a
 128-token prompt, 64 tokens written; 9 warm requests per engine (medians, lowest-highest). Commands:
 [cfg80.txt](results/big-model-dec23/cfg80.txt); summary: [summary80.md](results/big-model-dec23/summary80.md)
-(made by `sum.py` from `res80.jsonl` and `res80-llama.jsonl`).
+(made by `sum.py` from `res80.jsonl`, `res80-llama.jsonl` and `res80-q2.jsonl`).
 
 | Engine | Writing tok/s | Reading tok/s | SSD MB per written token | Perplexity (1,024 tokens) |
 |---|---:|---:|---:|---:|
 | llama.cpp Q4_K_M `--no-repack` | 3.3 (3.0-3.5) | 8.0 (7.0-9.4) | 134 | 3.77 |
 | llama.cpp Q4_K_M, 8 threads | 2.2 (1 run) | 8.2 | 122 | |
 | llama.cpp Q4_K_M, default (repacking on) | exited | | | |
+| llama.cpp Q4_K_M `--no-repack`, 12 GB limit | 3.0 (2 runs) | 6.3 | 211 | |
+| llama.cpp Q4_K_M `--no-repack`, 8 GB limit | 2.6 (2 runs) | 5.8 | 321 | |
+| llama.cpp Q2_K (29.2 GB) `--no-repack` | 6.1 (5.7-7.0) | 11.9 | 31 | 5.00 |
+| llama.cpp Q2_K, 12 GB limit | 5.0 (2 runs) | 9.6 | 90 | |
+| llama.cpp Q2_K, 8 GB limit | 3.8 (2 runs) | 8.2 | 169 | |
 | llama.cpp Q2_K (29.2 GB) `--no-repack` | 6.1 (5.7-7.0) | 11.9 (7.2-14.3) | 31 | 5.00 |
 | llama.cpp Q2_K `--no-repack`, 12 GB limit | 5.0 (2 requests) | 9.6 | 90 | |
 | llama.cpp Q2_K `--no-repack`, 8 GB limit | 3.8 (2 requests) | 8.2 | 169 | |

@@ -43,23 +43,43 @@ Losses are listed too; Tidal is not faster everywhere.
 
 ### Models bigger than memory
 
-**Qwen3-Next-80B-A3B-Instruct, 4-bit, about 46 GB, on a 16.9 GB machine** (December 23, 128-token
-prompts, 64 tokens written, medians of 9 warm requests with the lowest and highest; perplexity on
-1,024 tokens of WikiText-2). **Development build:** this used GGUF model support and a paged base
-copy that are not in the downloads yet, so a current build cannot run this model.
+Two Qwen3 mixtures on a cloud machine with 16.9 GB of memory, 4 threads, December 23: 128-token
+prompts, 64 tokens written, medians of the warm requests. A memory limit counts the model file's
+page cache. Perplexity on WikiText-2 (1,024 tokens for the 80B, 2,048 for the 30B). Raw files and
+methods: [docs/RESULTS.md](docs/RESULTS.md#models-bigger-than-memory-december-23-development-build).
 
-| Engine and setting | Writing tok/s | Perplexity |
-|---|---:|---:|
-| llama.cpp Q4_K_M, `--no-repack` (pages from the SSD) | 3.3 (3.0-3.5) | 3.77 |
-| llama.cpp Q4_K_M, default settings (weight repacking on) | exited under memory pressure | |
-| **Tidal, exact 4-bit** | **5.9 (5.3-6.9)** | **3.87** |
-| Tidal, 4-bit within a per-token SSD budget | 8.1 (7.1-8.7) | 4.14 |
-| Tidal, 2-bit only | 10.0 (8.1-11.3) | 5.44 |
-| Tidal, exact 4-bit, process limited to 8 GB | 4.8 (4.5-5.2) | |
+**Qwen3-Next-80B-A3B-Instruct** (Tidal's pack 45.6 GB, llama.cpp's Q4_K_M 48.5 GB). **Development
+build:** this needs GGUF model support that is not in the downloads yet, so a current build cannot
+run it. Tidal ran first, then llama.cpp (disk space), so these are not alternating rounds; the 12 and
+8 GB columns are one round of two warm requests.
 
-That is about 1.8x llama.cpp's speed, at 3% higher perplexity, for a model that does not fit in
-memory, on one machine. llama.cpp's 2-bit file and llama.cpp under the 8 GB limit were not measured.
-Raw: [docs/results/big-model-dec23/](docs/results/big-model-dec23/).
+| Writing tok/s | 16.9 GB | 12 GB | 8 GB | Perplexity |
+|---|---:|---:|---:|---:|
+| **Tidal, exact 4-bit** | **5.9** | **5.5** | **4.8** | 3.87 |
+| Tidal, 4-bit within a per-token SSD budget | 8.1 | 7.4 | 6.7 | 4.14 |
+| Tidal, 2-bit only | 10.0 | | | 5.44 |
+| llama.cpp Q4_K_M, `--no-repack` | 3.3 | 3.0 | 2.6 | 3.77 |
+| llama.cpp Q2_K (29.2 GB, does not fit either) | 6.1 | 5.0 | 3.8 | 5.00 |
+
+**Qwen3-30B-A3B** (Tidal's pack 17.4 GB, Q4_K_M 18.6 GB, Q2_K 11.3 GB). Current `main`, with
+`--base ssd` where the limit needs it. Engines took turns, 3 rounds (2 without a limit).
+
+| Writing tok/s | no limit | 12 GB | 6 GB | Perplexity |
+|---|---:|---:|---:|---:|
+| **Tidal, exact 4-bit** | **13.5** | 8.1-8.3 | **6.4** | 9.13 |
+| Tidal, 4-bit within a per-token SSD budget | | 14.0 | 9.2 | 9.96 |
+| llama.cpp Q4_K_M (best of its two settings) | 7.9 | 6.0 | 3.0 | 8.75 |
+| llama.cpp Q2_K (best of its two settings) | 12.0 | **9.5** | 4.8 | 9.52 |
+
+On the 80B, Tidal's exact 4-bit writes about 1.8x as fast as llama.cpp's Q4_K_M at every limit, at
+3% higher perplexity, and its budgeted mode beats llama.cpp's Q2_K on both speed and text. This is
+for models that do not fit in memory, on one machine.
+
+**Where llama.cpp wins:** on the 30B at 12 GB, its Q2_K file fits in memory and writes faster than
+Tidal's exact 4-bit (9.5 against 8.1-8.3 tok/s) and reads prompts faster (61 against 41 tok/s).
+Tidal's budgeted mode is faster there (14.0) but its text is worse than Q2_K's (9.96 against 9.52).
+llama.cpp's 4-bit text is better on both models. Part of Tidal's lead is its faster kernels rather
+than paging, and llama.cpp's default setting (weight repacking) does not load the 80B here at all.
 
 **Bienenelfe-Mini (11.9B mixture), 5 GB of memory** (December 23, development build, 3 rounds):
 Tidal wrote 19.7 to 25.0 tok/s, llama.cpp's Q4_K_M 2.7 to 8.2. But Tidal mixed 2-bit and 4-bit
@@ -103,6 +123,16 @@ laptop's NVMe, so laptop numbers may differ; they are not measured yet.
 | Memory lending, 4 agents with tool-call pauses, top 2 refined | share of top experts that ran refined: 72% to 81% |
 | Rate control (`--rate-reservoir 3`), top 2, 300 MB cache, equal SSD bytes | perplexity 8.46 to 8.00 at about 12 MB/token; 7.97 at 23.6 MB/token to 7.84 at 21.8 MB/token |
 | Parity with Hugging Face transformers (OLMoE, exact 4-bit) | same next token on 43 of 43 positions |
+
+**New options, off by default and not yet measured on a laptop** (cloud numbers in
+[docs/RESULTS.md](docs/RESULTS.md)):
+
+- `--draft N`: guess the next tokens from text that repeats, such as tool calls, and check up to N
+  at once; same text, 14-27% faster on the task benchmark's tool calls.
+- `--max-experts N`: run only the router's top N experts per token; faster, with lower quality
+  (6 of 8 experts: +19% speed, +3.6% perplexity).
+- `serve --trim-to 0.6`: when a long chat fills the context, drop its oldest turns down to 60% and
+  keep that cut, so replies start sooner.
 
 ### When the whole model fits in RAM
 
