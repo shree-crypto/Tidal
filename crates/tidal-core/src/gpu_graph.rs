@@ -466,13 +466,15 @@ impl GraphGpu {
     }
 
     /// Run `n` tokens (`x`: `[n, hidden]` embeddings) of the session in `slot`, at positions
-    /// `start..start + n`. `logits_rows`: 0, 1 (last token) or `n`.
+    /// `start..start + n`. `logits_rows`: 0, 1 (last token) or `n`. With `route` false the
+    /// chosen experts and weights are not read back and `EvalOut::sel`/`wts` are empty.
     pub fn eval(
         &self,
         slot: usize,
         start: usize,
         x: &[f32],
         logits_rows: usize,
+        route: bool,
     ) -> Result<EvalOut> {
         let s = &self.shape;
         let n = x.len() / s.hidden;
@@ -498,8 +500,8 @@ impl GraphGpu {
         }
         let mut out = EvalOut {
             logits: vec![0f32; logits_rows * s.vocab],
-            sel: vec![0i32; s.layers * n * s.top_k],
-            wts: vec![0f32; s.layers * n * s.top_k],
+            sel: vec![0i32; if route { s.layers * n * s.top_k } else { 0 }],
+            wts: vec![0f32; if route { s.layers * n * s.top_k } else { 0 }],
         };
         let mut err = vec![0u8; 512];
         let rc = unsafe {
@@ -513,8 +515,16 @@ impl GraphGpu {
                 kv_off as i64,
                 logits_rows as i32,
                 out.logits.as_mut_ptr(),
-                out.sel.as_mut_ptr(),
-                out.wts.as_mut_ptr(),
+                if route {
+                    out.sel.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                if route {
+                    out.wts.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
             )

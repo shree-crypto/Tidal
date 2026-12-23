@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { TT_KINDS = 12 };
 // per-layer weight kinds; the "layer" index n_layer holds the globals
@@ -108,10 +109,12 @@ static struct ggml_tensor * W(tt_ctx * c, int64_t l, int k) { return c->w[l * TT
 //   x: [n, hidden] embeddings; rows: [n] KV rows (session slot * ctx + position);
 //   mask: [n, n_kv] F16 (0 or -inf), n_kv: positions attended (from kv_off);
 //   kv_off: first KV row of the session; logits_rows: 0 none, 1 last token, n every token;
-//   logits: [logits_rows, vocab]; sel/wts: [layers, n, top_k] chosen experts and weights.
+//   logits: [logits_rows, vocab]; sel/wts: [layers, n, top_k] chosen experts and weights, or both
+//   NULL when the caller needs no routing (then nothing extra is copied or read back).
 int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const uint16_t * mask,
             int32_t n_kv, int64_t kv_off, int32_t logits_rows, float * logits, int32_t * sel,
             float * wts, char * err, size_t errlen) {
+    struct timespec T0, T1, T2, T3; clock_gettime(CLOCK_MONOTONIC, &T0);
     const tt_cfg * f = &c->cfg;
     const int64_t H = f->hidden, hd = f->head_dim, nh = f->heads, nkh = f->kv_heads, E = f->experts,
                   K = f->top_k, kvd = nkh * hd, qd = nh * hd;
@@ -190,7 +193,10 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             struct ggml_tensor * w2 = ggml_reshape_2d(g, ggml_get_rows(g, ggml_reshape_3d(g, lg, 1, E, n), s), K, n);
             wsel = ggml_reshape_3d(g, ggml_soft_max(g, w2), 1, K, n);
         }
-        s = ggml_cont(g, s); // ids as a plain [K, n] tensor
+        // the routing goes into the graph now, before the experts, so its nodes stay in the order
+        // llama.cpp's graph has (softmax, reshape, argsort, view, get_rows) and the Vulkan backend
+        // runs them as one fused top-k step (llama-graph.cpp does the same)
+        ggml_build_forward_expand(gf, wsel);
         struct ggml_tensor * c3 = ggml_reshape_3d(g, cur, H, 1, n);
         struct ggml_tensor * gt = ggml_mul_mat_id(g, W(c, l, K_GATE), c3, s); // [inter, K, n]
         struct ggml_tensor * ut = ggml_mul_mat_id(g, W(c, l, K_UP), c3, s);
@@ -201,8 +207,14 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             moe = ggml_add(g, moe, ggml_view_2d(g, y, H, n, y->nb[2], j * y->nb[1]));
         if (K == 1) moe = ggml_cont(g, moe);
         hs = ggml_add(g, hs, moe);
-        osel[l] = s; ggml_set_output(osel[l]); ggml_build_forward_expand(gf, osel[l]);
-        ow[l] = ggml_cont(g, wsel); ggml_set_output(ow[l]); ggml_build_forward_expand(gf, ow[l]);
+        if (sel) {
+            // ids are a view of the argsort, which the allocator would reuse, so they are copied;
+            // the weights are read in place when they are a tensor of their own
+            osel[l] = ggml_cont(g, s);
+            ow[l] = wsel->view_src ? ggml_cont(g, wsel) : wsel;
+            ggml_set_output(osel[l]); ggml_set_output(ow[l]);
+            ggml_build_forward_expand(gf, osel[l]); ggml_build_forward_expand(gf, ow[l]);
+        }
     }
     struct ggml_tensor * out = NULL;
     if (logits_rows > 0) {
@@ -227,6 +239,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         }
         c->checked = 1;
     }
+    clock_gettime(CLOCK_MONOTONIC, &T1);
     if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { tt_err(err, errlen, "GPU memory for activations is too small"); rc = -2; goto done; }
     {
         // Copies from ordinary memory make ggml's Vulkan backend wait on each one (it stages
@@ -234,8 +247,8 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         // then the copies, the graph and the read-backs queue up and the batch waits once.
         size_t o_x = 0, o_row = o_x + ggml_nbytes(tx), o_pos = o_row + ggml_nbytes(trow),
                o_mask = o_pos + ggml_nbytes(tpos), o_sel = GGML_PAD(o_mask + ggml_nbytes(tmask), 64),
-               o_w = o_sel + (size_t)f->layers * n * K * sizeof(int32_t),
-               o_lg = o_w + (size_t)f->layers * n * K * sizeof(float),
+               o_w = o_sel + (sel ? (size_t)f->layers * n * K * sizeof(int32_t) : 0),
+               o_lg = o_w + (sel ? (size_t)f->layers * n * K * sizeof(float) : 0),
                total = o_lg + (out ? ggml_nbytes(out) : 0);
         if (!c->pin || ggml_backend_buffer_get_size(c->pin) < total) {
             if (c->pin) ggml_backend_buffer_free(c->pin);
@@ -253,18 +266,23 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         ggml_backend_tensor_set_async(c->backend, trow, b + o_row, 0, ggml_nbytes(trow));
         ggml_backend_tensor_set_async(c->backend, tpos, b + o_pos, 0, ggml_nbytes(tpos));
         ggml_backend_tensor_set_async(c->backend, tmask, b + o_mask, 0, ggml_nbytes(tmask));
+        clock_gettime(CLOCK_MONOTONIC, &T2);
         if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) {
             ggml_backend_synchronize(c->backend);
             free(heap); tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done;
         }
-        for (int64_t l = 0; l < f->layers; l++) {
+        for (int64_t l = 0; sel && l < f->layers; l++) {
             ggml_backend_tensor_get_async(c->backend, osel[l], b + o_sel + (size_t)l * n * K * sizeof(int32_t), 0, ggml_nbytes(osel[l]));
             ggml_backend_tensor_get_async(c->backend, ow[l], b + o_w + (size_t)l * n * K * sizeof(float), 0, ggml_nbytes(ow[l]));
         }
         if (out) ggml_backend_tensor_get_async(c->backend, out, b + o_lg, 0, ggml_nbytes(out));
+        clock_gettime(CLOCK_MONOTONIC, &T3);
         ggml_backend_synchronize(c->backend); // the one wait
-        memcpy(sel, b + o_sel, o_w - o_sel);
-        memcpy(wts, b + o_w, o_lg - o_w);
+        { struct timespec T4; clock_gettime(CLOCK_MONOTONIC, &T4);
+          #define MS(a,b) ((b.tv_sec-a.tv_sec)*1e3+(b.tv_nsec-a.tv_nsec)/1e6)
+          if (getenv("TT_PROF")) fprintf(stderr, "TTPROF n=%d build %.3f alloc+copy %.3f submit %.3f wait %.3f ms\n", n, MS(T0,T1), MS(T1,T2), MS(T2,T3), MS(T3,T4)); }
+        if (sel) memcpy(sel, b + o_sel, o_w - o_sel);
+        if (wts) memcpy(wts, b + o_w, o_lg - o_w);
         if (out) memcpy(logits, b + o_lg, ggml_nbytes(out));
         free(heap);
     }
