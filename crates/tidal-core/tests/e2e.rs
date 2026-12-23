@@ -6,13 +6,14 @@
 
 mod common;
 
-use common::{max_rel_diff, temp_dir, write_checkpoint, Family, Tiny};
+use common::{max_rel_diff, next_logits_untimed, temp_dir, write_checkpoint, Family, Tiny};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, Precision, RefineRank, RunOpts};
 use tidal_core::pack::{pack, pack_with, DType, PackOpts};
 use tidal_core::quant::QuantMethod;
+use tidal_core::spec::Guesser;
 
 fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
     a.len() == b.len()
@@ -605,6 +606,46 @@ fn explicit_prefill_keeps_precision_for_a_single_token_per_session() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Guessed tokens change how many passes a text takes, not the text, and none stay behind.
+#[test]
+fn guessing_ahead_writes_the_same_text_in_fewer_passes() {
+    let root = temp_dir("guess");
+    let out = packed(&root, &Tiny::new(Family::Olmoe), DType::Q8);
+    let model = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let write = |draft: usize, timed: bool| {
+        let mut s = model.new_session(KvMode::K8V4);
+        let mut g = Guesser::new(draft, &toks());
+        let mut logits = model.forward(&mut s, &toks(), &full(), false);
+        let mut text = Vec::new();
+        let mut rows = Vec::new();
+        for _ in 0..80 {
+            let t = argmax(&logits);
+            text.push(t);
+            logits = if timed {
+                model.next_logits(&mut s, t, &full(), &mut g)
+            } else {
+                next_logits_untimed(&model, &mut s, t, &full(), &mut g)
+            };
+            rows.extend_from_slice(&logits);
+        }
+        s.rollback(s.kv.len - g.held());
+        assert_eq!(s.kv.len, toks().len() + text.len());
+        assert_eq!(s.tokens[toks().len()..], text);
+        (text, rows, g.passes)
+    };
+    let (text, rows, passes) = write(0, true);
+    assert_eq!(passes, 80);
+    let (text8, rows8, _) = write(8, true);
+    assert_eq!(text, text8);
+    assert!(rows == rows8, "the logits are the same to the last bit");
+    let (text8, rows8, passes8) = write(8, false);
+    assert_eq!(text, text8);
+    assert!(rows == rows8, "the logits are the same to the last bit");
+    // a tiny random model soon repeats itself, which is what the guesses feed on
+    assert!(passes8 < 70, "{passes8} passes");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn one_token_after_prefix_reuse_obeys_prefill_policy() {
     let root = temp_dir("one-token-prefix-tail");
@@ -883,4 +924,104 @@ fn priority_floor_caps_starvation() {
         assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-9, "floor {f}");
         assert!(s.iter().all(|&x| x >= f / 4.0 - 1e-12));
     }
+}
+
+#[test]
+fn base_planes_on_the_ssd_give_the_same_logits() {
+    let root = temp_dir("base-ssd");
+    let t = Tiny::new(Family::Qwen3Moe);
+    let out = packed(&root, &t, DType::Q8);
+    let ram = Model::load(&out, 64 << 20, 2, true).unwrap();
+    if tidal_core::panel::isa().is_none() {
+        // the portable kernels read rows, the file on the SSD is interleaved
+        assert!(Model::load_base_on_ssd(&out, 64 << 20, 2, true).is_err());
+        std::fs::remove_dir_all(&root).ok();
+        return;
+    }
+    let run = |m: &Model, decode: Precision| {
+        let opts = RunOpts {
+            decode,
+            prefill_full: decode == Precision::Full,
+            ..Default::default()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks()[..8], &opts, true);
+        for &t in &toks()[8..] {
+            l.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        l
+    };
+    for again in [false, true] {
+        // the second time the interleaved file is there and base.bin is not needed
+        let ssd = Model::load_base_on_ssd(&out, 64 << 20, 2, true).unwrap();
+        assert!(ssd.store.base_on_ssd() && ssd.store.base_bytes_total() == 0);
+        assert_eq!(ssd.store.base_all(), ram.store.base_all());
+        for p in [Precision::Base, Precision::Full] {
+            assert_eq!(run(&ssd, p), run(&ram, p), "{p:?}");
+        }
+        drop(ssd);
+        if !again {
+            std::fs::remove_file(out.join("base.bin")).unwrap();
+        }
+    }
+    // packing into the same directory must not leave the old planes behind
+    pack(&root.join("src"), &out, DType::Q8).unwrap();
+    assert!(!out.join(tidal_core::store::BASE_PANELS).exists());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn reading_ahead_in_prefill_changes_no_result() {
+    let root = temp_dir("prefill-ahead");
+    let t = Tiny {
+        layers: 4,
+        experts: 8,
+        ..Tiny::new(Family::Olmoe)
+    };
+    let pack = packed(&root, &t, DType::Q8);
+    let run = |slots: usize, ahead: bool| {
+        let rec = Model::load(&pack, 0, 1, true).unwrap().store.low_rec;
+        let m = Model::load(&pack, slots * rec, 2, true).unwrap();
+        let opts = RunOpts {
+            prefill_ahead: ahead,
+            ..full()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        m.forward(&mut s, &toks(), &opts, true)
+    };
+    // room for everything, for one layer and a bit, for part of a layer, and for nothing
+    for slots in [32, 10, 3, 0] {
+        assert_eq!(run(slots, true), run(slots, false), "{slots} slots");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fewer_experts_apply_to_decode_only() {
+    let root = temp_dir("max-experts");
+    let m = Model::load(
+        &packed(&root, &Tiny::new(Family::Olmoe), DType::Q8),
+        64 << 20,
+        2,
+        true,
+    )
+    .unwrap();
+    let run = |max_experts: usize| {
+        let opts = RunOpts {
+            max_experts,
+            ..full()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        let prompt = m.prefill(&mut s, &toks(), &opts, true);
+        m.stats.reset();
+        let step = m.forward(&mut s, &[7], &opts, false);
+        (prompt, step, m.stats.all_uses.load(Relaxed))
+    };
+    // this model routes each token to 2 experts in each of 2 layers
+    let (all, one) = (run(0), run(1));
+    assert_eq!((all.2, one.2), (4, 2));
+    assert_eq!(all.0, one.0, "the prompt still runs every expert");
+    assert_ne!(all.1, one.1);
+    assert_eq!(all.1, run(2).1);
+    std::fs::remove_dir_all(&root).ok();
 }

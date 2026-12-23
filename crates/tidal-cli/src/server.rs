@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, RunOpts, Session};
 use tidal_core::sched;
+use tidal_core::spec::Guesser;
 use tokenizers::Tokenizer;
 
 /// Sampling and stopping for one job.
@@ -66,7 +67,12 @@ pub struct Job {
     pub tx: mpsc::Sender<Event>,
     /// Keep the slot's KV for the next request with this id.
     pub session: Option<String>,
+    /// Given this job's reply, how the session's next prompt is expected to begin.
+    pub next: Option<Next>,
 }
+
+/// See [`Job::next`].
+pub type Next = Box<dyn FnOnce(&str) -> Vec<u32> + Send>;
 
 /// Requests to the engine besides jobs.
 pub enum Control {
@@ -143,8 +149,12 @@ struct Shared {
     family: String,
     max_deadline: Duration,
     default_max_tokens: usize,
+    /// share of the context a trimmed conversation keeps (0: a full context is an error)
+    trim_to: f64,
+    /// get a session's next prompt ready while its client runs a tool (`--ahead`)
+    ahead: bool,
     /// the pack's chat template, for `/v1/chat/completions`
-    chat: Option<chat::Template>,
+    chat: Option<Arc<chat::Template>>,
     /// the model id reported by the OpenAI endpoints
     model_name: String,
     control: mpsc::Sender<Control>,
@@ -186,6 +196,7 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
     let slots: usize = a.n("slots", 4)?;
     let queue: usize = a.n("queue", 16)?;
     let ctx: usize = a.n("ctx", 4096)?;
+    let draft: usize = a.n("draft", 0)?;
     anyhow::ensure!(slots > 0 && ctx > 1, "--slots and --ctx must be positive");
     let opts = run_opts(a)?;
     let kv = kv_mode(a)?;
@@ -208,6 +219,8 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
     let (jobs, rx) = mpsc::sync_channel::<Job>(queue);
     let (control, crx) = mpsc::channel::<Control>();
     let park_ttl = Duration::from_secs_f64(a.n("park-ttl-s", 600.0f64)?);
+    let trim_to: f64 = a.n("trim-to", 0.0f64)?;
+    anyhow::ensure!((0.0..1.0).contains(&trim_to), "--trim-to must be in 0..1");
     let restore_slots: usize = if a.on("restore", false) {
         a.n("restore-slots", 256usize)?
     } else {
@@ -238,7 +251,12 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
                 // the address is printed
                 st2.ready.store(true, Relaxed);
                 ready_tx.send(Ok(info)).ok();
-                let lim = Limits { kv, ctx, park_ttl };
+                let lim = Limits {
+                    kv,
+                    ctx,
+                    draft,
+                    park_ttl,
+                };
                 run_engine(eng, &tk2, &opts, &lim, rx, crx, &st2);
             }
             Err(e) => {
@@ -261,7 +279,9 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
         family,
         max_deadline: Duration::from_secs_f64(a.n("deadline-s", 600.0f64)?),
         default_max_tokens: a.n("max-tokens", 512usize)?,
-        chat,
+        trim_to,
+        ahead: a.on("ahead", true),
+        chat: chat.map(Arc::new),
         model_name,
         control,
         running: Mutex::new(HashMap::new()),
@@ -634,6 +654,7 @@ fn new_job(sh: &Shared, b: &Value, prompt: Vec<u32>, params: GenParams) -> Resul
             cancel: cancel.clone(),
             tx,
             session,
+            next: None,
         },
         rx,
         cancel,
@@ -801,6 +822,7 @@ struct Active {
     slot: usize,
     /// logits for the next token
     logits: Vec<f32>,
+    guess: Guesser,
     out: Vec<u32>,
     /// tokens not yet reported in a delta
     pending_ids: Vec<u32>,
@@ -818,6 +840,8 @@ struct Active {
 struct Limits {
     kv: KvMode,
     ctx: usize,
+    /// most tokens guessed per pass and job ([`tidal_core::spec`])
+    draft: usize,
     /// a parked session older than this is dropped
     park_ttl: Duration,
 }
@@ -826,17 +850,50 @@ struct Limits {
 enum Slot {
     Free,
     Busy,
-    /// a paused session kept for its next request
+    /// a session kept for its next request
     Parked {
         id: String,
         since: Instant,
+        /// how its next prompt goes on after what the session holds: run while nothing else
+        /// does, and only then paused
+        todo: Vec<u32>,
     },
+}
+
+/// Tokens of a parked session's next prompt run at a time, between looks at the queue. A pass that
+/// streams experts from the SSD reads most of them whatever its size, so it takes more tokens.
+fn ahead_step(m: &Model) -> usize {
+    let all = m.store.layers * m.store.experts * m.store.low_rec;
+    if m.store.capacity() >= all {
+        64
+    } else {
+        256
+    }
+}
+
+/// Common tokens at the start of two lists.
+fn common_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Pause slot `i`'s session until its next request, or forget it if its KV cannot be written.
+fn park(eng: &mut sched::Engine, slots: &mut [Slot], i: usize, kv: KvMode) {
+    if eng.pause(i).is_err() {
+        reset(eng, i, kv);
+        slots[i] = Slot::Free;
+    }
+}
+
+/// Drop agent `i`'s KV, so the next job starts clean and the RAM is free.
+fn reset(eng: &mut sched::Engine, i: usize, kv: KvMode) {
+    eng.discard(i);
+    eng.agents[i].sess = eng.model.new_session(kv);
 }
 
 fn publish(eng: &sched::Engine, slots: &[Slot], st: &Status) {
     let parked = slots
         .iter()
-        .filter(|s| matches!(s, Slot::Parked { .. }))
+        .filter(|s| matches!(s, Slot::Parked { todo, .. } if todo.is_empty()))
         .count();
     st.parked.store(parked, Relaxed);
     st.spill_bytes.store(eng.stats.spill_bytes, Relaxed);
@@ -847,8 +904,7 @@ fn publish(eng: &sched::Engine, slots: &[Slot], st: &Status) {
 
 /// Forget parked slot `i`: delete its KV snapshot and give the lent RAM back.
 fn evict(eng: &mut sched::Engine, slots: &mut [Slot], i: usize, kv: KvMode, st: &Status) {
-    eng.discard(i);
-    eng.agents[i].sess = eng.model.new_session(kv);
+    reset(eng, i, kv);
     slots[i] = Slot::Free;
     st.evicted.fetch_add(1, Relaxed);
     publish(eng, slots, st);
@@ -885,9 +941,10 @@ fn run_engine(
             }
             reply.send(i.is_some()).ok();
         }
+        let ahead = |s: &Slot| matches!(s, Slot::Parked { todo, .. } if !todo.is_empty());
         // admit queued jobs while a slot is free or parked; wait only when nothing runs
         while slots.iter().any(|s| !matches!(s, Slot::Busy)) {
-            let job = if act.is_empty() {
+            let job = if act.is_empty() && !slots.iter().any(ahead) {
                 match rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(j) => j,
                     Err(RecvTimeoutError::Timeout) => break,
@@ -924,7 +981,7 @@ fn run_engine(
                         i
                     })
             });
-            if let Some(a) = start(&mut eng, job, slot, own.is_some(), lim.kv, opts, st) {
+            if let Some(a) = start(&mut eng, job, slot, own.is_some(), lim, opts, st) {
                 slots[slot] = Slot::Busy;
                 act.push(a);
             }
@@ -935,46 +992,76 @@ fn run_engine(
         let mut k = 0;
         while k < act.len() {
             let a = &mut act[k];
-            let len = eng.agents[a.slot].sess.kv.len;
+            let len = eng.agents[a.slot].sess.kv.len - a.guess.held();
             match a.step(tk, &eos, len, lim.ctx) {
                 None => k += 1,
                 Some(why) => {
-                    let a = act.swap_remove(k);
+                    let mut a = act.swap_remove(k);
                     let slot = a.slot;
+                    eng.agents[slot].sess.rollback(len);
                     let keep = a.job.session.clone().filter(|_| {
                         // a cancelled job's client never saw the end of its output
                         !matches!(why, "cancelled" | "disconnected")
                     });
+                    let next = a.job.next.take().map(|f| (f, a.text.clone()));
                     // before the reply ends, so a client that asks `/health` next sees it
                     st.busy.store(act.len(), Relaxed);
                     a.finish(why, st);
-                    slots[slot] = match keep {
-                        Some(id) if eng.pause(slot).is_ok() => Slot::Parked {
-                            id,
-                            since: Instant::now(),
-                        },
-                        _ => {
-                            // drop the KV so the next job starts clean and the RAM is free
-                            if eng.agents[slot].paused {
-                                eng.discard(slot);
-                            }
-                            eng.agents[slot].sess = eng.model.new_session(lim.kv);
-                            Slot::Free
+                    if let Some(id) = keep {
+                        let sess = &mut eng.agents[slot].sess;
+                        let mut todo = next.map_or(Vec::new(), |(f, text)| f(&text));
+                        if todo.len() >= lim.ctx {
+                            todo.clear(); // will be refused when it comes
                         }
-                    };
+                        let same = common_prefix(&sess.tokens, &todo);
+                        todo.drain(..same);
+                        if !todo.is_empty() {
+                            sess.rollback(same);
+                        }
+                        let paused = todo.is_empty();
+                        let since = Instant::now();
+                        slots[slot] = Slot::Parked { id, since, todo };
+                        if paused {
+                            park(&mut eng, &mut slots, slot, lim.kv);
+                        }
+                    } else {
+                        reset(&mut eng, slot, lim.kv);
+                        slots[slot] = Slot::Free;
+                    }
                     publish(&eng, &slots, st);
                 }
             }
         }
         st.busy.store(act.len(), Relaxed);
         if act.is_empty() {
+            // nothing runs: go on with a parked session's next prompt
+            let i = slots.iter().position(ahead);
+            if let Some((i, Slot::Parked { todo, .. })) = i.map(|i| (i, &mut slots[i])) {
+                let sched::Engine { model, agents, .. } = &mut eng;
+                let step = ahead_step(model).min(todo.len());
+                let part: Vec<u32> = todo.drain(..step).collect();
+                let done = todo.is_empty();
+                model.prefill(&mut agents[i].sess, &part, opts, false);
+                if done {
+                    park(&mut eng, &mut slots, i, lim.kv);
+                    publish(&eng, &slots, st);
+                }
+            }
             continue;
         }
         // one batched decode pass over every running job
         let sched::Engine { model, agents, .. } = &mut eng;
         let mut by_slot = vec![None; n];
-        for (i, a) in act.iter().enumerate() {
-            by_slot[a.slot] = Some(i);
+        for (i, a) in act.iter_mut().enumerate() {
+            let sess = &mut agents[a.slot].sess;
+            let len = sess.kv.len - a.guess.held();
+            // the last pass may have run this token already, as a right guess
+            if let Some(logits) = a.guess.ready(*a.out.last().unwrap()) {
+                a.logits = logits;
+            } else {
+                sess.rollback(len);
+                by_slot[a.slot] = Some(i);
+            }
         }
         let mut idx = Vec::with_capacity(act.len());
         let mut refs: Vec<&mut Session> = Vec::with_capacity(act.len());
@@ -984,21 +1071,32 @@ fn run_engine(
                 refs.push(&mut ag.sess);
             }
         }
-        let toks: Vec<(usize, u32)> = idx
+        if idx.is_empty() {
+            continue;
+        }
+        let plans: Vec<Vec<u32>> = idx
+            .iter()
+            .zip(&refs)
+            .map(|(&i, sess)| {
+                let a = &act[i];
+                let left = a.job.params.max_tokens - a.out.len();
+                let room = (left - 1).min(lim.ctx.saturating_sub(sess.kv.len + 1));
+                a.guess.plan(*a.out.last().unwrap(), room)
+            })
+            .collect();
+        let toks: Vec<(usize, u32)> = plans
             .iter()
             .enumerate()
-            .map(|(r, &i)| (r, *act[i].out.last().unwrap()))
+            .flat_map(|(r, p)| p.iter().map(move |&t| (r, t)))
             .collect();
-        let out = model.forward_batch(&mut refs, &toks, opts, false);
-        for (r, logits) in out.into_iter().enumerate() {
-            act[idx[r]].logits = logits;
+        let t = Instant::now();
+        let out = model.decode_batch(&mut refs, &toks, opts);
+        // a pass shared by several jobs does not say what one job's guesses cost
+        let secs = (idx.len() == 1).then(|| t.elapsed().as_secs_f64());
+        for ((i, plan), rows) in idx.into_iter().zip(&plans).zip(out) {
+            act[i].logits = act[i].guess.ran(plan, rows, secs);
         }
     }
-}
-
-/// Length of the common prefix of two token lists.
-fn common_prefix(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Admit a job: check it is still wanted, then prefill. A job resuming its parked session
@@ -1008,7 +1106,7 @@ fn start(
     job: Job,
     slot: usize,
     resume: bool,
-    kv: KvMode,
+    lim: &Limits,
     opts: &RunOpts,
     st: &Status,
 ) -> Option<Active> {
@@ -1030,9 +1128,10 @@ fn start(
     let t = Instant::now();
     let mut keep = 0;
     if resume {
-        // reads of the session's refinements first (with --restore), then its KV
+        // reads of the session's refinements first (with --restore), then its KV; a session
+        // still working on this prompt was not paused
         eng.prepare_resume(slot);
-        if eng.resume(slot).is_ok() {
+        if !eng.agents[slot].paused || eng.resume(slot).is_ok() {
             let sess = &eng.agents[slot].sess;
             // at least one prompt token is prefilled, for its logits
             keep = common_prefix(&sess.tokens, &job.prompt).min(job.prompt.len() - 1);
@@ -1044,7 +1143,7 @@ fn start(
     let sched::Engine { model, agents, .. } = eng;
     let sess = &mut agents[slot].sess;
     if keep == 0 {
-        *sess = model.new_session(kv);
+        *sess = model.new_session(lim.kv);
     } else {
         sess.kv.truncate(keep);
         sess.tokens.truncate(keep);
@@ -1055,6 +1154,7 @@ fn start(
     st.cached_tokens.fetch_add(keep as u64, Relaxed);
     let rng = job.params.seed ^ 0x9E37_79B9_7F4A_7C15;
     Some(Active {
+        guess: Guesser::new(lim.draft, &job.prompt),
         queue_ms: (t - job.received).as_secs_f64() * 1e3,
         prompt_ms: t.elapsed().as_secs_f64() * 1e3,
         job,
