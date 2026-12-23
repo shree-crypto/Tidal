@@ -1,0 +1,192 @@
+{"exact":true,"id":"r0","kept":10,"kv":"k8v4","mode":"full","moved":0,"ms":1758.3747509999998,"new":483,"nll":0.277815109709331,"setting":"cold"}
+{"exact":true,"id":"r0","kept":10,"kv":"k8v4","mode":"full","moved":452,"ms":153.107092,"new":483,"nll":0.42747801476160174,"setting":"redo 0"}
+{"exact":false,"id":"r0","kept":10,"kv":"k8v4","mode":"full","moved":420,"ms":290.67752,"new":483,"nll":0.5722846042464876,"setting":"redo 32"}
+{"exact":false,"id":"r0","kept":10,"kv":"k8v4","mode":"full","moved":324,"ms":631.003205,"new":483,"nll":0.7400251707651768,"setting":"redo 128"}
+{"exact":true,"id":"r1","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1817.043548,"new":493,"nll":0.07365786359463412,"setting":"cold"}
+{"exact":true,"id":"r1","kept":9,"kv":"k8v4","mode":"full","moved":464,"ms":155.057508,"new":493,"nll":0.06536256053233946,"setting":"redo 0"}
+{"exact":true,"id":"r1","kept":9,"kv":"k8v4","mode":"full","moved":432,"ms":301.12386699999996,"new":493,"nll":0.07399577093607154,"setting":"redo 32"}
+{"exact":true,"id":"r1","kept":9,"kv":"k8v4","mode":"full","moved":336,"ms":607.090555,"new":493,"nll":0.08126245736941483,"setting":"redo 128"}
+{"exact":true,"id":"r2","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1788.7917,"new":485,"nll":0.4598044128558043,"setting":"cold"}
+{"exact":true,"id":"r2","kept":9,"kv":"k8v4","mode":"full","moved":455,"ms":157.900014,"new":485,"nll":0.11904082492541455,"setting":"redo 0"}
+{"exact":false,"id":"r2","kept":9,"kv":"k8v4","mode":"full","moved":423,"ms":297.4033,"new":485,"nll":0.9359287556220331,"setting":"redo 32"}
+{"exact":false,"id":"r2","kept":9,"kv":"k8v4","mode":"full","moved":327,"ms":594.76603,"new":485,"nll":0.8633918409936783,"setting":"redo 128"}
+{"exact":true,"id":"r3","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1813.5443659999999,"new":488,"nll":0.14267059812571867,"setting":"cold"}
+{"exact":true,"id":"r3","kept":9,"kv":"k8v4","mode":"full","moved":459,"ms":153.953202,"new":488,"nll":0.32778153502432994,"setting":"redo 0"}
+{"exact":false,"id":"r3","kept":9,"kv":"k8v4","mode":"full","moved":427,"ms":288.964916,"new":488,"nll":0.7372577871245376,"setting":"redo 32"}
+{"exact":false,"id":"r3","kept":9,"kv":"k8v4","mode":"full","moved":331,"ms":592.822858,"new":488,"nll":0.8620559143431205,"setting":"redo 128"}
+{"exact":true,"id":"r4","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1762.383392,"new":481,"nll":0.09963568537107181,"setting":"cold"}
+{"exact":true,"id":"r4","kept":9,"kv":"k8v4","mode":"full","moved":452,"ms":148.42014700000001,"new":481,"nll":0.20761468060414934,"setting":"redo 0"}
+{"exact":false,"id":"r4","kept":9,"kv":"k8v4","mode":"full","moved":420,"ms":288.704661,"new":481,"nll":0.6641657384107738,"setting":"redo 32"}
+{"exact":true,"id":"r4","kept":9,"kv":"k8v4","mode":"full","moved":324,"ms":599.736315,"new":481,"nll":0.10496765612308233,"setting":"redo 128"}
+{"exact":true,"id":"r5","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1756.822158,"new":482,"nll":0.18714194425688307,"setting":"cold"}
+{"exact":true,"id":"r5","kept":9,"kv":"k8v4","mode":"full","moved":452,"ms":161.997797,"new":482,"nll":0.06852152516734547,"setting":"redo 0"}
+{"exact":true,"id":"r5","kept":9,"kv":"k8v4","mode":"full","moved":420,"ms":306.035418,"new":482,"nll":0.18963546837103903,"setting":"redo 32"}
+{"exact":true,"id":"r5","kept":9,"kv":"k8v4","mode":"full","moved":324,"ms":616.6968390000001,"new":482,"nll":0.18506220253467776,"setting":"redo 128"}
+{"exact":true,"id":"r6","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1769.448219,"new":483,"nll":0.4929219057954544,"setting":"cold"}
+{"exact":false,"id":"r6","kept":9,"kv":"k8v4","mode":"full","moved":454,"ms":157.655692,"new":483,"nll":1.2793250733716774,"setting":"redo 0"}
+{"exact":false,"id":"r6","kept":9,"kv":"k8v4","mode":"full","moved":422,"ms":291.829467,"new":483,"nll":2.0113393919441305,"setting":"redo 32"}
+{"exact":false,"id":"r6","kept":9,"kv":"k8v4","mode":"full","moved":326,"ms":582.874765,"new":483,"nll":2.2376230601068006,"setting":"redo 128"}
+{"exact":true,"id":"r7","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1874.3028120000001,"new":480,"nll":0.9619803466537479,"setting":"cold"}
+{"exact":true,"id":"r7","kept":9,"kv":"k8v4","mode":"full","moved":451,"ms":156.74504100000001,"new":480,"nll":0.8380922384352593,"setting":"redo 0"}
+{"exact":false,"id":"r7","kept":9,"kv":"k8v4","mode":"full","moved":419,"ms":288.19800299999997,"new":480,"nll":2.207388129992914,"setting":"redo 32"}
+{"exact":true,"id":"r7","kept":9,"kv":"k8v4","mode":"full","moved":323,"ms":602.164133,"new":480,"nll":1.4758559928756791,"setting":"redo 128"}
+{"exact":true,"id":"r8","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1644.4602029999999,"new":480,"nll":0.374658723603393,"setting":"cold"}
+{"exact":true,"id":"r8","kept":9,"kv":"k8v4","mode":"full","moved":451,"ms":146.777285,"new":480,"nll":0.13015119008118736,"setting":"redo 0"}
+{"exact":true,"id":"r8","kept":9,"kv":"k8v4","mode":"full","moved":419,"ms":289.173993,"new":480,"nll":0.17369250071802622,"setting":"redo 32"}
+{"exact":false,"id":"r8","kept":9,"kv":"k8v4","mode":"full","moved":323,"ms":611.434543,"new":480,"nll":0.5098200983192156,"setting":"redo 128"}
+{"exact":true,"id":"r9","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1697.2089740000001,"new":490,"nll":0.08495169573785522,"setting":"cold"}
+{"exact":true,"id":"r9","kept":9,"kv":"k8v4","mode":"full","moved":460,"ms":147.433396,"new":490,"nll":0.32312855717980243,"setting":"redo 0"}
+{"exact":true,"id":"r9","kept":9,"kv":"k8v4","mode":"full","moved":428,"ms":290.138977,"new":490,"nll":0.3982386420395634,"setting":"redo 32"}
+{"exact":true,"id":"r9","kept":9,"kv":"k8v4","mode":"full","moved":332,"ms":591.068581,"new":490,"nll":0.19190028822194913,"setting":"redo 128"}
+{"exact":true,"id":"r10","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1752.921507,"new":481,"nll":0.30591872244403506,"setting":"cold"}
+{"exact":true,"id":"r10","kept":9,"kv":"k8v4","mode":"full","moved":452,"ms":153.51167800000002,"new":481,"nll":0.22939742805898825,"setting":"redo 0"}
+{"exact":true,"id":"r10","kept":9,"kv":"k8v4","mode":"full","moved":420,"ms":291.473816,"new":481,"nll":0.4757195149706527,"setting":"redo 32"}
+{"exact":true,"id":"r10","kept":9,"kv":"k8v4","mode":"full","moved":324,"ms":555.8007590000001,"new":481,"nll":0.5693528594037028,"setting":"redo 128"}
+{"exact":false,"id":"r11","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1669.897223,"new":485,"nll":1.1513148625089689,"setting":"cold"}
+{"exact":true,"id":"r11","kept":9,"kv":"k8v4","mode":"full","moved":456,"ms":155.485013,"new":485,"nll":0.983911608274844,"setting":"redo 0"}
+{"exact":false,"id":"r11","kept":9,"kv":"k8v4","mode":"full","moved":424,"ms":293.024319,"new":485,"nll":2.204256280745822,"setting":"redo 32"}
+{"exact":false,"id":"r11","kept":9,"kv":"k8v4","mode":"full","moved":328,"ms":774.614619,"new":485,"nll":1.8043110793788006,"setting":"redo 128"}
+{"exact":true,"id":"r12","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1708.2809009999999,"new":492,"nll":0.06328176836445783,"setting":"cold"}
+{"exact":true,"id":"r12","kept":9,"kv":"k8v4","mode":"full","moved":463,"ms":172.658979,"new":492,"nll":0.10716584348341333,"setting":"redo 0"}
+{"exact":true,"id":"r12","kept":9,"kv":"k8v4","mode":"full","moved":431,"ms":462.23148,"new":492,"nll":0.06537694126753614,"setting":"redo 32"}
+{"exact":true,"id":"r12","kept":9,"kv":"k8v4","mode":"full","moved":335,"ms":1160.408095,"new":492,"nll":0.06104837883995164,"setting":"redo 128"}
+{"exact":true,"id":"r13","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":2936.553098,"new":490,"nll":0.22794397932563315,"setting":"cold"}
+{"exact":true,"id":"r13","kept":9,"kv":"k8v4","mode":"full","moved":460,"ms":470.526585,"new":490,"nll":0.07532820814759386,"setting":"redo 0"}
+{"exact":false,"id":"r13","kept":9,"kv":"k8v4","mode":"full","moved":428,"ms":794.5751479999999,"new":490,"nll":1.1996227368962582,"setting":"redo 32"}
+{"exact":true,"id":"r13","kept":9,"kv":"k8v4","mode":"full","moved":332,"ms":1390.726312,"new":490,"nll":0.5207778339198521,"setting":"redo 128"}
+{"exact":true,"id":"r14","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":3049.727517,"new":484,"nll":0.4502213602854015,"setting":"cold"}
+{"exact":true,"id":"r14","kept":9,"kv":"k8v4","mode":"full","moved":455,"ms":240.269531,"new":484,"nll":0.17841324602652756,"setting":"redo 0"}
+{"exact":true,"id":"r14","kept":9,"kv":"k8v4","mode":"full","moved":423,"ms":338.908553,"new":484,"nll":0.48547192185725635,"setting":"redo 32"}
+{"exact":true,"id":"r14","kept":9,"kv":"k8v4","mode":"full","moved":327,"ms":553.455137,"new":484,"nll":0.4943649357450295,"setting":"redo 128"}
+{"exact":true,"id":"r15","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1748.650928,"new":487,"nll":0.3597230924121053,"setting":"cold"}
+{"exact":true,"id":"r15","kept":9,"kv":"k8v4","mode":"full","moved":458,"ms":145.55468299999998,"new":487,"nll":0.47520036818852684,"setting":"redo 0"}
+{"exact":false,"id":"r15","kept":9,"kv":"k8v4","mode":"full","moved":426,"ms":288.237099,"new":487,"nll":0.7427057977674099,"setting":"redo 32"}
+{"exact":true,"id":"r15","kept":9,"kv":"k8v4","mode":"full","moved":330,"ms":590.767834,"new":487,"nll":0.5607176329189475,"setting":"redo 128"}
+{"exact":true,"id":"r16","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1763.6879219999998,"new":491,"nll":0.06695858930611444,"setting":"cold"}
+{"exact":true,"id":"r16","kept":9,"kv":"k8v4","mode":"full","moved":462,"ms":151.87488199999999,"new":491,"nll":0.046411522215309926,"setting":"redo 0"}
+{"exact":true,"id":"r16","kept":9,"kv":"k8v4","mode":"full","moved":430,"ms":292.23267200000004,"new":491,"nll":0.06717548502300591,"setting":"redo 32"}
+{"exact":true,"id":"r16","kept":9,"kv":"k8v4","mode":"full","moved":334,"ms":593.05855,"new":491,"nll":0.06984489020795336,"setting":"redo 128"}
+{"exact":false,"id":"r17","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1669.056419,"new":486,"nll":0.6027347794310005,"setting":"cold"}
+{"exact":true,"id":"r17","kept":9,"kv":"k8v4","mode":"full","moved":456,"ms":141.918733,"new":486,"nll":0.07744310314803271,"setting":"redo 0"}
+{"exact":true,"id":"r17","kept":9,"kv":"k8v4","mode":"full","moved":424,"ms":277.036441,"new":486,"nll":0.25800428366085654,"setting":"redo 32"}
+{"exact":true,"id":"r17","kept":9,"kv":"k8v4","mode":"full","moved":328,"ms":563.801811,"new":486,"nll":0.2532850139422921,"setting":"redo 128"}
+{"exact":true,"id":"r18","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1866.904259,"new":488,"nll":0.2861340274572827,"setting":"cold"}
+{"exact":true,"id":"r18","kept":9,"kv":"k8v4","mode":"full","moved":459,"ms":157.064432,"new":488,"nll":0.25334783931253846,"setting":"redo 0"}
+{"exact":true,"id":"r18","kept":9,"kv":"k8v4","mode":"full","moved":427,"ms":295.87311300000005,"new":488,"nll":0.3826657019865994,"setting":"redo 32"}
+{"exact":true,"id":"r18","kept":9,"kv":"k8v4","mode":"full","moved":331,"ms":594.691691,"new":488,"nll":0.28625154245048656,"setting":"redo 128"}
+{"exact":true,"id":"r19","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1740.323179,"new":483,"nll":0.19561318926522853,"setting":"cold"}
+{"exact":true,"id":"r19","kept":9,"kv":"k8v4","mode":"full","moved":454,"ms":152.536765,"new":483,"nll":0.281270687234629,"setting":"redo 0"}
+{"exact":false,"id":"r19","kept":9,"kv":"k8v4","mode":"full","moved":422,"ms":290.635612,"new":483,"nll":2.0549706975298814,"setting":"redo 32"}
+{"exact":true,"id":"r19","kept":9,"kv":"k8v4","mode":"full","moved":326,"ms":567.439617,"new":483,"nll":0.25886385042577675,"setting":"redo 128"}
+{"exact":true,"id":"r20","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1769.167037,"new":488,"nll":0.04508384921103608,"setting":"cold"}
+{"exact":true,"id":"r20","kept":9,"kv":"k8v4","mode":"full","moved":459,"ms":149.96980100000002,"new":488,"nll":0.10027960639060192,"setting":"redo 0"}
+{"exact":true,"id":"r20","kept":9,"kv":"k8v4","mode":"full","moved":427,"ms":284.76554999999996,"new":488,"nll":0.0853267699338451,"setting":"redo 32"}
+{"exact":true,"id":"r20","kept":9,"kv":"k8v4","mode":"full","moved":331,"ms":597.6805499999999,"new":488,"nll":0.557905606124512,"setting":"redo 128"}
+{"exact":true,"id":"r21","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1789.295476,"new":491,"nll":0.178500136033772,"setting":"cold"}
+{"exact":true,"id":"r21","kept":9,"kv":"k8v4","mode":"full","moved":462,"ms":161.14662299999998,"new":491,"nll":0.0878067493905565,"setting":"redo 0"}
+{"exact":true,"id":"r21","kept":9,"kv":"k8v4","mode":"full","moved":430,"ms":292.524373,"new":491,"nll":0.22212115551579378,"setting":"redo 32"}
+{"exact":true,"id":"r21","kept":9,"kv":"k8v4","mode":"full","moved":334,"ms":574.0556839999999,"new":491,"nll":0.20666109285338083,"setting":"redo 128"}
+{"exact":true,"id":"r22","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1741.187353,"new":488,"nll":0.060082298682486934,"setting":"cold"}
+{"exact":true,"id":"r22","kept":9,"kv":"k8v4","mode":"full","moved":459,"ms":161.226646,"new":488,"nll":0.1336122695046242,"setting":"redo 0"}
+{"exact":true,"id":"r22","kept":9,"kv":"k8v4","mode":"full","moved":427,"ms":284.19989400000003,"new":488,"nll":0.13154128824013678,"setting":"redo 32"}
+{"exact":true,"id":"r22","kept":9,"kv":"k8v4","mode":"full","moved":331,"ms":558.607047,"new":488,"nll":0.08907036864862193,"setting":"redo 128"}
+{"exact":true,"id":"r23","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1676.637997,"new":495,"nll":0.057805784789936636,"setting":"cold"}
+{"exact":true,"id":"r23","kept":9,"kv":"k8v4","mode":"full","moved":466,"ms":162.685457,"new":495,"nll":0.04459511771489172,"setting":"redo 0"}
+{"exact":true,"id":"r23","kept":9,"kv":"k8v4","mode":"full","moved":434,"ms":279.842498,"new":495,"nll":0.06594023961207317,"setting":"redo 32"}
+{"exact":true,"id":"r23","kept":9,"kv":"k8v4","mode":"full","moved":338,"ms":589.78997,"new":495,"nll":0.07549400258071585,"setting":"redo 128"}
+{"exact":true,"id":"r24","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1677.277027,"new":489,"nll":0.22829911877600936,"setting":"cold"}
+{"exact":false,"id":"r24","kept":9,"kv":"k8v4","mode":"full","moved":460,"ms":155.963088,"new":489,"nll":2.4173552110988807,"setting":"redo 0"}
+{"exact":false,"id":"r24","kept":9,"kv":"k8v4","mode":"full","moved":428,"ms":294.375712,"new":489,"nll":2.6060281766765447,"setting":"redo 32"}
+{"exact":false,"id":"r24","kept":9,"kv":"k8v4","mode":"full","moved":332,"ms":593.017303,"new":489,"nll":3.506522264077702,"setting":"redo 128"}
+{"exact":true,"id":"r25","kept":10,"kv":"k8v4","mode":"full","moved":0,"ms":1692.7417469999998,"new":488,"nll":0.15794980608603598,"setting":"cold"}
+{"exact":true,"id":"r25","kept":10,"kv":"k8v4","mode":"full","moved":458,"ms":154.33262100000002,"new":488,"nll":0.17131797360267875,"setting":"redo 0"}
+{"exact":true,"id":"r25","kept":10,"kv":"k8v4","mode":"full","moved":426,"ms":288.378689,"new":488,"nll":0.3661784362670755,"setting":"redo 32"}
+{"exact":false,"id":"r25","kept":10,"kv":"k8v4","mode":"full","moved":330,"ms":576.493204,"new":488,"nll":0.5906095306647804,"setting":"redo 128"}
+{"exact":true,"id":"r26","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1830.264743,"new":489,"nll":0.06510388856054738,"setting":"cold"}
+{"exact":true,"id":"r26","kept":9,"kv":"k8v4","mode":"full","moved":460,"ms":154.631347,"new":489,"nll":0.07466395712593064,"setting":"redo 0"}
+{"exact":true,"id":"r26","kept":9,"kv":"k8v4","mode":"full","moved":428,"ms":312.70556999999997,"new":489,"nll":0.0949576127078422,"setting":"redo 32"}
+{"exact":true,"id":"r26","kept":9,"kv":"k8v4","mode":"full","moved":332,"ms":559.3205770000001,"new":489,"nll":0.08935605203489592,"setting":"redo 128"}
+{"exact":true,"id":"r27","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1701.890571,"new":487,"nll":0.3439993336888879,"setting":"cold"}
+{"exact":true,"id":"r27","kept":9,"kv":"k8v4","mode":"full","moved":458,"ms":161.544972,"new":487,"nll":0.3293518294750286,"setting":"redo 0"}
+{"exact":true,"id":"r27","kept":9,"kv":"k8v4","mode":"full","moved":426,"ms":292.30228200000005,"new":487,"nll":0.9367996859435554,"setting":"redo 32"}
+{"exact":false,"id":"r27","kept":9,"kv":"k8v4","mode":"full","moved":330,"ms":536.073754,"new":487,"nll":1.3643531262922974,"setting":"redo 128"}
+{"exact":true,"id":"r28","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1667.00622,"new":488,"nll":0.5375125965648658,"setting":"cold"}
+{"exact":false,"id":"r28","kept":9,"kv":"k8v4","mode":"full","moved":459,"ms":151.458454,"new":488,"nll":1.0270273446645952,"setting":"redo 0"}
+{"exact":false,"id":"r28","kept":9,"kv":"k8v4","mode":"full","moved":427,"ms":286.851045,"new":488,"nll":1.3486702994971067,"setting":"redo 32"}
+{"exact":false,"id":"r28","kept":9,"kv":"k8v4","mode":"full","moved":331,"ms":598.6820859999999,"new":488,"nll":1.0188666785389908,"setting":"redo 128"}
+{"exact":false,"id":"r29","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1668.422855,"new":485,"nll":2.6136652111127665,"setting":"cold"}
+{"exact":false,"id":"r29","kept":9,"kv":"k8v4","mode":"full","moved":456,"ms":143.203156,"new":485,"nll":1.2482041970722155,"setting":"redo 0"}
+{"exact":false,"id":"r29","kept":9,"kv":"k8v4","mode":"full","moved":424,"ms":275.052715,"new":485,"nll":2.213410543660081,"setting":"redo 32"}
+{"exact":false,"id":"r29","kept":9,"kv":"k8v4","mode":"full","moved":328,"ms":582.831331,"new":485,"nll":2.5498923319969253,"setting":"redo 128"}
+{"exact":false,"id":"r30","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1712.994131,"new":492,"nll":0.5675477596573105,"setting":"cold"}
+{"exact":false,"id":"r30","kept":9,"kv":"k8v4","mode":"full","moved":462,"ms":157.88611699999998,"new":492,"nll":0.7842365381773454,"setting":"redo 0"}
+{"exact":false,"id":"r30","kept":9,"kv":"k8v4","mode":"full","moved":430,"ms":294.89975499999997,"new":492,"nll":0.6909228238943895,"setting":"redo 32"}
+{"exact":false,"id":"r30","kept":9,"kv":"k8v4","mode":"full","moved":334,"ms":560.029565,"new":492,"nll":0.5414275416228828,"setting":"redo 128"}
+{"exact":true,"id":"r31","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1737.1929440000001,"new":490,"nll":0.10714278933851833,"setting":"cold"}
+{"exact":true,"id":"r31","kept":9,"kv":"k8v4","mode":"full","moved":461,"ms":149.97735,"new":490,"nll":0.31080346864377667,"setting":"redo 0"}
+{"exact":true,"id":"r31","kept":9,"kv":"k8v4","mode":"full","moved":429,"ms":299.38536300000004,"new":490,"nll":0.3290647178146466,"setting":"redo 32"}
+{"exact":true,"id":"r31","kept":9,"kv":"k8v4","mode":"full","moved":333,"ms":601.150736,"new":490,"nll":0.2873053679111572,"setting":"redo 128"}
+{"exact":true,"id":"r32","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1785.183562,"new":488,"nll":0.20511506036183644,"setting":"cold"}
+{"exact":true,"id":"r32","kept":9,"kv":"k8v4","mode":"full","moved":458,"ms":144.77415599999998,"new":488,"nll":0.3958275661937447,"setting":"redo 0"}
+{"exact":true,"id":"r32","kept":9,"kv":"k8v4","mode":"full","moved":426,"ms":295.76252400000004,"new":488,"nll":0.2146814414228021,"setting":"redo 32"}
+{"exact":true,"id":"r32","kept":9,"kv":"k8v4","mode":"full","moved":330,"ms":571.550517,"new":488,"nll":0.29456224688658345,"setting":"redo 128"}
+{"exact":false,"id":"r33","kept":10,"kv":"k8v4","mode":"full","moved":0,"ms":1833.301768,"new":484,"nll":1.0455434531004328,"setting":"cold"}
+{"exact":false,"id":"r33","kept":10,"kv":"k8v4","mode":"full","moved":454,"ms":148.488944,"new":484,"nll":2.3184946054042257,"setting":"redo 0"}
+{"exact":false,"id":"r33","kept":10,"kv":"k8v4","mode":"full","moved":422,"ms":284.88971499999997,"new":484,"nll":3.003930224045312,"setting":"redo 32"}
+{"exact":false,"id":"r33","kept":10,"kv":"k8v4","mode":"full","moved":326,"ms":597.304492,"new":484,"nll":2.5866125708024494,"setting":"redo 128"}
+{"exact":true,"id":"r34","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1736.0489289999998,"new":485,"nll":0.09466705442601166,"setting":"cold"}
+{"exact":true,"id":"r34","kept":9,"kv":"k8v4","mode":"full","moved":456,"ms":158.405867,"new":485,"nll":0.10472776418726348,"setting":"redo 0"}
+{"exact":true,"id":"r34","kept":9,"kv":"k8v4","mode":"full","moved":424,"ms":292.12784400000004,"new":485,"nll":0.11722147269911748,"setting":"redo 32"}
+{"exact":true,"id":"r34","kept":9,"kv":"k8v4","mode":"full","moved":328,"ms":612.5211360000001,"new":485,"nll":0.12191223776651622,"setting":"redo 128"}
+{"exact":true,"id":"r35","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1870.078852,"new":491,"nll":0.11151410572661773,"setting":"cold"}
+{"exact":true,"id":"r35","kept":9,"kv":"k8v4","mode":"full","moved":462,"ms":152.983356,"new":491,"nll":0.09620080392050344,"setting":"redo 0"}
+{"exact":true,"id":"r35","kept":9,"kv":"k8v4","mode":"full","moved":430,"ms":297.558415,"new":491,"nll":0.09307033560996503,"setting":"redo 32"}
+{"exact":true,"id":"r35","kept":9,"kv":"k8v4","mode":"full","moved":334,"ms":573.866204,"new":491,"nll":0.09170773189411512,"setting":"redo 128"}
+{"exact":true,"id":"r36","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":2560.8726690000003,"new":486,"nll":0.11257771312015497,"setting":"cold"}
+{"exact":true,"id":"r36","kept":9,"kv":"k8v4","mode":"full","moved":457,"ms":408.560401,"new":486,"nll":0.18404351987911982,"setting":"redo 0"}
+{"exact":true,"id":"r36","kept":9,"kv":"k8v4","mode":"full","moved":425,"ms":825.005316,"new":486,"nll":0.3098904017721858,"setting":"redo 32"}
+{"exact":true,"id":"r36","kept":9,"kv":"k8v4","mode":"full","moved":329,"ms":1198.643603,"new":486,"nll":0.34618357251629783,"setting":"redo 128"}
+{"exact":true,"id":"r37","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":3337.502499,"new":489,"nll":0.3795618972450556,"setting":"cold"}
+{"exact":true,"id":"r37","kept":9,"kv":"k8v4","mode":"full","moved":459,"ms":253.861238,"new":489,"nll":0.40834705980049885,"setting":"redo 0"}
+{"exact":false,"id":"r37","kept":9,"kv":"k8v4","mode":"full","moved":427,"ms":642.091679,"new":489,"nll":0.9759514120061917,"setting":"redo 32"}
+{"exact":true,"id":"r37","kept":9,"kv":"k8v4","mode":"full","moved":331,"ms":1219.2029360000001,"new":489,"nll":0.27947249401979196,"setting":"redo 128"}
+{"exact":false,"id":"r38","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":3291.382439,"new":490,"nll":1.6224252148203888,"setting":"cold"}
+{"exact":false,"id":"r38","kept":9,"kv":"k8v4","mode":"full","moved":461,"ms":451.61584100000005,"new":490,"nll":2.019180134363879,"setting":"redo 0"}
+{"exact":true,"id":"r38","kept":9,"kv":"k8v4","mode":"full","moved":429,"ms":928.5493339999999,"new":490,"nll":0.7536363333562317,"setting":"redo 32"}
+{"exact":true,"id":"r38","kept":9,"kv":"k8v4","mode":"full","moved":333,"ms":1278.906901,"new":490,"nll":0.4442523512691642,"setting":"redo 128"}
+{"exact":false,"id":"r39","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":2862.89019,"new":484,"nll":0.8700308601802935,"setting":"cold"}
+{"exact":false,"id":"r39","kept":9,"kv":"k8v4","mode":"full","moved":455,"ms":449.105386,"new":484,"nll":0.8502207062700218,"setting":"redo 0"}
+{"exact":false,"id":"r39","kept":9,"kv":"k8v4","mode":"full","moved":423,"ms":809.5047880000001,"new":484,"nll":2.0039663621631565,"setting":"redo 32"}
+{"exact":true,"id":"r39","kept":9,"kv":"k8v4","mode":"full","moved":327,"ms":1410.9272879999999,"new":484,"nll":0.23045908826925396,"setting":"redo 128"}
+{"exact":true,"id":"r40","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":3175.726014,"new":493,"nll":0.4944079452511624,"setting":"cold"}
+{"exact":true,"id":"r40","kept":9,"kv":"k8v4","mode":"full","moved":464,"ms":537.7060799999999,"new":493,"nll":0.09763287391983487,"setting":"redo 0"}
+{"exact":true,"id":"r40","kept":9,"kv":"k8v4","mode":"full","moved":432,"ms":852.9428409999999,"new":493,"nll":0.4753343406477483,"setting":"redo 32"}
+{"exact":true,"id":"r40","kept":9,"kv":"k8v4","mode":"full","moved":336,"ms":1472.283597,"new":493,"nll":0.5375895859203986,"setting":"redo 128"}
+{"exact":true,"id":"r41","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":3286.652857,"new":496,"nll":0.1794507832501275,"setting":"cold"}
+{"exact":true,"id":"r41","kept":9,"kv":"k8v4","mode":"full","moved":466,"ms":492.309042,"new":496,"nll":0.14648207441756536,"setting":"redo 0"}
+{"exact":true,"id":"r41","kept":9,"kv":"k8v4","mode":"full","moved":434,"ms":895.172494,"new":496,"nll":0.674896763350452,"setting":"redo 32"}
+{"exact":true,"id":"r41","kept":9,"kv":"k8v4","mode":"full","moved":338,"ms":1527.005503,"new":496,"nll":0.7949368047904951,"setting":"redo 128"}
+{"exact":true,"id":"r42","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":4093.318469,"new":486,"nll":0.29839061969269365,"setting":"cold"}
+{"exact":true,"id":"r42","kept":9,"kv":"k8v4","mode":"full","moved":457,"ms":540.9030809999999,"new":486,"nll":0.32190916836992217,"setting":"redo 0"}
+{"exact":false,"id":"r42","kept":9,"kv":"k8v4","mode":"full","moved":425,"ms":973.111079,"new":486,"nll":1.267454879784368,"setting":"redo 32"}
+{"exact":false,"id":"r42","kept":9,"kv":"k8v4","mode":"full","moved":329,"ms":1586.623847,"new":486,"nll":1.4512614406975957,"setting":"redo 128"}
+{"exact":true,"id":"r43","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":2316.8966800000003,"new":481,"nll":0.2677995691432867,"setting":"cold"}
+{"exact":true,"id":"r43","kept":9,"kv":"k8v4","mode":"full","moved":452,"ms":168.533341,"new":481,"nll":0.38174779311121715,"setting":"redo 0"}
+{"exact":true,"id":"r43","kept":9,"kv":"k8v4","mode":"full","moved":420,"ms":313.634281,"new":481,"nll":0.6425369543720816,"setting":"redo 32"}
+{"exact":true,"id":"r43","kept":9,"kv":"k8v4","mode":"full","moved":324,"ms":659.7873400000001,"new":481,"nll":0.5437987265941411,"setting":"redo 128"}
+{"exact":false,"id":"r44","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1759.982663,"new":485,"nll":1.2183281111522277,"setting":"cold"}
+{"exact":false,"id":"r44","kept":9,"kv":"k8v4","mode":"full","moved":456,"ms":153.522053,"new":485,"nll":1.4301560770219766,"setting":"redo 0"}
+{"exact":false,"id":"r44","kept":9,"kv":"k8v4","mode":"full","moved":424,"ms":290.74656799999997,"new":485,"nll":1.8384778581899786,"setting":"redo 32"}
+{"exact":false,"id":"r44","kept":9,"kv":"k8v4","mode":"full","moved":328,"ms":562.919545,"new":485,"nll":2.164094335696697,"setting":"redo 128"}
+{"exact":true,"id":"r45","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1736.0338,"new":490,"nll":0.0904409536526642,"setting":"cold"}
+{"exact":true,"id":"r45","kept":9,"kv":"k8v4","mode":"full","moved":461,"ms":149.872299,"new":490,"nll":0.0787041403522654,"setting":"redo 0"}
+{"exact":true,"id":"r45","kept":9,"kv":"k8v4","mode":"full","moved":429,"ms":298.811293,"new":490,"nll":0.10241660818954383,"setting":"redo 32"}
+{"exact":true,"id":"r45","kept":9,"kv":"k8v4","mode":"full","moved":333,"ms":602.834777,"new":490,"nll":0.08344886938490889,"setting":"redo 128"}
+{"exact":true,"id":"r46","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1826.449922,"new":488,"nll":0.08551208575847152,"setting":"cold"}
+{"exact":true,"id":"r46","kept":9,"kv":"k8v4","mode":"full","moved":459,"ms":155.96391,"new":488,"nll":0.07882244352744557,"setting":"redo 0"}
+{"exact":true,"id":"r46","kept":9,"kv":"k8v4","mode":"full","moved":427,"ms":276.59501,"new":488,"nll":0.1047832477727747,"setting":"redo 32"}
+{"exact":true,"id":"r46","kept":9,"kv":"k8v4","mode":"full","moved":331,"ms":622.5487410000001,"new":488,"nll":0.08461058273260957,"setting":"redo 128"}
+{"exact":true,"id":"r47","kept":9,"kv":"k8v4","mode":"full","moved":0,"ms":1857.646724,"new":486,"nll":0.5715545759644588,"setting":"cold"}
+{"exact":true,"id":"r47","kept":9,"kv":"k8v4","mode":"full","moved":457,"ms":150.97639800000002,"new":486,"nll":0.1712033847017234,"setting":"redo 0"}
+{"exact":true,"id":"r47","kept":9,"kv":"k8v4","mode":"full","moved":425,"ms":313.392377,"new":486,"nll":0.6866958861913676,"setting":"redo 32"}
+{"exact":true,"id":"r47","kept":9,"kv":"k8v4","mode":"full","moved":329,"ms":1050.168867,"new":486,"nll":0.5735055751591821,"setting":"redo 128"}

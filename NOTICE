@@ -78,6 +78,10 @@ This project includes or builds on third-party work:
      ranking refinements by gate^2 x score, serving any expert from refinement planes already in
      RAM, and starting each expert as soon as its own planes arrive. Implemented from the paper
      (no code was released); see docs/DESIGN.md.
+   - ESPA (arXiv 2612.29160): trimming a full conversation rarely and in large steps, reading the
+     next step's experts while a prefill step computes, and dropping the router's lowest choices
+     in decode. Implemented from the paper (its engine's source is not published); see
+     docs/DESIGN.md.
    - Pre-gated MoE and related work: predicting the next layer's experts from the current
      hidden state (Tidal's lookahead).
    - `tidal serve` (crates/tidal-cli/src/server.rs): the request and reply formats of llama.cpp's
