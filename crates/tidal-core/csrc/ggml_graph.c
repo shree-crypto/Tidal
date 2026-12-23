@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 enum { TT_KINDS = 12 };
 // per-layer weight kinds; the "layer" index n_layer holds the globals
@@ -114,7 +113,6 @@ static struct ggml_tensor * W(tt_ctx * c, int64_t l, int k) { return c->w[l * TT
 int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const uint16_t * mask,
             int32_t n_kv, int64_t kv_off, int32_t logits_rows, float * logits, int32_t * sel,
             float * wts, char * err, size_t errlen) {
-    struct timespec T0, T1, T2, T3; clock_gettime(CLOCK_MONOTONIC, &T0);
     const tt_cfg * f = &c->cfg;
     const int64_t H = f->hidden, hd = f->head_dim, nh = f->heads, nkh = f->kv_heads, E = f->experts,
                   K = f->top_k, kvd = nkh * hd, qd = nh * hd;
@@ -239,7 +237,6 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         }
         c->checked = 1;
     }
-    clock_gettime(CLOCK_MONOTONIC, &T1);
     if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { tt_err(err, errlen, "GPU memory for activations is too small"); rc = -2; goto done; }
     {
         // Copies from ordinary memory make ggml's Vulkan backend wait on each one (it stages
@@ -266,7 +263,6 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         ggml_backend_tensor_set_async(c->backend, trow, b + o_row, 0, ggml_nbytes(trow));
         ggml_backend_tensor_set_async(c->backend, tpos, b + o_pos, 0, ggml_nbytes(tpos));
         ggml_backend_tensor_set_async(c->backend, tmask, b + o_mask, 0, ggml_nbytes(tmask));
-        clock_gettime(CLOCK_MONOTONIC, &T2);
         if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) {
             ggml_backend_synchronize(c->backend);
             free(heap); tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done;
@@ -276,11 +272,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             ggml_backend_tensor_get_async(c->backend, ow[l], b + o_w + (size_t)l * n * K * sizeof(float), 0, ggml_nbytes(ow[l]));
         }
         if (out) ggml_backend_tensor_get_async(c->backend, out, b + o_lg, 0, ggml_nbytes(out));
-        clock_gettime(CLOCK_MONOTONIC, &T3);
         ggml_backend_synchronize(c->backend); // the one wait
-        { struct timespec T4; clock_gettime(CLOCK_MONOTONIC, &T4);
-          #define MS(a,b) ((b.tv_sec-a.tv_sec)*1e3+(b.tv_nsec-a.tv_nsec)/1e6)
-          if (getenv("TT_PROF")) fprintf(stderr, "TTPROF n=%d build %.3f alloc+copy %.3f submit %.3f wait %.3f ms\n", n, MS(T0,T1), MS(T1,T2), MS(T2,T3), MS(T3,T4)); }
         if (sel) memcpy(sel, b + o_sel, o_w - o_sel);
         if (wts) memcpy(wts, b + o_w, o_lg - o_w);
         if (out) memcpy(logits, b + o_lg, ggml_nbytes(out));
