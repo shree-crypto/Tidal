@@ -294,7 +294,7 @@ refinements use). Refinements keep their own cache, budget and direct reads.
 
 What changes for the user: a base plane that is not there is waited for, so late reads cost time
 and not only precision, and `--budget-mb` does not cover them. The logits are the same as with the
-base in RAM. Results: [bigger than RAM](RESULTS.md#bigger-than-ram-qwen3-30b-and-80b-december-23).
+base in RAM. Results: [bigger than RAM](RESULTS.md#qwen3-30b-a3b-with-the-base-on-the-ssd).
 
 ## Memory lending (`sched.rs`)
 

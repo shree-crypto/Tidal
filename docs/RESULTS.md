@@ -1218,7 +1218,6 @@ Build: main f29117a, same pack as the second build ([runs-after-43/](results/tas
   hardware. The GPU backend has run only on a software Vulkan driver (speed unknown on real
   GPUs). The NPU backend (HARDWARE.md) has only run emulated.
 - Real laptop NVMe and Windows, including the power- and heat-aware budget's real readings.
-- A model bigger than RAM in absolute terms (for example Qwen3-30B-A3B).
 - Energy per token, and the task benchmark on the laptop.
 - magnitude itself as a baseline (it does not run OLMoE or Qwen3-MoE), and StrataFlux or RapidMoE.
 
@@ -1266,6 +1265,8 @@ copy is paged from the SSD too). llama.cpp: `llama-server`, Q4_K_M, 4 threads. E
 | llama.cpp Q4_K_M `--no-repack` | 3.3 (3.0-3.5) | 8.0 (7.0-9.4) | 134 | 3.77 |
 | llama.cpp Q4_K_M, 8 threads | 2.2 (1 run) | 8.2 | 122 | |
 | llama.cpp Q4_K_M, default (repacking on) | exited | | | |
+| llama.cpp Q4_K_M `--no-repack`, 12 GB limit | 3.0 (2 requests) | 6.3 | 211 | |
+| llama.cpp Q4_K_M `--no-repack`, 8 GB limit | 2.6 (2 requests) | 5.8 | 321 | |
 | Tidal exact 4-bit | 5.9 (5.3-6.9) | 14.3 (12.5-16.1) | 111 | 3.87 |
 | Tidal 4-bit within SSD budget, 1 GB cache | 8.1 (7.1-8.7) | 15.1 (13.8-16.5) | 26 | 4.14 |
 | Tidal 2-bit only | 10.0 (8.1-11.3) | 28.8 (24.7-38.7) | 9 | 5.44 |
@@ -1273,9 +1274,63 @@ copy is paged from the SSD too). llama.cpp: `llama-server`, Q4_K_M, 4 threads. E
 | Tidal exact 4-bit, 8 GB limit | 4.8 (2 runs) | 11.4 | 150 | |
 | Tidal budget, 8 GB limit | 6.7 (2 runs) | 11.5 | 70 | |
 
-Not measured: llama.cpp's Q2_K file, llama.cpp under the 8 and 12 GB limits, a laptop. A current
+Not measured: llama.cpp's Q2_K file, a laptop. A current
 download cannot run this model until the GGUF support is merged.
 
 Bienenelfe-Mini (11.9B mixture) at 5 GB, and in RAM: raw `bienenelfe-lowmem.jsonl` and
 `bienenelfe.jsonl` in the same folder. At 5 GB Tidal wrote 19.7 to 25.0 tok/s against 2.7 to 8.2
 for llama.cpp's Q4_K_M, with perplexity 15.54 against 12.84 (Tidal mixed 2- and 4-bit experts).
+
+### Qwen3-30B-A3B with the base on the SSD
+
+December 23, the `--base ssd` build (commit 95eda12), Tidal packs from the original weights
+(`tidal pack --dense q4k`, 17.4 GB), llama.cpp b13604 built natively, unsloth's Q4_K_M (18.6 GB) and
+Q2_K (11.3 GB). Same 16.9 GB machine and disk as above, 4 threads. Engines took turns, 3 rounds (2
+without a limit), page cache dropped before each start, 128-token prompts, 64 tokens written.
+Medians of the warm requests (lowest-highest); the limit counts the page cache of the model file.
+Made with [tools/bench/capped.py](../tools/bench/capped.py); raw:
+[qwen3-30b.jsonl](results/big-model-dec23/qwen3-30b.jsonl).
+
+| Memory limit | Engine and setting | Writing tok/s | Reading tok/s | SSD MB per written token |
+|---:|---|---:|---:|---:|
+| 6 GB | llama.cpp Q4_K_M | 3.0 (2.2-4.0) | 12.9 | 249 |
+| 6 GB | llama.cpp Q2_K | 4.8 (3.8-6.5) | 22.6 | 120 |
+| 6 GB | Tidal exact 4-bit, `--base ssd` | 6.4 (5.0-7.3) | 24.3 | 146 |
+| 6 GB | Tidal within the SSD budget, `--base ssd` | 9.2 (6.0-9.9) | 26.6 | 77 |
+| 12 GB | llama.cpp Q4_K_M | 6.0 (5.7-6.4) | 11.7 | 48 |
+| 12 GB | llama.cpp Q2_K (all in RAM) | 9.5 (9.0-10.2) | 61.1 | 0 |
+| 12 GB | Tidal exact 4-bit, `--base ram` | 8.1 (6.2-13.1) | 40.9 | 97 |
+| 12 GB | Tidal exact 4-bit, `--base ssd` | 8.3 (7.2-11.1) | 37.6 | 85 |
+| 12 GB | Tidal within the SSD budget, `--base ram` | 14.0 (12.9-15.6) | 42.7 | 21 |
+| none | llama.cpp Q4_K_M | 7.9 (6.8-8.4) | 37.3 | 5 |
+| none | llama.cpp Q4_K_M, default repacking | 5.7 (4.9-6.3) | 25.5 | 52 |
+| none | llama.cpp Q2_K, default repacking | 12.0 (11.7-12.5) | 50.6 | 0 |
+| none | Tidal exact 4-bit, `--base ram`, 4 GB cache | 13.5 (13.1-13.6) | 56.4 | 19 |
+
+llama.cpp ran with `--no-repack` where nothing else is said: its default copies the weights it
+repacks into private memory, which was killed at 6 GB with Q4_K_M. Tidal's cache was 1.5 GB
+(`--base ssd`, exact), 0.8 GB (`--base ssd`, budget) and 1.2 GB (`--base ram` at 12 GB).
+
+Perplexity on WikiText-2 (8 windows of 512 tokens, second half scored, 2,048 tokens; raw:
+[ppl30.jsonl](results/big-model-dec23/ppl30.jsonl),
+[ppl30-llama.txt](results/big-model-dec23/ppl30-llama.txt)):
+
+| Engine and setting | Perplexity |
+|---|---:|
+| llama.cpp Q4_K_M | 8.75 |
+| Tidal exact 4-bit | 9.13 |
+| llama.cpp Q2_K | 9.52 |
+| Tidal within the SSD budget, 6 GB limit, exact prompt (as in the speed table) | 9.96 |
+| same, prompt under the budget too (`--prefill decode`) | 11.33 |
+| Tidal 2-bit only | 13.99 |
+
+What it says:
+
+- At 6 GB, a third of the 4-bit file, exact 4-bit in Tidal writes about twice as fast as Q4_K_M and
+  is faster than Q2_K on the median (the ranges overlap), with text between the two.
+- The budgeted mode is the fastest at 6 GB, but its text scores worse than Q2_K's.
+- At 12 GB, where Q2_K fits in RAM, Q2_K writes a little faster than exact 4-bit in Tidal and reads
+  prompts about 1.5 times as fast. Tidal's text is better.
+- With the base in RAM this model needs about 10.5 GB (sizes added up). `--base ssd` gave the same speed at 12 GB.
+- One cloud machine with a disk of about 2.9 GB/s, short prompts and answers. Not measured: a
+  laptop, Windows, several agents, long prompts.
