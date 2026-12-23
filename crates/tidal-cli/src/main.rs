@@ -27,7 +27,7 @@
 //!                Expert read totals include background reads completed during the phase's reported drain time.
 //!   tidal serve  --pack DIR [--port 8080] [--slots 4] [--queue 16] [--ctx 4096] [--max-tokens 512]
 //!                [--deadline-s 600] [--mem-gb G] [--lending on|off] [run options]
-//!                [--chat-template FILE] [--alias NAME]
+//!                [--chat-template FILE] [--alias NAME] [--trim-to 0.6] [--ahead on|off]
 //!                local HTTP server: GET /health, POST /completion (llama.cpp format),
 //!                POST /v1/chat/completions, GET /v1/models (OpenAI format); see docs/SERVER.md
 //!   tidal tasks  --pack DIR --tasks FILE.jsonl --prompt-file FILE --out FILE.jsonl [--max-tokens 64]
@@ -68,6 +68,10 @@
 //!                              per read and run experts on the bundles that have arrived (tidal);
 //!                              0 reads whole records (default)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
+//!   --max-experts N            decode with only the N experts each token's router weighs most
+//!                              (default 0: all it picks); faster, less exact, not with --gpu-graph
+//!   --prefill-ahead on|off     exact prefill: read the next layer's experts while a layer computes
+//!                              (default on; the result is the same)
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
 //!   --rate-reservoir R         rate control: unspent decode budget carries over (up to R tokens'
@@ -211,6 +215,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         budget_bytes: (a.n("budget-mb", 25.0f64)? * 1e6) as usize,
         wait_us: a.n("wait-us", 2000u64)?,
         lookahead: a.on("lookahead", true),
+        prefill_ahead: a.on("prefill-ahead", true),
         prefetch_hot: a.on("prefetch-hot", true),
         refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))
             .context("--refine-rank must be gate or profile")?,
@@ -222,6 +227,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         prefill_tail,
         rate_reservoir: a.n("rate-reservoir", 0.0f32)?,
         rate_eta: a.n("rate-eta", 0.2f32)?,
+        max_experts: a.n("max-experts", 0usize)?,
         hook: None,
         bundle_reads: a.n("bundles", 0usize)?,
     })
@@ -316,6 +322,10 @@ fn load_model(a: &Args) -> Result<Model> {
         );
     }
     if a.on("gpu-graph", false) {
+        anyhow::ensure!(
+            a.n("max-experts", 0usize)? == 0,
+            "--max-experts does not work with --gpu-graph, whose graph runs every chosen expert"
+        );
         #[cfg(feature = "ggml-gpu")]
         {
             let ctx = a.n("gpu-ctx", 4096usize)?;

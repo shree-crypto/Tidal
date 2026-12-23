@@ -14,7 +14,7 @@ use crate::quant::{self, Dense, Xq};
 use crate::store::ExpertStore;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -92,6 +92,9 @@ pub struct RunOpts {
     /// predict the next layer's experts with its router on the current hidden state and queue
     /// their refinements one layer early (pre-gating; prior art, used here to hide read latency)
     pub lookahead: bool,
+    /// exact prefill: while a layer computes, read the experts its input predicts for the next
+    /// layer. Changes when planes are read, never what is computed.
+    pub prefill_ahead: bool,
     /// spend budget left after a pass on the highest-gate-mass experts not yet cached (needs
     /// `ExpertStore::track_mass`; APRO-MoE's higher-precision set, filled incrementally)
     pub prefetch_hot: bool,
@@ -126,6 +129,9 @@ pub struct RunOpts {
     /// Step size of the price update, as a share of the mean candidate value per unit of
     /// relative overspend.
     pub rate_eta: f32,
+    /// decode: run only each token's this many experts with the highest gate weights (0: all the
+    /// router picks). Faster and less exact; the gate weights of the rest are not made up for.
+    pub max_experts: usize,
     /// Research hook called at every MoE layer (see [`MoeHook`]). `None` in normal runs.
     pub hook: Option<Hook>,
     /// Channel bundles (Tidal mode, bundle packs only): extend a missing or partial refinement
@@ -171,6 +177,7 @@ impl Default for RunOpts {
             budget_bytes: 25_000_000,
             wait_us: 2000,
             lookahead: true,
+            prefill_ahead: true,
             prefetch_hot: true,
             refine_rank: RefineRank::Profile,
             use_resident: true,
@@ -181,6 +188,7 @@ impl Default for RunOpts {
             prefill_tail: 0,
             rate_reservoir: 0.0,
             rate_eta: 0.2,
+            max_experts: 0,
             hook: None,
             bundle_reads: 0,
         }
@@ -1153,6 +1161,9 @@ impl Model {
                 return y;
             }
         }
+        if decode && opts.max_experts > 0 {
+            routes.iter_mut().for_each(|r| r.truncate(opts.max_experts));
+        }
         // routes are sorted by gate weight; the frequency policy votes only for the top few
         let vote = self.store.vote_top();
         self.store
@@ -1261,6 +1272,17 @@ impl Model {
             // queue every read first so the reader threads work in parallel
             for &e in by_e.keys() {
                 self.store.request(l, e);
+            }
+            if !decode && opts.prefill_ahead && l + 1 < self.layers.end {
+                // the SSD would sit idle while this layer computes: read what the next layer's
+                // router picks from this layer's input, if the cache has room for both
+                let next = self.route(l + 1, x, n);
+                let next: BTreeSet<usize> = next.iter().flatten().map(|u| u.0).collect();
+                if by_e.len() + next.len() <= self.store.capacity() / rec {
+                    for e in next {
+                        self.store.request(l + 1, e);
+                    }
+                }
             }
         }
         for (e, uses) in by_e {

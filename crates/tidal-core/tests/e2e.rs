@@ -928,3 +928,59 @@ fn base_planes_on_the_ssd_give_the_same_logits() {
     assert!(!out.join(tidal_core::store::BASE_PANELS).exists());
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn reading_ahead_in_prefill_changes_no_result() {
+    let root = temp_dir("prefill-ahead");
+    let t = Tiny {
+        layers: 4,
+        experts: 8,
+        ..Tiny::new(Family::Olmoe)
+    };
+    let pack = packed(&root, &t, DType::Q8);
+    let run = |slots: usize, ahead: bool| {
+        let rec = Model::load(&pack, 0, 1, true).unwrap().store.low_rec;
+        let m = Model::load(&pack, slots * rec, 2, true).unwrap();
+        let opts = RunOpts {
+            prefill_ahead: ahead,
+            ..full()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        m.forward(&mut s, &toks(), &opts, true)
+    };
+    // room for everything, for one layer and a bit, for part of a layer, and for nothing
+    for slots in [32, 10, 3, 0] {
+        assert_eq!(run(slots, true), run(slots, false), "{slots} slots");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fewer_experts_apply_to_decode_only() {
+    let root = temp_dir("max-experts");
+    let m = Model::load(
+        &packed(&root, &Tiny::new(Family::Olmoe), DType::Q8),
+        64 << 20,
+        2,
+        true,
+    )
+    .unwrap();
+    let run = |max_experts: usize| {
+        let opts = RunOpts {
+            max_experts,
+            ..full()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        let prompt = m.prefill(&mut s, &toks(), &opts, true);
+        m.stats.reset();
+        let step = m.forward(&mut s, &[7], &opts, false);
+        (prompt, step, m.stats.all_uses.load(Relaxed))
+    };
+    // this model routes each token to 2 experts in each of 2 layers
+    let (all, one) = (run(0), run(1));
+    assert_eq!((all.2, one.2), (4, 2));
+    assert_eq!(all.0, one.0, "the prompt still runs every expert");
+    assert_ne!(all.1, one.1);
+    assert_eq!(all.1, run(2).1);
+    std::fs::remove_dir_all(&root).ok();
+}

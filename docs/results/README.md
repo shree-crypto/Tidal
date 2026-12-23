@@ -33,6 +33,7 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `big-model-dec23/` | Models bigger than memory (December 23, development build): Qwen3-Next-80B on 16.9 GB (`res80*.jsonl`, `ppl80*`, `cfg80.txt`, `sum.py` makes `summary80.md`), disk speed, Bienenelfe-Mini in RAM and at 5 GB |
 | `big-model-dec23/qwen3-30b.jsonl`, `ppl30*` | Qwen3-30B-A3B at 6 GB, 12 GB and no limit (`tools/bench/capped.py --summary` makes the table); `ppl30.jsonl` is `tidal ppl`, `ppl30-llama.txt` is `llama-perplexity` |
 | `escalation/` | Selective escalation (December 22): raw `tidal tasks` output, per-token costs, scores |
+| `espa/` | Techniques from the ESPA paper (December 23); see [espa/README.md](espa/README.md) |
 | `task-bench/` | Task benchmark against llama.cpp (December 22); see [task-bench/README.md](task-bench/README.md) |
 
 Not backed by a file here (the output was not saved): the Qwen3-MoE parity row, the two Round 3

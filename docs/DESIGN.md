@@ -123,6 +123,43 @@ a 4K suffix costs far more than writing 160 MB on OLMoE); full-prefix replay ver
 5.5x slower than cached decoding in TierKV's own runs); the lab's separate `tidal-native` engine
 (a smaller reimplementation of this one; its HTTP `/completion` server is a candidate follow-up).
 
+### What came from ESPA
+
+ESPA (arXiv 2612.29160, December 2026) runs MoE models larger than memory on NVIDIA and Apple
+machines. Its engine, LUMI, is a compiled download whose source is not published, so these are
+written from the paper; no ESPA code is used. Only methods Tidal lacked were tried. Measurements
+are in [RESULTS.md](RESULTS.md#espa-techniques-december-23).
+
+- **Rare, large cuts (`serve --trim-to 0.6`).** From Log-Structured Context (section 3.3): a full
+  conversation drops its oldest turns down to 60% and keeps that cut until it is full again.
+  Changed for Tidal: ESPA's agent keeps the log; here the cut is a function of the messages alone,
+  so any OpenAI client gets it without a change and the server stores nothing. ESPA has the
+  model summarise what is dropped; Tidal does not.
+- **The cut's prefill during the pause (`serve --ahead`, default on).** ESPA moves the kept KV to
+  its new positions instead of reading the text again, and leaves the effect on answers to future
+  work. Measured here, it halves the correct lookups (see below). So Tidal reads the kept text
+  again, exactly, but while the agent's tool runs: a reply that leaves less than a tenth of the room
+  makes the cut at once, not when the next message arrives. Preparing a context ahead of the next
+  turn is known from SmoothAgent (arXiv 2607.00151), ReCAP (arXiv 2609.40118) and NVIDIA Dynamo's
+  speculative prefill; here the client only sends its usual `session_id`, and the work runs only
+  when no request does.
+- **Reading the next layer in prefill (`--prefill-ahead`, default on).** LUMI reads the experts of
+  its next wave while the current one computes (appendix A.4). Tidal's prefill runs a layer at a
+  time, so the router of layer l+1 on layer l's input predicts the reads instead, when the cache
+  has room for both layers. A wrong guess costs a read, never a wrong result.
+- **Fewer experts in decode (`--max-experts N`, off by default).** LUMI's opt-in lossy mode drops the
+  router's lowest choices. Unlike LUMI, Tidal does not scale up the weights of the rest: on OLMoE,
+  which was trained without renormalisation, that made perplexity worse.
+
+Tried and dropped: **moving the KV after a cut** (rotating each cached key to its new position), **an anchor slot per layer** (never evicting a layer's most used refinements; no
+gain).
+
+Already in Tidal in some form: one contiguous 4 KiB-aligned record per expert read around the OS
+cache, computing on resident experts while misses load, low-bit kernels, and prefix KV reuse. Not
+applicable: GPU-inside-host cache inclusion, copying host hits during SSD reads and CUDA graph
+replay (integrated GPUs share the CPU's memory). Not built: shortening one oversized message by
+extracting sentences.
+
 ## Six techniques from the Tidal techniques study (December 22)
 
 Each is behind a flag and off by default unless a measurement below says otherwise. Novelty was

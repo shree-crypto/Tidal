@@ -1,0 +1,21 @@
+
+tool
+  experts-0               68/80   85.0%  [75.6, 91.2]  valid 80/80  prefill  138.1 tok/s  decode  34.7 tok/s
+  experts-5               66/80   82.5%  [72.7, 89.3]  valid 80/80  prefill  157.3 tok/s  decode  58.0 tok/s
+  experts-6               67/80   83.8%  [74.2, 90.3]  valid 80/80  prefill  158.5 tok/s  decode  54.2 tok/s
+    experts-5 minus experts-0: -2.5 points [-6.2, +0.0]
+    experts-6 minus experts-0: -1.2 points [-3.8, +0.0]
+
+retrieval
+  experts-0               23/24   95.8%  [79.8, 99.3]  prefill  264.7 tok/s  decode  44.5 tok/s
+  experts-5               23/24   95.8%  [79.8, 99.3]  prefill  235.9 tok/s  decode  50.6 tok/s
+  experts-6               23/24   95.8%  [79.8, 99.3]  prefill  260.3 tok/s  decode  50.3 tok/s
+    experts-5 minus experts-0: +0.0 points [+0.0, +0.0]
+    experts-6 minus experts-0: +0.0 points [+0.0, +0.0]
+
+code
+  experts-0               29/30   96.7%  [83.3, 99.4]  prefill  174.9 tok/s  decode  49.9 tok/s
+  experts-5               27/30   90.0%  [74.4, 96.5]  prefill  167.2 tok/s  decode  62.8 tok/s
+  experts-6               27/30   90.0%  [74.4, 96.5]  prefill  172.7 tok/s  decode  59.4 tok/s
+    experts-5 minus experts-0: -6.7 points [-16.7, +0.0]
+    experts-6 minus experts-0: -6.7 points [-16.7, +0.0]
