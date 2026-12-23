@@ -27,6 +27,7 @@ over to the next request in that slot.
 | `--port` | `8080` | `0` picks a free port; the address is printed as `listening on http://...` |
 | `--slots` | `4` | jobs decoded together |
 | `--queue` | `16` | jobs waiting for a slot |
+| `--draft` | `0` | most tokens guessed ahead per pass and job, from the text so far; it stops by itself when it does not pay ([DESIGN.md](DESIGN.md#guessing-ahead---draft-n)) |
 | `--ctx` | `4096` | context per slot, prompt plus output |
 | `--max-tokens` | `512` | token limit when a request gives none |
 | `--deadline-s` | `600` | longest a request may take, queue time included |

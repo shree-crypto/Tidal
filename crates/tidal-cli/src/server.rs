@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, RunOpts, Session};
 use tidal_core::sched;
+use tidal_core::spec::Guesser;
 use tokenizers::Tokenizer;
 
 /// Sampling and stopping for one job.
@@ -195,6 +196,7 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
     let slots: usize = a.n("slots", 4)?;
     let queue: usize = a.n("queue", 16)?;
     let ctx: usize = a.n("ctx", 4096)?;
+    let draft: usize = a.n("draft", 0)?;
     anyhow::ensure!(slots > 0 && ctx > 1, "--slots and --ctx must be positive");
     let opts = run_opts(a)?;
     let kv = kv_mode(a)?;
@@ -249,7 +251,12 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
                 // the address is printed
                 st2.ready.store(true, Relaxed);
                 ready_tx.send(Ok(info)).ok();
-                let lim = Limits { kv, ctx, park_ttl };
+                let lim = Limits {
+                    kv,
+                    ctx,
+                    draft,
+                    park_ttl,
+                };
                 run_engine(eng, &tk2, &opts, &lim, rx, crx, &st2);
             }
             Err(e) => {
@@ -815,6 +822,7 @@ struct Active {
     slot: usize,
     /// logits for the next token
     logits: Vec<f32>,
+    guess: Guesser,
     out: Vec<u32>,
     /// tokens not yet reported in a delta
     pending_ids: Vec<u32>,
@@ -832,6 +840,8 @@ struct Active {
 struct Limits {
     kv: KvMode,
     ctx: usize,
+    /// most tokens guessed per pass and job ([`tidal_core::spec`])
+    draft: usize,
     /// a parked session older than this is dropped
     park_ttl: Duration,
 }
@@ -971,7 +981,7 @@ fn run_engine(
                         i
                     })
             });
-            if let Some(a) = start(&mut eng, job, slot, own.is_some(), lim.kv, opts, st) {
+            if let Some(a) = start(&mut eng, job, slot, own.is_some(), lim, opts, st) {
                 slots[slot] = Slot::Busy;
                 act.push(a);
             }
@@ -982,12 +992,13 @@ fn run_engine(
         let mut k = 0;
         while k < act.len() {
             let a = &mut act[k];
-            let len = eng.agents[a.slot].sess.kv.len;
+            let len = eng.agents[a.slot].sess.kv.len - a.guess.held();
             match a.step(tk, &eos, len, lim.ctx) {
                 None => k += 1,
                 Some(why) => {
                     let mut a = act.swap_remove(k);
                     let slot = a.slot;
+                    eng.agents[slot].sess.rollback(len);
                     let keep = a.job.session.clone().filter(|_| {
                         // a cancelled job's client never saw the end of its output
                         !matches!(why, "cancelled" | "disconnected")
@@ -1041,8 +1052,16 @@ fn run_engine(
         // one batched decode pass over every running job
         let sched::Engine { model, agents, .. } = &mut eng;
         let mut by_slot = vec![None; n];
-        for (i, a) in act.iter().enumerate() {
-            by_slot[a.slot] = Some(i);
+        for (i, a) in act.iter_mut().enumerate() {
+            let sess = &mut agents[a.slot].sess;
+            let len = sess.kv.len - a.guess.held();
+            // the last pass may have run this token already, as a right guess
+            if let Some(logits) = a.guess.ready(*a.out.last().unwrap()) {
+                a.logits = logits;
+            } else {
+                sess.rollback(len);
+                by_slot[a.slot] = Some(i);
+            }
         }
         let mut idx = Vec::with_capacity(act.len());
         let mut refs: Vec<&mut Session> = Vec::with_capacity(act.len());
@@ -1052,14 +1071,30 @@ fn run_engine(
                 refs.push(&mut ag.sess);
             }
         }
-        let toks: Vec<(usize, u32)> = idx
+        if idx.is_empty() {
+            continue;
+        }
+        let plans: Vec<Vec<u32>> = idx
+            .iter()
+            .zip(&refs)
+            .map(|(&i, sess)| {
+                let a = &act[i];
+                let left = a.job.params.max_tokens - a.out.len();
+                let room = (left - 1).min(lim.ctx.saturating_sub(sess.kv.len + 1));
+                a.guess.plan(*a.out.last().unwrap(), room)
+            })
+            .collect();
+        let toks: Vec<(usize, u32)> = plans
             .iter()
             .enumerate()
-            .map(|(r, &i)| (r, *act[i].out.last().unwrap()))
+            .flat_map(|(r, p)| p.iter().map(move |&t| (r, t)))
             .collect();
-        let out = model.forward_batch(&mut refs, &toks, opts, false);
-        for (r, logits) in out.into_iter().enumerate() {
-            act[idx[r]].logits = logits;
+        let t = Instant::now();
+        let out = model.decode_batch(&mut refs, &toks, opts);
+        // a pass shared by several jobs does not say what one job's guesses cost
+        let secs = (idx.len() == 1).then(|| t.elapsed().as_secs_f64());
+        for ((i, plan), rows) in idx.into_iter().zip(&plans).zip(out) {
+            act[i].logits = act[i].guess.ran(plan, rows, secs);
         }
     }
 }
@@ -1071,7 +1106,7 @@ fn start(
     job: Job,
     slot: usize,
     resume: bool,
-    kv: KvMode,
+    lim: &Limits,
     opts: &RunOpts,
     st: &Status,
 ) -> Option<Active> {
@@ -1108,7 +1143,7 @@ fn start(
     let sched::Engine { model, agents, .. } = eng;
     let sess = &mut agents[slot].sess;
     if keep == 0 {
-        *sess = model.new_session(kv);
+        *sess = model.new_session(lim.kv);
     } else {
         sess.kv.truncate(keep);
         sess.tokens.truncate(keep);
@@ -1119,6 +1154,7 @@ fn start(
     st.cached_tokens.fetch_add(keep as u64, Relaxed);
     let rng = job.params.seed ^ 0x9E37_79B9_7F4A_7C15;
     Some(Active {
+        guess: Guesser::new(lim.draft, &job.prompt),
         queue_ms: (t - job.received).as_secs_f64() * 1e3,
         prompt_ms: t.elapsed().as_secs_f64() * 1e3,
         job,

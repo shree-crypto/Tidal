@@ -23,6 +23,7 @@
 //! - [`bundles`]: channel bundles, partial refinement of an expert along its channels.
 //! - [`model`]: the forward pass and the per-token refinement policy ([`model::Model`]).
 //! - [`sched`]: several agents on one model, with KV spill and memory lending on pause.
+//! - [`spec`]: guessing tokens ahead, several per pass, when it pays.
 //! - [`stage`]: one model split into layer-range stages in separate processes or machines,
 //!   with per-stage KV, checkpoints, replay on peer loss and an at-most-once action journal.
 //! - `pjrt`, `hf3fs` (Linux, behind the `pjrt` and `hf3fs` features): accelerator plugins and the
@@ -60,5 +61,6 @@ pub mod power;
 pub mod profile;
 pub mod quant;
 pub mod sched;
+pub mod spec;
 pub mod stage;
 pub mod store;
