@@ -776,7 +776,14 @@ impl Model {
     /// and refined in place as Tidal reads refinement planes. Needs GPU memory for the dense
     /// weights, all experts at 4 bits and `sessions` KV caches of `ctx_len` positions.
     #[cfg(feature = "ggml-gpu")]
-    pub fn enable_gpu_graph(&mut self, ctx_len: usize, sessions: usize) -> Result<String> {
+    /// `expert_slots`: experts per layer the GPU holds (0: all); fewer makes its banks an expert
+    /// cache for models whose experts do not all fit (see `GraphGpu::eval_cached`).
+    pub fn enable_gpu_graph(
+        &mut self,
+        ctx_len: usize,
+        sessions: usize,
+        expert_slots: usize,
+    ) -> Result<String> {
         use crate::gpu_graph::{ty, GpuWeight, GraphGpu, GraphShape};
         use std::borrow::Cow;
         let c = &self.cfg;
@@ -876,7 +883,7 @@ impl Model {
         };
         let store = &self.store;
         let base = |l: usize, e: usize, k: usize| &store.base(l, e)[eoff[k]..eoff[k] + nb[k]];
-        let g = GraphGpu::new(shape, ctx_len, sessions, dense, base)?;
+        let g = GraphGpu::new(shape, ctx_len, sessions, expert_slots, dense, base)?;
         // one token through the whole graph now, so an op the GPU lacks shows up here; then a
         // prompt-sized batch, so the GPU builds its matrix-matrix code at load and not during
         // the first prompt (id 0 is no session's, so the slot is free again for the first one)
@@ -887,6 +894,14 @@ impl Model {
         let info = g.info.clone();
         self.graph = Some(g);
         Ok(info)
+    }
+
+    /// The GPU expert cache's counters (batches, graph passes, experts loaded), if it has one.
+    pub fn gpu_cache_stats(&self) -> Option<(u64, u64, u64)> {
+        #[cfg(feature = "ggml-gpu")]
+        return self.graph.as_ref().and_then(|g| g.cache_stats());
+        #[cfg(not(feature = "ggml-gpu"))]
+        None
     }
 
     /// Bytes the GPU forward pass holds, and refined experts uploaded so far.
@@ -1822,12 +1837,14 @@ impl Model {
             quant::low_bytes(c.hidden, c.inter),
         ];
         let refined = g.refined();
+        // experts outside the GPU's cache are refined as they are loaded, not here
+        let held = g.held();
         let full = opts.decode == Precision::Full;
         if full {
             // queue every missing read first so the reader threads work in parallel
             for l in 0..c.layers {
                 for e in 0..c.experts {
-                    if !refined[l * c.experts + e] {
+                    if held[l * c.experts + e] && !refined[l * c.experts + e] {
                         self.store.request(l, e);
                     }
                 }
@@ -1835,7 +1852,7 @@ impl Model {
         }
         for l in 0..c.layers {
             let lows: Vec<(usize, Arc<AlignedBuf>)> = (0..c.experts)
-                .filter(|&e| !refined[l * c.experts + e])
+                .filter(|&e| held[l * c.experts + e] && !refined[l * c.experts + e])
                 .filter_map(|e| {
                     let low = if full {
                         self.store.fetch_blocking(l, e)
@@ -1888,8 +1905,36 @@ impl Model {
         let h = c.hidden;
         self.graph_refresh(g, opts);
         let refined = g.refined();
+        let cached = g.cache_stats().is_some();
         // with every expert refined in full mode the routing changes nothing: skip reading it
-        let route = !(opts.decode == Precision::Full && refined.iter().all(|&r| r));
+        // (an expert cache needs it to see misses)
+        let route = cached || !(opts.decode == Precision::Full && refined.iter().all(|&r| r));
+        let (eb, el) = PackMeta::expert_offsets(c);
+        let dims = [
+            (c.inter, c.hidden),
+            (c.inter, c.hidden),
+            (c.hidden, c.inter),
+        ];
+        // an expert the GPU's cache lacks, as Q4_1: refined when its planes are at hand (full
+        // mode reads them), else its base
+        let load = |l: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
+            let low = if opts.decode == Precision::Full {
+                self.store.fetch_blocking(l, e)
+            } else if opts.decode != Precision::Base && self.store.state(l, e) == 2 {
+                self.store.try_low(l, e)
+            } else {
+                None
+            };
+            let b = self.store.base(l, e);
+            for (k, &(rows, cols)) in dims.iter().enumerate() {
+                let base = &b[eb[k]..eb[k] + quant::base_bytes(rows, cols)];
+                let lo = low
+                    .as_ref()
+                    .map(|lo| &lo.as_slice()[el[k]..el[k] + quant::low_bytes(rows, cols)]);
+                crate::ggml_gpu::nested_to_q4_1(base, lo, rows, cols, &mut q[k]);
+            }
+            low.is_some()
+        };
         let embed = |ts: &[u32]| {
             let mut x = vec![0f32; ts.len() * h];
             for (i, &t) in ts.iter().enumerate() {
@@ -1910,7 +1955,12 @@ impl Model {
             while have < len {
                 let m = (len - have).min(CHUNK);
                 let x = embed(&sess.tokens[have..have + m]);
-                g.eval(slot, have, &x, 0, false).unwrap_or_else(|e| fail(e));
+                if cached {
+                    g.eval_cached(slot, have, &x, 0, &load)
+                        .unwrap_or_else(|e| fail(e));
+                } else {
+                    g.eval(slot, have, &x, 0, false).unwrap_or_else(|e| fail(e));
+                }
                 have += m;
             }
             let mut done = 0;
@@ -1925,12 +1975,18 @@ impl Model {
                 } else {
                     0
                 };
-                let r = g
-                    .eval(slot, len + done, &embed(&ts), lr, route)
-                    .unwrap_or_else(|e| fail(e));
+                let r = if cached {
+                    g.eval_cached(slot, len + done, &embed(&ts), lr, &load)
+                } else {
+                    g.eval(slot, len + done, &embed(&ts), lr, route)
+                }
+                .unwrap_or_else(|e| fail(e));
                 out[s].extend_from_slice(&r.logits);
                 if route {
-                    self.graph_account(&r, part, decode, opts, pc, &refined);
+                    // with an expert cache the pass may have loaded experts: account by what ran
+                    let now = if cached { g.refined() } else { Vec::new() };
+                    let rf = if cached { &now } else { &refined };
+                    self.graph_account(&r, part, decode, opts, pc, rf);
                 } else if decode {
                     self.graph_account_all_refined(part, opts, pc);
                 }

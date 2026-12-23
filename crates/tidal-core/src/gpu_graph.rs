@@ -32,6 +32,7 @@ struct TtCfg {
     routing: i32,
     renorm: i32,
     flash_attn: i32,
+    slots: i64,
 }
 
 extern "C" {
@@ -55,9 +56,15 @@ extern "C" {
         logits: *mut f32,
         sel: *mut i32,
         wts: *mut f32,
+        l0: i32,
+        hs_out: *mut f32,
+        stop: i32,
+        emask: *const f32,
+        stop_out: *mut f32,
         err: *mut c_char,
         n: usize,
     ) -> i32;
+    fn tt_set_map(c: *mut c_void, layer: i32, map: *const i32) -> i32;
     fn tt_close(c: *mut c_void);
 }
 
@@ -124,9 +131,25 @@ struct Slot {
     used: u64,
 }
 
+/// Expert cache: each layer's bank holds `slots` experts, not all of them.
+struct Cache {
+    slots: usize,
+    /// `[layers * experts]`: the bank slot holding the expert, or -1
+    slot_of: Vec<i32>,
+    /// `[layers * slots]`: the expert in each slot, and when a pass last used it
+    held: Vec<usize>,
+    used: Vec<u64>,
+    clock: u64,
+    /// batches run, graph passes run for them, experts loaded into slots
+    evals: u64,
+    passes: u64,
+    loads: u64,
+}
+
 struct Inner {
     /// per expert record (layer * experts + expert): the bank holds its refined version
     refined: Vec<bool>,
+    cache: Option<Cache>,
     slots: Vec<Option<Slot>>,
     clock: u64,
     uploads: u64,
@@ -144,6 +167,10 @@ pub struct EvalOut {
 
 /// One expert for [`GraphGpu::refine_layer`]: its index, base planes and refinement planes,
 /// each for gate, up and down.
+/// Writes expert `(l, e)`'s gate, up and down as Q4_1 into the three buffers and says whether
+/// that is its refined version (see [`GraphGpu::eval_cached`]).
+pub type LoadExpert<'a> = dyn Fn(usize, usize, &mut [Vec<u8>; 3]) -> bool + Sync + 'a;
+
 pub type ExpertPlanes<'a> = (usize, [&'a [u8]; 3], [&'a [u8]; 3]);
 
 pub struct GraphGpu {
@@ -169,10 +196,13 @@ impl GraphGpu {
     /// bank is filled from the base planes by `base(l, e, k)` (k: 0 gate, 1 up, 2 down; nested
     /// 4-bit base bytes of that matrix). `ctx_len`: KV positions per session; `sessions`: KV
     /// caches held on the GPU at once (a session whose cache was given away is replayed).
+    /// `slots`: experts each layer's bank holds (0, or at least the expert count: all of them);
+    /// fewer than all makes the banks an expert cache, filled through [`GraphGpu::eval_cached`].
     pub fn new<'a>(
         s: GraphShape,
         ctx_len: usize,
         sessions: usize,
+        slots: usize,
         mut dense: impl FnMut(&str) -> Option<GpuWeight<'a>>,
         base: impl Fn(usize, usize, usize) -> &'a [u8],
     ) -> Result<Self> {
@@ -181,6 +211,16 @@ impl GraphGpu {
             "hidden and inter must be multiples of 32"
         );
         let ctx_len = ctx_len.max(1).next_multiple_of(KV_PAD);
+        let slots = if slots == 0 || slots >= s.experts {
+            s.experts
+        } else {
+            slots
+        };
+        ensure!(
+            slots >= s.top_k,
+            "the GPU expert cache needs at least top-k ({}) slots per layer",
+            s.top_k
+        );
         let cfg = TtCfg {
             vocab: s.vocab as i64,
             hidden: s.hidden as i64,
@@ -207,6 +247,7 @@ impl GraphGpu {
             renorm: matches!(s.routing, Routing::SoftmaxTopK { renorm: true }) as i32,
             // TIDAL_GPU_FLASH_ATTN=0 runs attention as separate ops, as llama.cpp does without -fa
             flash_attn: (std::env::var("TIDAL_GPU_FLASH_ATTN").as_deref() != Ok("0")) as i32,
+            slots: slots as i64,
         };
         let mut err = vec![0u8; 512];
         let ctx = unsafe { tt_open(&cfg, err.as_mut_ptr() as *mut c_char, err.len()) };
@@ -217,6 +258,26 @@ impl GraphGpu {
             ctx,
             inner: Mutex::new(Inner {
                 refined: vec![false; s.layers * s.experts],
+                cache: (slots < s.experts).then(|| Cache {
+                    slots,
+                    // slot j starts out holding expert j
+                    slot_of: (0..s.layers * s.experts)
+                        .map(|i| {
+                            let e = i % s.experts;
+                            if e < slots {
+                                e as i32
+                            } else {
+                                -1
+                            }
+                        })
+                        .collect(),
+                    held: (0..s.layers * slots).map(|i| i % slots).collect(),
+                    used: vec![0; s.layers * slots],
+                    clock: 0,
+                    evals: 0,
+                    passes: 0,
+                    loads: 0,
+                }),
                 slots: (0..sessions.max(1)).map(|_| None).collect(),
                 clock: 0,
                 uploads: 0,
@@ -240,7 +301,13 @@ impl GraphGpu {
         base: &impl Fn(usize, usize, usize) -> &'a [u8],
     ) -> Result<()> {
         let s = &self.shape;
-        let (h, inter, ne) = (s.hidden as i64, s.inter as i64, s.experts as i64);
+        let nslots = self
+            .inner
+            .lock()
+            .cache
+            .as_ref()
+            .map_or(s.experts, |c| c.slots);
+        let (h, inter, ne) = (s.hidden as i64, s.inter as i64, nslots as i64);
         let mut ws: Vec<(i32, i32, GpuWeight)> = Vec::new();
         let mut need = |name: String, l: usize, k: i32, ws: &mut Vec<_>| -> Result<()> {
             match dense(&name) {
@@ -304,7 +371,7 @@ impl GraphGpu {
         ];
         let mut q = Vec::new();
         for l in 0..s.layers {
-            for e in 0..s.experts {
+            for e in 0..nslots {
                 for (k, &(rows, cols)) in dims.iter().enumerate() {
                     q.resize(self.expert_bytes[k], 0);
                     nested_to_q4_1(base(l, e, k), None, rows, cols, &mut q);
@@ -315,6 +382,13 @@ impl GraphGpu {
                     ensure!(rc == 0, "expert upload failed");
                 }
             }
+            if let Some(cache) = self.inner.lock().cache.as_ref() {
+                let m = &cache.slot_of[l * s.experts..(l + 1) * s.experts];
+                ensure!(
+                    unsafe { tt_set_map(c, l as i32, m.as_ptr()) } == 0,
+                    "expert map upload failed"
+                );
+            }
         }
         let name = unsafe { CStr::from_ptr(tt_name(c)) }
             .to_string_lossy()
@@ -322,8 +396,13 @@ impl GraphGpu {
         let free_mb = unsafe { tt_free_mem(c) } >> 20;
         self.info = format!(
             "{name} through llama.cpp's ggml, whole forward pass on the GPU ({} MB: dense, \
-             every expert at 4 bits, KV for {} sessions x {} positions; {} MB free)",
+             {} at 4 bits, KV for {} sessions x {} positions; {} MB free)",
             unsafe { tt_bytes(c) } >> 20,
+            if nslots < s.experts {
+                format!("a cache of {nslots} of {} experts per layer", s.experts)
+            } else {
+                "every expert".into()
+            },
             self.inner.lock().slots.len(),
             self.ctx_len,
             free_mb
@@ -345,6 +424,32 @@ impl GraphGpu {
         self.inner.lock().refined[l * self.shape.experts + e]
     }
 
+    /// The bank slot of expert `(l, e)`: `e` itself without a cache, else its cache slot.
+    fn bank_slot(inn: &Inner, experts: usize, l: usize, e: usize) -> Option<usize> {
+        match &inn.cache {
+            None => Some(e),
+            Some(c) => usize::try_from(c.slot_of[l * experts + e]).ok(),
+        }
+    }
+
+    /// Snapshot of which experts the GPU holds (all of them without an expert cache).
+    pub fn held(&self) -> Vec<bool> {
+        let inn = self.inner.lock();
+        match &inn.cache {
+            None => vec![true; inn.refined.len()],
+            Some(c) => c.slot_of.iter().map(|&b| b >= 0).collect(),
+        }
+    }
+
+    /// Expert cache counters: batches run, graph passes they took, experts loaded into slots.
+    pub fn cache_stats(&self) -> Option<(u64, u64, u64)> {
+        self.inner
+            .lock()
+            .cache
+            .as_ref()
+            .map(|c| (c.evals, c.passes, c.loads))
+    }
+
     /// Snapshot of which experts run refined.
     pub fn refined(&self) -> Vec<bool> {
         self.inner.lock().refined.clone()
@@ -360,11 +465,14 @@ impl GraphGpu {
             (s.hidden, s.inter),
         ];
         let mut inn = self.inner.lock();
+        let Some(slot) = Self::bank_slot(&inn, s.experts, l, e) else {
+            return Ok(()); // not in the GPU's expert cache
+        };
         for (k, &(rows, cols)) in dims.iter().enumerate() {
             debug_assert_eq!(low[k].len(), rows * cols / G * crate::quant::LOW_GROUP);
             let mut q = vec![0u8; self.expert_bytes[k]];
             nested_to_q4_1(base[k], Some(low[k]), rows, cols, &mut q);
-            let off = e * self.expert_bytes[k];
+            let off = slot * self.expert_bytes[k];
             // a plain copy: ggml's Vulkan backend waits on copies from ordinary memory anyway
             let rc = unsafe {
                 tt_set(
@@ -394,10 +502,15 @@ impl GraphGpu {
             (s.inter, s.hidden),
             (s.hidden, s.inter),
         ];
-        let mut items: Vec<&ExpertPlanes<'_>> = items.iter().collect();
+        let mut inn = self.inner.lock();
+        // (bank slot, item); experts the GPU's cache lacks are skipped
+        let mut items: Vec<(usize, &ExpertPlanes<'_>)> = items
+            .iter()
+            .filter_map(|it| Self::bank_slot(&inn, s.experts, l, it.0).map(|b| (b, it)))
+            .collect();
         items.sort_by_key(|it| it.0);
-        // runs of consecutive experts, each uploaded as one block of the bank
-        let mut runs: Vec<&[&ExpertPlanes<'_>]> = Vec::new();
+        // runs of consecutive slots, each uploaded as one block of the bank
+        let mut runs: Vec<&[(usize, &ExpertPlanes<'_>)]> = Vec::new();
         let mut start = 0;
         for i in 1..=items.len() {
             if i == items.len() || items[i].0 != items[i - 1].0 + 1 {
@@ -405,14 +518,15 @@ impl GraphGpu {
                 start = i;
             }
         }
-        let mut inn = self.inner.lock();
-        for run in runs {
+        for run in runs.into_iter().filter(|r| !r.is_empty()) {
             for (k, &(rows, cols)) in dims.iter().enumerate() {
                 let eb = self.expert_bytes[k];
                 let mut q = vec![0u8; run.len() * eb];
                 q.par_chunks_mut(eb)
                     .zip(run.par_iter())
-                    .for_each(|(out, it)| nested_to_q4_1(it.1[k], Some(it.2[k]), rows, cols, out));
+                    .for_each(|(out, (_, it))| {
+                        nested_to_q4_1(it.1[k], Some(it.2[k]), rows, cols, out)
+                    });
                 let rc = unsafe {
                     tt_set(
                         self.ctx,
@@ -425,7 +539,7 @@ impl GraphGpu {
                 };
                 ensure!(rc == 0, "expert upload failed");
             }
-            for it in run {
+            for (_, it) in run {
                 inn.refined[l * s.experts + it.0] = true;
             }
             inn.uploads += run.len() as u64;
@@ -467,7 +581,8 @@ impl GraphGpu {
 
     /// Run `n` tokens (`x`: `[n, hidden]` embeddings) of the session in `slot`, at positions
     /// `start..start + n`. `logits_rows`: 0, 1 (last token) or `n`. With `route` false the
-    /// chosen experts and weights are not read back and `EvalOut::sel`/`wts` are empty.
+    /// chosen experts and weights are not read back and `EvalOut::sel`/`wts` are empty. With an
+    /// expert cache use [`GraphGpu::eval_cached`]: this runs whatever the banks hold.
     pub fn eval(
         &self,
         slot: usize,
@@ -476,6 +591,36 @@ impl GraphGpu {
         logits_rows: usize,
         route: bool,
     ) -> Result<EvalOut> {
+        let s = &self.shape;
+        let n = x.len() / s.hidden;
+        let mut out = EvalOut {
+            logits: vec![0f32; logits_rows * s.vocab],
+            sel: vec![0i32; if route { s.layers * n * s.top_k } else { 0 }],
+            wts: vec![0f32; if route { s.layers * n * s.top_k } else { 0 }],
+        };
+        self.raw_eval(slot, start, x, 0, logits_rows, route, None, None, &mut out)?;
+        Ok(out)
+    }
+
+    /// One graph pass from layer `l0` (`x`: embeddings when 0, else the hidden state entering
+    /// `l0`; `l0 == layers` runs the output head only); fills the rows of `out` for layers
+    /// `l0..` and, with `hs`, `[layers, n, hidden]` the hidden state entering each layer after
+    /// `l0`. With `stop = (layer, mask, out)` it runs up to that layer only, its experts
+    /// weighted by `mask` (`[experts]`), and `out` gets `[2, n, hidden]`: the hidden state after
+    /// that layer's attention, and after its masked experts.
+    #[allow(clippy::too_many_arguments)]
+    fn raw_eval(
+        &self,
+        slot: usize,
+        start: usize,
+        x: &[f32],
+        l0: usize,
+        logits_rows: usize,
+        route: bool,
+        hs: Option<&mut [f32]>,
+        stop: Option<(usize, &[f32], &mut [f32])>,
+        out: &mut EvalOut,
+    ) -> Result<()> {
         let s = &self.shape;
         let n = x.len() / s.hidden;
         ensure!(n > 0 && x.len() == n * s.hidden, "bad input rows");
@@ -498,10 +643,25 @@ impl GraphGpu {
                 mask[i * n_kv + j] = 0xFC00;
             }
         }
-        let mut out = EvalOut {
-            logits: vec![0f32; logits_rows * s.vocab],
-            sel: vec![0i32; if route { s.layers * n * s.top_k } else { 0 }],
-            wts: vec![0f32; if route { s.layers * n * s.top_k } else { 0 }],
+        let hs_ptr = match hs {
+            Some(h) => {
+                ensure!(
+                    h.len() == s.layers * n * s.hidden,
+                    "bad hidden-state buffer"
+                );
+                h.as_mut_ptr()
+            }
+            None => std::ptr::null_mut(),
+        };
+        let (stop_l, emask, stop_out) = match stop {
+            Some((l, m, o)) => {
+                ensure!(
+                    m.len() == s.experts && o.len() == 2 * n * s.hidden,
+                    "bad stop buffers"
+                );
+                (l as i32, m.as_ptr(), o.as_mut_ptr())
+            }
+            None => (-1, std::ptr::null(), std::ptr::null_mut()),
         };
         let mut err = vec![0u8; 512];
         let rc = unsafe {
@@ -525,13 +685,256 @@ impl GraphGpu {
                 } else {
                     std::ptr::null_mut()
                 },
+                l0 as i32,
+                hs_ptr,
+                stop_l,
+                emask,
+                stop_out,
                 err.as_mut_ptr() as *mut c_char,
                 err.len(),
             )
         };
         ensure!(rc == 0, "{}", cstr(&err));
         self.set_len(slot, start + n);
-        Ok(out)
+        Ok(())
+    }
+
+    /// [`GraphGpu::eval`] with the routing read back, through the expert cache when there is
+    /// one. A pass whose routing chose an expert the cache lacks ran that pair on some other
+    /// slot, so it is redone: the experts missing at the first such layer are loaded (and
+    /// those the pass chose at later layers, as a guess, where slots allow), and the pass runs
+    /// again from that layer with the hidden state that entered it. Layers before it, their KV
+    /// rows included, were right and are kept. So the result is the same as with every expert
+    /// on the GPU. `load(l, e, q)` writes expert `(l, e)`'s gate, up and down as Q4_1 into
+    /// `q` and says whether that is its refined version. When a layer needs more distinct
+    /// experts than there are slots (a long prompt), that layer runs in rounds of experts that
+    /// fit, each with the others weighted 0, and their outputs are summed.
+    pub fn eval_cached(
+        &self,
+        slot: usize,
+        start: usize,
+        x: &[f32],
+        logits_rows: usize,
+        load: &LoadExpert<'_>,
+    ) -> Result<EvalOut> {
+        if self.inner.lock().cache.is_none() {
+            return self.eval(slot, start, x, logits_rows, true);
+        }
+        self.inner.lock().cache.as_mut().unwrap().evals += 1;
+        let s = &self.shape;
+        let (h, nl, ne, k) = (s.hidden, s.layers, s.experts, s.top_k);
+        let n = x.len() / h;
+        let mut out = EvalOut {
+            logits: vec![0f32; logits_rows * s.vocab],
+            sel: vec![0i32; nl * n * k],
+            wts: vec![0f32; nl * n * k],
+        };
+        let mut hs = vec![0f32; nl * n * h];
+        let mut q: [Vec<u8>; 3] = std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
+        let mut xin = x.to_vec();
+        let mut l0 = 0;
+        if n * k > 2 * self.inner.lock().cache.as_ref().unwrap().slots {
+            // a prompt-sized batch will want more experts than slots at most layers
+            for l in 0..nl {
+                xin = self.layer_rounds(slot, start, &xin, l, &mut q, load, &mut out)?;
+            }
+            l0 = nl;
+        }
+        loop {
+            if l0 == nl && logits_rows == 0 {
+                return Ok(out); // the last layer ran in rounds and no logits are wanted
+            }
+            self.inner.lock().cache.as_mut().unwrap().passes += 1;
+            let lr = logits_rows;
+            self.raw_eval(
+                slot,
+                start,
+                &xin,
+                l0,
+                lr,
+                true,
+                Some(&mut hs),
+                None,
+                &mut out,
+            )?;
+            if l0 == nl {
+                return Ok(out); // only the output head ran
+            }
+            let need = |l: usize| -> Vec<usize> {
+                let mut v: Vec<usize> = out.sel[l * n * k..(l + 1) * n * k]
+                    .iter()
+                    .map(|&e| e as usize)
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            let (first, slots) = {
+                let mut g = self.inner.lock();
+                let cache = g.cache.as_mut().unwrap();
+                let first =
+                    (l0..nl).find(|&l| need(l).iter().any(|&e| cache.slot_of[l * ne + e] < 0));
+                if first.is_none() {
+                    cache.clock += 1;
+                    let now = cache.clock;
+                    for l in l0..nl {
+                        for e in need(l) {
+                            let b = cache.slot_of[l * ne + e] as usize;
+                            cache.used[l * cache.slots + b] = now;
+                        }
+                    }
+                }
+                (first, cache.slots)
+            };
+            let Some(lm) = first else {
+                return Ok(out);
+            };
+            if lm > l0 {
+                xin.copy_from_slice(&hs[lm * n * h..(lm + 1) * n * h]);
+            }
+            let want = need(lm);
+            if want.len() <= slots {
+                // load layer lm's misses, then later layers' as guesses where slots allow
+                self.load_into(lm, &want, &mut q, load, true)?;
+                for l in lm + 1..nl {
+                    self.load_into(l, &need(l), &mut q, load, false)?;
+                }
+                l0 = lm;
+                continue;
+            }
+            // more experts than slots: this layer and the rest run one layer at a time
+            for l in lm..nl {
+                xin = self.layer_rounds(slot, start, &xin, l, &mut q, load, &mut out)?;
+            }
+            l0 = nl;
+        }
+    }
+
+    /// Run layer `l` alone for a batch whose experts may not fit the cache: one pass with the
+    /// experts the bank holds (which also gives the routing), then the chosen experts it lacks
+    /// in rounds of at most `slots`, each with the others weighted 0. Returns the hidden state
+    /// entering layer `l + 1`; `out` gets layer `l`'s routing.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_rounds(
+        &self,
+        slot: usize,
+        start: usize,
+        x: &[f32],
+        l: usize,
+        q: &mut [Vec<u8>; 3],
+        load: &LoadExpert<'_>,
+        out: &mut EvalOut,
+    ) -> Result<Vec<f32>> {
+        let s = &self.shape;
+        let (h, ne, k) = (s.hidden, s.experts, s.top_k);
+        let n = x.len() / h;
+        let (mut mask, slots) = {
+            let g = self.inner.lock();
+            let c = g.cache.as_ref().unwrap();
+            let m: Vec<f32> = (0..ne)
+                .map(|e| (c.slot_of[l * ne + e] >= 0) as u8 as f32)
+                .collect();
+            (m, c.slots)
+        };
+        let mut st = vec![0f32; 2 * n * h];
+        self.inner.lock().cache.as_mut().unwrap().passes += 1;
+        self.raw_eval(
+            slot,
+            start,
+            x,
+            l,
+            0,
+            true,
+            None,
+            Some((l, &mask[..], &mut st[..])),
+            out,
+        )?;
+        let (mid, end) = st.split_at(n * h);
+        let mut acc = end.to_vec();
+        let mid = mid.to_vec();
+        let mut need: Vec<usize> = out.sel[l * n * k..(l + 1) * n * k]
+            .iter()
+            .map(|&e| e as usize)
+            .collect();
+        need.sort_unstable();
+        need.dedup();
+        let missing: Vec<usize> = need.into_iter().filter(|&e| mask[e] == 0.0).collect();
+        for chunk in missing.chunks(slots) {
+            self.load_into(l, chunk, q, load, true)?;
+            mask.iter_mut().for_each(|m| *m = 0.0);
+            for &e in chunk {
+                mask[e] = 1.0;
+            }
+            self.inner.lock().cache.as_mut().unwrap().passes += 1;
+            let stop = Some((l, &mask[..], &mut st[..]));
+            self.raw_eval(slot, start, x, l, 0, true, None, stop, out)?;
+            let (_, end) = st.split_at(n * h);
+            for i in 0..n * h {
+                acc[i] += end[i] - mid[i];
+            }
+        }
+        Ok(acc)
+    }
+
+    /// Load the experts in `want` (sorted) that layer `l`'s bank lacks, each into the least
+    /// recently used slot whose expert is not in `want`. With `all`, every one must fit (`want`
+    /// is at most `slots` long); without, loading stops when no such slot is left.
+    fn load_into(
+        &self,
+        l: usize,
+        want: &[usize],
+        q: &mut [Vec<u8>; 3],
+        load: &LoadExpert<'_>,
+        all: bool,
+    ) -> Result<()> {
+        let ne = self.shape.experts;
+        let mut guard = self.inner.lock();
+        let inn = &mut *guard;
+        let cache = inn.cache.as_mut().unwrap();
+        cache.clock += 1;
+        let now = cache.clock;
+        let mut changed = false;
+        for &e in want {
+            if let Ok(b) = usize::try_from(cache.slot_of[l * ne + e]) {
+                cache.used[l * cache.slots + b] = now;
+                continue;
+            }
+            let victim = (0..cache.slots)
+                .filter(|&b| {
+                    want.binary_search(&cache.held[l * cache.slots + b])
+                        .is_err()
+                })
+                .min_by_key(|&b| cache.used[l * cache.slots + b]);
+            let Some(b) = victim else {
+                ensure!(
+                    !all,
+                    "layer {l} wants more experts than the GPU cache has slots"
+                );
+                break;
+            };
+            let refined = load(l, e, q);
+            for (i, qi) in q.iter().enumerate() {
+                let off = b * self.expert_bytes[i];
+                let kd = kind::GATE + i as i32;
+                let rc = unsafe { tt_set(self.ctx, l as i32, kd, qi.as_ptr(), off, qi.len()) };
+                ensure!(rc == 0, "expert upload failed");
+            }
+            let old = cache.held[l * cache.slots + b];
+            cache.slot_of[l * ne + old] = -1;
+            inn.refined[l * ne + old] = false;
+            cache.slot_of[l * ne + e] = b as i32;
+            cache.held[l * cache.slots + b] = e;
+            cache.used[l * cache.slots + b] = now;
+            inn.refined[l * ne + e] = refined;
+            cache.loads += 1;
+            changed = true;
+        }
+        if changed {
+            let m = &cache.slot_of[l * ne..(l + 1) * ne];
+            let rc = unsafe { tt_set_map(self.ctx, l as i32, m.as_ptr()) };
+            ensure!(rc == 0, "expert map upload failed");
+        }
+        Ok(())
     }
 }
 

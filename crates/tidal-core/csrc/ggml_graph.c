@@ -24,6 +24,7 @@ typedef struct tt_cfg {
     int32_t routing;        // 0 softmax then top-k, 1 top-k then softmax
     int32_t renorm;         // softmax-then-top-k: renormalise the chosen weights
     int32_t flash_attn;     // 1: ggml_flash_attn_ext; 0: q.k, softmax, v as separate ops
+    int64_t slots;          // expert slots per layer bank; 0 or >= experts: every expert, no lookup
 } tt_cfg;
 
 typedef struct tt_ctx {
@@ -33,6 +34,7 @@ typedef struct tt_ctx {
     ggml_backend_buffer_t wbuf;
     struct ggml_tensor ** w;         // [(layers + 1) * TT_KINDS]
     struct ggml_tensor ** kc, ** vc; // per layer [kv_dim, ctx * sessions] F16
+    struct ggml_tensor ** map;       // per layer [1, experts] I32: expert -> bank slot (NULL: none)
     ggml_gallocr_t alloc;
     ggml_backend_buffer_t pin;       // pinned host staging for inputs and outputs (may be NULL)
     int checked;                     // graph ops checked against the backend
@@ -50,7 +52,7 @@ tt_ctx * tt_open(const tt_cfg * cfg, char * err, size_t errlen) {
     c->backend = ggml_backend_dev_init(dev, NULL);
     if (!c->backend) { tt_err(err, errlen, "could not open the GPU"); free(c); return NULL; }
     snprintf(c->name, sizeof c->name, "%s: %s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
-    size_t nt = (size_t)(cfg->layers + 1) * TT_KINDS + 2 * cfg->layers;
+    size_t nt = (size_t)(cfg->layers + 1) * TT_KINDS + 3 * cfg->layers;
     struct ggml_init_params p = { nt * ggml_tensor_overhead(), NULL, true };
     c->wctx = ggml_init(p);
     c->w = calloc((size_t)(cfg->layers + 1) * TT_KINDS, sizeof *c->w);
@@ -85,6 +87,11 @@ int tt_alloc(tt_ctx * c, char * err, size_t errlen) {
         c->kc[l] = ggml_new_tensor_2d(c->wctx, GGML_TYPE_F16, kvd, c->cfg.ctx * c->cfg.sessions);
         c->vc[l] = ggml_new_tensor_2d(c->wctx, GGML_TYPE_F16, kvd, c->cfg.ctx * c->cfg.sessions);
     }
+    if (c->cfg.slots > 0 && c->cfg.slots < c->cfg.experts) {
+        c->map = calloc((size_t)c->cfg.layers, sizeof *c->map);
+        for (int64_t l = 0; l < c->cfg.layers; l++)
+            c->map[l] = ggml_new_tensor_2d(c->wctx, GGML_TYPE_I32, 1, c->cfg.experts);
+    }
     c->wbuf = ggml_backend_alloc_ctx_tensors(c->wctx, c->backend);
     if (!c->wbuf) { tt_err(err, errlen, "GPU memory is too small for the model"); return -1; }
     ggml_backend_buffer_clear(c->wbuf, 0);
@@ -102,6 +109,13 @@ int tt_set(tt_ctx * c, int32_t layer, int32_t kind, const void * data, size_t of
     return 0;
 }
 
+// copy layer `layer`'s expert -> slot table ([experts] slot indices) to the GPU and wait
+int tt_set_map(tt_ctx * c, int32_t layer, const int32_t * map) {
+    if (!c->map || layer < 0 || layer >= c->cfg.layers) return -1;
+    ggml_backend_tensor_set(c->map[layer], map, 0, ggml_nbytes(c->map[layer]));
+    return 0;
+}
+
 static struct ggml_tensor * W(tt_ctx * c, int64_t l, int k) { return c->w[l * TT_KINDS + k]; }
 
 // Run n tokens of one session.
@@ -110,9 +124,17 @@ static struct ggml_tensor * W(tt_ctx * c, int64_t l, int k) { return c->w[l * TT
 //   kv_off: first KV row of the session; logits_rows: 0 none, 1 last token, n every token;
 //   logits: [logits_rows, vocab]; sel/wts: [layers, n, top_k] chosen experts and weights, or both
 //   NULL when the caller needs no routing (then nothing extra is copied or read back).
+//   l0: first layer to run; with l0 > 0, x is the hidden state entering layer l0 (taken from an
+//   earlier pass's hs_out) and only layers l0.. are run, written and read back.
+//   hs_out: [layers, n, hidden] the hidden state entering each layer after l0, or NULL.
+//   l0 == layers runs only the output head on x.
+//   stop >= 0: run layers l0..stop only, and at layer `stop` weight each expert by emask
+//   ([experts], 1 or 0); stop_out gets [2, n, hidden]: the hidden state after that layer's
+//   attention, and after its masked experts too. No logits then. stop < 0: as usual.
 int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const uint16_t * mask,
             int32_t n_kv, int64_t kv_off, int32_t logits_rows, float * logits, int32_t * sel,
-            float * wts, char * err, size_t errlen) {
+            float * wts, int32_t l0, float * hs_out, int32_t stop, const float * emask,
+            float * stop_out, char * err, size_t errlen) {
     const tt_cfg * f = &c->cfg;
     const int64_t H = f->hidden, hd = f->head_dim, nh = f->heads, nkh = f->kv_heads, E = f->experts,
                   K = f->top_k, kvd = nkh * hd, qd = nh * hd;
@@ -126,12 +148,18 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     struct ggml_tensor * tpos = ggml_new_tensor_1d(g, GGML_TYPE_I32, n);
     struct ggml_tensor * tmask = ggml_new_tensor_2d(g, GGML_TYPE_F16, n_kv, n);
     ggml_set_input(tx); ggml_set_input(trow); ggml_set_input(tpos); ggml_set_input(tmask);
+    struct ggml_tensor * tem = NULL, * omid = NULL, * oend = NULL;
+    if (stop >= 0) { tem = ggml_new_tensor_2d(g, GGML_TYPE_F32, 1, E); ggml_set_input(tem); }
+    const int64_t l_end = stop >= 0 ? stop + 1 : f->layers;
     struct ggml_tensor ** osel = calloc((size_t)f->layers, sizeof *osel);
     struct ggml_tensor ** ow = calloc((size_t)f->layers, sizeof *ow);
+    struct ggml_tensor ** ohs = calloc((size_t)f->layers, sizeof *ohs);
+    if (l0 < 0 || l0 > f->layers || (stop >= 0 && (stop < l0 || stop >= f->layers || !emask || !stop_out))) { tt_err(err, errlen, "bad first layer"); free(osel); free(ow); free(ohs); ggml_free(g); return -1; }
 
     struct ggml_tensor * hs = tx;
     const float kq_scale = 1.0f / sqrtf((float)hd);
-    for (int64_t l = 0; l < f->layers; l++) {
+    for (int64_t l = l0; l < l_end; l++) {
+        if (hs_out && l > l0) { ohs[l] = hs; ggml_set_output(hs); }
         struct ggml_tensor * cur = ggml_mul(g, ggml_rms_norm(g, hs, f->eps), W(c, l, K_ATTN_NORM));
         struct ggml_tensor * q = ggml_mul_mat(g, W(c, l, K_WQ), cur); // [qd, n]
         struct ggml_tensor * k = ggml_mul_mat(g, W(c, l, K_WK), cur); // [kvd, n]
@@ -173,6 +201,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             att = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, kqv, 0, 2, 1, 3)), qd, n);
         }
         hs = ggml_add(g, hs, ggml_mul_mat(g, W(c, l, K_WO), att));
+        if (l == stop) { omid = hs; ggml_set_output(omid); }
 
         cur = ggml_mul(g, ggml_rms_norm(g, hs, f->eps), W(c, l, K_FFN_NORM));
         struct ggml_tensor * lg = ggml_mul_mat(g, W(c, l, K_ROUTER), cur); // [E, n]
@@ -194,28 +223,42 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         // the routing goes into the graph now, before the experts, so its nodes stay in the order
         // llama.cpp's graph has (softmax, reshape, argsort, view, get_rows) and the Vulkan backend
         // runs them as one fused top-k step (llama-graph.cpp does the same)
+        if (l == stop) {
+            // this round's experts only: the others get weight 0
+            struct ggml_tensor * sm = ggml_cont(g, s);
+            struct ggml_tensor * m = ggml_get_rows(g, tem, ggml_reshape_1d(g, sm, K * n));
+            wsel = ggml_mul(g, wsel, ggml_reshape_3d(g, m, 1, K, n));
+        }
         ggml_build_forward_expand(gf, wsel);
         struct ggml_tensor * c3 = ggml_reshape_3d(g, cur, H, 1, n);
-        struct ggml_tensor * gt = ggml_mul_mat_id(g, W(c, l, K_GATE), c3, s); // [inter, K, n]
-        struct ggml_tensor * ut = ggml_mul_mat_id(g, W(c, l, K_UP), c3, s);
-        struct ggml_tensor * y = ggml_mul_mat_id(g, W(c, l, K_DOWN), ggml_swiglu_split(g, gt, ut), s); // [H, K, n]
+        // with an expert cache the banks hold slots, not experts: look each expert's slot up
+        // (an expert the cache lacks maps to some slot; the caller sees it in sel and reruns)
+        struct ggml_tensor * ids = s, * sc = NULL;
+        if (c->map) {
+            sc = ggml_cont(g, s);
+            ids = ggml_reshape_2d(g, ggml_get_rows(g, c->map[l], ggml_reshape_1d(g, sc, K * n)), K, n);
+        }
+        struct ggml_tensor * gt = ggml_mul_mat_id(g, W(c, l, K_GATE), c3, ids); // [inter, K, n]
+        struct ggml_tensor * ut = ggml_mul_mat_id(g, W(c, l, K_UP), c3, ids);
+        struct ggml_tensor * y = ggml_mul_mat_id(g, W(c, l, K_DOWN), ggml_swiglu_split(g, gt, ut), ids); // [H, K, n]
         y = ggml_mul(g, y, wsel);
         struct ggml_tensor * moe = ggml_view_2d(g, y, H, n, y->nb[2], 0);
         for (int64_t j = 1; j < K; j++)
             moe = ggml_add(g, moe, ggml_view_2d(g, y, H, n, y->nb[2], j * y->nb[1]));
         if (K == 1) moe = ggml_cont(g, moe);
         hs = ggml_add(g, hs, moe);
+        if (l == stop) { oend = hs; ggml_set_output(oend); ggml_build_forward_expand(gf, oend); }
         if (sel) {
             // ids are a view of the argsort, which the allocator would reuse, so they are copied;
             // the weights are read in place when they are a tensor of their own
-            osel[l] = ggml_cont(g, s);
+            osel[l] = sc ? sc : ggml_cont(g, s);
             ow[l] = wsel->view_src ? ggml_cont(g, wsel) : wsel;
             ggml_set_output(osel[l]); ggml_set_output(ow[l]);
             ggml_build_forward_expand(gf, osel[l]); ggml_build_forward_expand(gf, ow[l]);
         }
     }
     struct ggml_tensor * out = NULL;
-    if (logits_rows > 0) {
+    if (logits_rows > 0 && stop < 0) {
         struct ggml_tensor * fin = hs;
         if (logits_rows == 1 && n > 1) fin = ggml_view_2d(g, hs, H, 1, hs->nb[1], (size_t)(n - 1) * hs->nb[1]);
         fin = ggml_mul(g, ggml_rms_norm(g, fin, f->eps), W(c, f->layers, G_OUT_NORM));
@@ -246,7 +289,10 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
                o_mask = o_pos + ggml_nbytes(tpos), o_sel = GGML_PAD(o_mask + ggml_nbytes(tmask), 64),
                o_w = o_sel + (sel ? (size_t)f->layers * n * K * sizeof(int32_t) : 0),
                o_lg = o_w + (sel ? (size_t)f->layers * n * K * sizeof(float) : 0),
-               total = o_lg + (out ? ggml_nbytes(out) : 0);
+               o_hs = GGML_PAD(o_lg + (out ? ggml_nbytes(out) : 0), 64),
+               o_st = o_hs + (hs_out ? (size_t)f->layers * n * H * sizeof(float) : 0),
+               o_em = o_st + (stop >= 0 ? 2 * (size_t)n * H * sizeof(float) : 0),
+               total = o_em + (stop >= 0 ? (size_t)E * sizeof(float) : 0);
         if (!c->pin || ggml_backend_buffer_get_size(c->pin) < total) {
             if (c->pin) ggml_backend_buffer_free(c->pin);
             ggml_backend_buffer_type_t ht = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(c->backend));
@@ -260,26 +306,42 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         for (int i = 0; i < n; i++) pos[i] = (int32_t)(rows[i] - kv_off);
         memcpy(b + o_mask, mask, ggml_nbytes(tmask));
         ggml_backend_tensor_set_async(c->backend, tx, b + o_x, 0, ggml_nbytes(tx));
-        ggml_backend_tensor_set_async(c->backend, trow, b + o_row, 0, ggml_nbytes(trow));
-        ggml_backend_tensor_set_async(c->backend, tpos, b + o_pos, 0, ggml_nbytes(tpos));
-        ggml_backend_tensor_set_async(c->backend, tmask, b + o_mask, 0, ggml_nbytes(tmask));
+        // a pass of the output head alone (l0 == layers) uses no rows, positions or mask
+        if (trow->data) ggml_backend_tensor_set_async(c->backend, trow, b + o_row, 0, ggml_nbytes(trow));
+        if (tpos->data) ggml_backend_tensor_set_async(c->backend, tpos, b + o_pos, 0, ggml_nbytes(tpos));
+        if (tmask->data) ggml_backend_tensor_set_async(c->backend, tmask, b + o_mask, 0, ggml_nbytes(tmask));
+        if (tem) {
+            memcpy(b + o_em, emask, ggml_nbytes(tem));
+            ggml_backend_tensor_set_async(c->backend, tem, b + o_em, 0, ggml_nbytes(tem));
+        }
         if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) {
             ggml_backend_synchronize(c->backend);
             free(heap); tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done;
         }
-        for (int64_t l = 0; sel && l < f->layers; l++) {
+        for (int64_t l = l0; sel && l < l_end; l++) {
             ggml_backend_tensor_get_async(c->backend, osel[l], b + o_sel + (size_t)l * n * K * sizeof(int32_t), 0, ggml_nbytes(osel[l]));
             ggml_backend_tensor_get_async(c->backend, ow[l], b + o_w + (size_t)l * n * K * sizeof(float), 0, ggml_nbytes(ow[l]));
         }
+        for (int64_t l = l0 + 1; hs_out && l < l_end; l++)
+            ggml_backend_tensor_get_async(c->backend, ohs[l], b + o_hs + (size_t)l * n * H * sizeof(float), 0, ggml_nbytes(ohs[l]));
         if (out) ggml_backend_tensor_get_async(c->backend, out, b + o_lg, 0, ggml_nbytes(out));
+        if (omid) {
+            ggml_backend_tensor_get_async(c->backend, omid, b + o_st, 0, ggml_nbytes(omid));
+            ggml_backend_tensor_get_async(c->backend, oend, b + o_st + ggml_nbytes(omid), 0, ggml_nbytes(oend));
+        }
         ggml_backend_synchronize(c->backend); // the one wait
-        if (sel) memcpy(sel, b + o_sel, o_w - o_sel);
-        if (wts) memcpy(wts, b + o_w, o_lg - o_w);
+        // only layers l0 .. l_end - 1 are written; the rest of the caller's rows stay as they were
+        const size_t ls = (size_t)n * K, lh = (size_t)n * H, nl = (size_t)(l_end - l0);
+        if (sel && nl) memcpy(sel + l0 * ls, b + o_sel + l0 * ls * sizeof(int32_t), nl * ls * sizeof(int32_t));
+        if (wts && nl) memcpy(wts + l0 * ls, b + o_w + l0 * ls * sizeof(float), nl * ls * sizeof(float));
+        if (hs_out && l_end > l0 + 1)
+            memcpy(hs_out + (l0 + 1) * lh, b + o_hs + (l0 + 1) * lh * sizeof(float), (size_t)(l_end - l0 - 1) * lh * sizeof(float));
+        if (omid) memcpy(stop_out, b + o_st, 2 * lh * sizeof(float));
         if (out) memcpy(logits, b + o_lg, ggml_nbytes(out));
         free(heap);
     }
 done:
-    free(osel); free(ow);
+    free(osel); free(ow); free(ohs);
     ggml_free(g);
     return rc;
 }
@@ -291,6 +353,6 @@ void tt_close(tt_ctx * c) {
     if (c->wbuf) ggml_backend_buffer_free(c->wbuf);
     ggml_free(c->wctx);
     ggml_backend_free(c->backend);
-    free(c->w); free(c->kc); free(c->vc);
+    free(c->w); free(c->kc); free(c->vc); free(c->map);
     free(c);
 }
