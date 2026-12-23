@@ -927,6 +927,50 @@ fn priority_floor_caps_starvation() {
 }
 
 #[test]
+fn base_planes_on_the_ssd_give_the_same_logits() {
+    let root = temp_dir("base-ssd");
+    let t = Tiny::new(Family::Qwen3Moe);
+    let out = packed(&root, &t, DType::Q8);
+    let ram = Model::load(&out, 64 << 20, 2, true).unwrap();
+    if tidal_core::panel::isa().is_none() {
+        // the portable kernels read rows, the file on the SSD is interleaved
+        assert!(Model::load_base_on_ssd(&out, 64 << 20, 2, true).is_err());
+        std::fs::remove_dir_all(&root).ok();
+        return;
+    }
+    let run = |m: &Model, decode: Precision| {
+        let opts = RunOpts {
+            decode,
+            prefill_full: decode == Precision::Full,
+            ..Default::default()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks()[..8], &opts, true);
+        for &t in &toks()[8..] {
+            l.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        l
+    };
+    for again in [false, true] {
+        // the second time the interleaved file is there and base.bin is not needed
+        let ssd = Model::load_base_on_ssd(&out, 64 << 20, 2, true).unwrap();
+        assert!(ssd.store.base_on_ssd() && ssd.store.base_bytes_total() == 0);
+        assert_eq!(ssd.store.base_all(), ram.store.base_all());
+        for p in [Precision::Base, Precision::Full] {
+            assert_eq!(run(&ssd, p), run(&ram, p), "{p:?}");
+        }
+        drop(ssd);
+        if !again {
+            std::fs::remove_file(out.join("base.bin")).unwrap();
+        }
+    }
+    // packing into the same directory must not leave the old planes behind
+    pack(&root.join("src"), &out, DType::Q8).unwrap();
+    assert!(!out.join(tidal_core::store::BASE_PANELS).exists());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn reading_ahead_in_prefill_changes_no_result() {
     let root = temp_dir("prefill-ahead");
     let t = Tiny {

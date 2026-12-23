@@ -3,7 +3,8 @@
 ## Storage layout (`tidal pack`)
 
 * `base.bin`: per (layer, expert), the base planes of gate, up and down. Per 64 weights: f16 scale,
-  f16 min and 64 two-bit high codes = 2.5 bits per weight. Loaded whole into RAM.
+  f16 min and 64 two-bit high codes = 2.5 bits per weight. Loaded whole into RAM (or not:
+  [`--base ssd`](#base-planes-on-the-ssd---base-ssd)).
 * `low.bin`: per (layer, expert), the 64 two-bit low codes per group = 2.0 bits per weight, one
   4096-aligned record per expert, read unbuffered.
 * `dense.bin`: attention, embeddings and head as bf16 (exact), Q8, nested 4-bit (both planes in
@@ -316,6 +317,21 @@ overlapped `ReadFile` with `FILE_FLAG_NO_BUFFERING` on Windows. A blocking fetch
 due now; a decode refinement is submitted as read-ahead, which the engine orders behind due reads.
 `TIDAL_IO=direct` switches to Tidal's own positional direct reader, and `TIDAL_IO=3fs` to the DeepSeek
 3FS reader (builds with `--features hf3fs` only; untested without a 3FS cluster).
+
+## Base planes on the SSD (`--base ssd`)
+
+By default every base plane is in RAM, so the smallest machine for a model is one that holds the
+base planes, the dense weights and the KV: about 0.6 of the 4-bit pack for Qwen3-30B-A3B. With `--base ssd` the base
+planes are a read-only memory map of `base.panels.bin` (the same planes, already interleaved for the
+kernels), and the OS decides which experts stay in free RAM, as it does for llama.cpp's mapped
+weights. What Tidal adds is that only the 2-bit half of an expert has to be there, and that the
+engine asks for it early: when a layer's router has run it requests all of that layer's experts,
+and in decode also those that the next layer's router would pick now (the lookahead that the
+refinements use). Refinements keep their own cache, budget and direct reads.
+
+What changes for the user: a base plane that is not there is waited for, so late reads cost time
+and not only precision, and `--budget-mb` does not cover them. The logits are the same as with the
+base in RAM. Results: [bigger than RAM](RESULTS.md#qwen3-30b-a3b-with-the-base-on-the-ssd).
 
 ## Memory lending (`sched.rs`)
 
