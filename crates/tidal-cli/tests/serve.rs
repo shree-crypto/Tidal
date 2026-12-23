@@ -191,9 +191,16 @@ fn stream(port: u16, prompt: &str, n: usize) -> (String, Vec<u64>, Value) {
 
 #[test]
 fn health_completion_and_concurrent_isolated_sessions() {
-    let root = temp_dir("serve");
+    let plain = sessions_together("serve", &["--slots", "4"]);
+    // guessing ahead changes no text
+    let guessed = sessions_together("serve-draft", &["--slots", "4", "--draft", "8"]);
+    assert_eq!(plain, guessed);
+}
+
+fn sessions_together(dir: &str, args: &[&str]) -> Vec<String> {
+    let root = temp_dir(dir);
     let pack = packed(&root);
-    let srv = serve(&root, &pack, &["--slots", "4"]);
+    let srv = serve(&root, &pack, args);
     let p = srv.port;
     let h = health(p);
     assert_eq!(h["status"], "ok");
@@ -259,6 +266,7 @@ fn health_completion_and_concurrent_isolated_sessions() {
     );
     drop(srv);
     std::fs::remove_dir_all(&root).ok();
+    together.into_iter().map(|(text, ..)| text).collect()
 }
 
 #[test]
@@ -457,7 +465,7 @@ fn chat_body(session: Option<&str>, msgs: &Value, n: usize) -> Value {
 fn sessions_park_on_ssd_and_resume_exactly() {
     let root = temp_dir("serve-sess");
     let pack = packed_with(&root, Some(TEMPLATE));
-    let srv = serve(&root, &pack, &["--slots", "2"]);
+    let srv = serve(&root, &pack, &["--slots", "2", "--draft", "8"]);
     let p = srv.port;
     let cache0 = health(p)["expert_cache_bytes"].as_u64().unwrap();
     // turn 1: the agent asks; its slot parks while it would run a tool

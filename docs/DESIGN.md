@@ -362,6 +362,28 @@ vLLM), are kept read-only in a pool (`--prefix-blocks`, default as many as fit 1
 blocks that no session holds are evicted) and are attached to any session whose prompt starts with
 the same tokens. Positions after the shared blocks are private to each session.
 
+## Guessing ahead (`--draft N`)
+
+A text often repeats itself: a tool call copies names and values from the prompt, an edit copies
+the code. `spec.rs` looks up the last 4, 2 or 1 tokens in the text so far and guesses that what
+followed them last time follows again (prompt lookup, Saxena 2023; llama.cpp's `lookup`). The next
+pass runs the new token and up to N guesses together, and every guess the model would have written
+anyway saves a pass. Wrong guesses are dropped with `Session::rollback`.
+
+Checking a guess is not free on a mixture, because each token brings its own experts. So the
+number of guesses is the k with the most expected tokens per second, `(1 + p + ... + p^k)` over
+the time of a pass of k + 1 tokens (the rule of arXiv 2610.34440). Tidal measures both sides while
+it writes: the time of a pass, as a fixed part and a part per further token, and the hit rate `p`,
+kept separately for matches of 1, 2-3, 4-7, 8-15 and 16 or more tokens and updated on every
+token, guessed or not. When guessing does not pay it stops, as in Cascade (arXiv 2506.20675), and because
+hit rates are kept while it is off, it resumes by itself when the text starts repeating.
+
+On the CPU the logits are bit for bit those of one pass per token, so the text cannot change.
+That needed one care: attention has a faster kernel for four or more queries, which rounds the
+last bit of a float differently. Activations are rounded to 8 bits and experts are picked after
+it, so that one bit moved logits by up to 9 and changed 1 of 14 texts. Passes with guesses use the
+one-query kernel. On a GPU, passes of different lengths may round differently.
+
 ## Speed against llama.cpp when everything fits in RAM
 
 Until December 22 Tidal was 1.5x to 3x slower than llama.cpp here. Three things cost the time, in

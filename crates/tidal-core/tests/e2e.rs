@@ -13,6 +13,7 @@ use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, Precision, RefineRank, RunOpts};
 use tidal_core::pack::{pack, pack_with, DType, PackOpts};
 use tidal_core::quant::QuantMethod;
+use tidal_core::spec::Guesser;
 
 fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
     a.len() == b.len()
@@ -602,6 +603,39 @@ fn explicit_prefill_keeps_precision_for_a_single_token_per_session() {
     let second = model.forward(&mut reference, &[9], &full(), false);
     assert!(close(&actual[0], &first, 1e-5));
     assert!(close(&actual[1], &second, 1e-5));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Guessed tokens change how many passes a text takes, not the text, and none stay behind.
+#[test]
+fn guessing_ahead_writes_the_same_text_in_fewer_passes() {
+    let root = temp_dir("guess");
+    let out = packed(&root, &Tiny::new(Family::Olmoe), DType::Q8);
+    let model = Model::load(&out, 64 << 20, 2, false).unwrap();
+    let write = |draft: usize| {
+        let mut s = model.new_session(KvMode::K8V4);
+        let mut g = Guesser::new(draft, &toks());
+        let mut logits = model.forward(&mut s, &toks(), &full(), false);
+        let mut text = Vec::new();
+        let mut rows = Vec::new();
+        for _ in 0..80 {
+            let t = argmax(&logits);
+            text.push(t);
+            logits = model.next_logits(&mut s, t, &full(), &mut g);
+            rows.extend_from_slice(&logits);
+        }
+        s.rollback(s.kv.len - g.held());
+        assert_eq!(s.kv.len, toks().len() + text.len());
+        assert_eq!(s.tokens[toks().len()..], text);
+        (text, rows, g.passes)
+    };
+    let (text, rows, passes) = write(0);
+    let (text8, rows8, passes8) = write(8);
+    assert_eq!(text, text8);
+    assert!(rows == rows8, "the logits are the same to the last bit");
+    assert_eq!(passes, 80);
+    // a tiny random model soon repeats itself, which is what the guesses feed on
+    assert!(passes8 < 70, "{passes8} passes");
     std::fs::remove_dir_all(root).unwrap();
 }
 

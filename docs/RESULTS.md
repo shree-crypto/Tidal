@@ -824,7 +824,8 @@ default, ran four times: 8.12, 8.00, 8.12, 8.04 (mean 8.07).
 - Layer-at-a-time out-of-core prefill (TideKV): base planes are resident and prefill already
   streams each layer's refinements with the pipelined fetch, so peak prefill RAM is the resident
   weights, which a layer-at-a-time prefill would not lower.
-- KV-free verification (VeriCache): Tidal has no speculative decoding or verifier to save KV for.
+- KV-free verification (VeriCache): Tidal had no speculative decoding then. The guesses it has now
+  (`--draft`) are checked with the KV cache the text needs anyway.
 - Idle-time cache upkeep: the idle SSD time in agent workloads is the tool wait, which
   resume-time restore (technique 7) and the early KV restore (#24) already use. Tested with existing
   flags as the closest form, refilling each agent's working set as soon as all agents are paused
@@ -1249,6 +1250,26 @@ perplexity not measured).
 Result: on this VM, under a memory cap, Tidal and llama.cpp Q4_K_M decode at about the same
 speed, and llama.cpp's perplexity is about 5% lower. The December 21 figure of 9.1 tok/s for
 llama.cpp under the cap did not reproduce.
+
+## Guessing ahead (December 23)
+
+`tidal gen --draft 8` against `--draft 0` on the task benchmark's tool calls and code, everything
+in RAM, this VM (4 vCPUs of an Intel Xeon at 2.3 GHz), OLMoE at exact 4-bit, two rounds in opposite order. How it works:
+[DESIGN.md](DESIGN.md#guessing-ahead---draft-n). Raw files: `results/guess-ahead/`.
+
+| Tasks | tokens per pass | tok/s without | tok/s with | same text |
+|---|---|---|---|---|
+| 80 tool calls | 2.2 | 34.2, 33.7 | 38.9, 42.9 | 80 of 80 |
+| 30 code | 1.15 | 34.1, 36.1 | 38.4, 33.5 | 30 of 30 |
+
+So about a fifth faster on tool calls. On code the two rounds disagree in sign: no measurable
+difference. A pass here takes 33 ms at 550 tokens of context and 11 to 15 ms more per guess
+(`examples/passcost.rs`), a third to a half of a pass each, which is why 2.2 tokens per pass buy only that much.
+llama.cpp was not run with its own lookup drafts, so this is no comparison with it.
+
+The whole-pass GPU graph (`--gpu-graph`) runs guesses too; that was checked on software Vulkan
+only, for right answers and not for speed. `tidal run --draft 8` prints what a pass and each
+guess cost on the machine it runs on.
 
 ## Models bigger than memory (December 23, development build)
 
