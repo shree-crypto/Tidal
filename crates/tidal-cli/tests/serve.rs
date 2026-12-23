@@ -530,6 +530,60 @@ fn sessions_park_on_ssd_and_resume_exactly() {
 }
 
 #[test]
+fn a_full_conversation_is_trimmed_and_read_again_during_the_pause() {
+    let root = temp_dir("serve-trim");
+    let pack = packed_with(&root, Some(TEMPLATE));
+    let args = ["--slots", "2", "--ctx", "400", "--max-tokens", "100"];
+    let words = |t: usize, n: usize| -> String {
+        let w = (0..n).map(|i| format!("w{}", (t * 7 + i * 3) % 200 + 20));
+        w.collect::<Vec<_>>().join(" ")
+    };
+    let user = |t: usize, n: usize| json!({"role": "user", "content": words(t, n)});
+    // off by default: a conversation that does not fit is refused
+    let srv = serve(&root, &pack, &args);
+    let body = chat_body(None, &json!([user(0, 420)]), 4);
+    let (code, r) = call(srv.port, "POST", "/v1/chat/completions", Some(&body));
+    assert_eq!(code, 400, "{r}");
+    drop(srv);
+    for ahead in ["on", "off"] {
+        let more = ["--trim-to", "0.6", "--ahead", ahead];
+        let srv = serve(&root, &pack, &[&args[..], &more].concat());
+        let p = srv.port;
+        let mut msgs = vec![user(0, 2)];
+        let (mut last, mut cuts) = (0, 0);
+        for t in 1..20 {
+            let ask = |id| {
+                let body = chat_body(id, &json!(msgs), 40);
+                let (code, r) = call(p, "POST", "/v1/chat/completions", Some(&body));
+                assert_eq!(code, 200, "{r}");
+                r
+            };
+            let r = ask(Some("a"));
+            let u = &r["usage"];
+            let gone = u["tidal_dropped_messages"].as_u64().unwrap_or(0);
+            if gone > last {
+                cuts += 1;
+                let cached = u["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap();
+                let prompt = u["prompt_tokens"].as_u64().unwrap();
+                // on: only the new message and the template's words around it were left to run
+                assert_eq!(prompt - cached <= 24, ahead == "on", "{cached} of {prompt}");
+                // the cut prompt was run exactly: a session that starts with it agrees
+                let cold = ask(None);
+                assert_eq!(cold["choices"][0]["message"], r["choices"][0]["message"]);
+            }
+            last = gone;
+            msgs.push(r["choices"][0]["message"].clone());
+            msgs.push(user(t, 20));
+            wait_for(p, "the session to park", |h| h["sessions_parked"] == 1);
+        }
+        assert!((3..=8).contains(&cuts), "{cuts} cuts");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn a_retry_after_a_dropped_connection_runs_the_job_once() {
     let root = temp_dir("serve-retry");
     let pack = packed_with(&root, Some(TEMPLATE));

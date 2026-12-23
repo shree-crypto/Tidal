@@ -82,6 +82,10 @@ This project includes or builds on third-party work:
      Apache-2.0; also llama.cpp's lookup drafts, MIT), the draft-length rule of "Expert Bytes,
      Kernel Bandwidth and the Best Draft Length" (arXiv 2610.34440), and turning speculation off
      when it does not pay (Cascade, arXiv 2506.20675). No code copied.
+   - ESPA (arXiv 2612.29160): trimming a full conversation rarely and in large steps, reading the
+     next step's experts while a prefill step computes, and dropping the router's lowest choices
+     in decode. Implemented from the paper (its engine's source is not published); see
+     docs/DESIGN.md.
    - Pre-gated MoE and related work: predicting the next layer's experts from the current
      hidden state (Tidal's lookahead).
    - `tidal serve` (crates/tidal-cli/src/server.rs): the request and reply formats of llama.cpp's

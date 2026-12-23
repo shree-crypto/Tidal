@@ -1213,6 +1213,68 @@ Build: main f29117a, same pack as the second build ([runs-after-43/](results/tas
 - With `--kv f32`, one `tidal gen` process over 96 retrieval prompts grew past the VM's 15 GB and
   was killed after 57 prompts; the remaining 39 alone peaked at 10.8 GB.
 
+## ESPA techniques (December 23)
+
+Same VM (4 vCPUs, 4 threads), OLMoE-1B-7B, default-scales pack, against main 53fd736. What each
+technique is and where it comes from: [DESIGN.md](DESIGN.md#what-came-from-espa). Raw files and
+commands: [results/espa/](results/espa/). Not measured on a laptop yet.
+
+**Long chats: `serve --trim-to 0.6` and `--ahead`.** One agent, with a `session_id`, keeps a 2,048-token context full;
+each turn adds a tool result, and the client pauses between turns as a tool run would. On main
+the client has to drop the oldest messages itself on every turn, so the prefix cache never matches
+past the opening. Time to the first token, mean / worst turn:
+
+| Setting | main, client trims each turn | `--trim-to 0.6 --ahead off` | `--trim-to 0.6` |
+|---|---:|---:|---:|
+| 1 agent, all in RAM, 2 s pause | 6.64 / 7.06 s | 1.71 / 5.03 s | 1.28 / 3.38 s |
+| 1 agent, all in RAM, 10 s pause | not run | not run | 0.76 / 0.83 s |
+| 1 agent, 300 MB cache over SSD, 10 s pause | 6.30 / 6.49 s | 1.87 / 5.15 s | 1.07 / 1.13 s |
+| 3 agents, all in RAM, 10 s pause | 19.06 / 19.89 s | 5.11 / 15.16 s | 3.50 / 7.89 s |
+
+The first two columns do no work in the pause, so its length doesn't matter to them.
+
+The cost: a cut drops up to 40% of the old turns at once, so on average the model sees less of the
+chat than with the smallest cut each turn. `usage.tidal_dropped_messages` tells the client how
+much. The work in the pause uses the CPU while the tool runs; a request that arrives waits for at
+most one chunk of it (64 tokens in RAM, 256 over SSD).
+
+**Reading the next layer in prefill: `--prefill-ahead`, on by default.** Exact prefill tok/s with a
+300 MB refinement cache, medians of alternating runs: 32-token prompts 41.6 off, 41.8 on; 128
+tokens 116.0 and 130.2 (+12%); 512 tokens 206.6 and 212.1 (+3%). In an earlier round on a slower
+disk, 32-token prompts gained 19% and 128-token prompts 21% (`pre-v1.jsonl`). With 150 MB the cache
+can't hold two layers and it stays out of the way (108.3 and 109.0); an earlier rule that didn't
+check this lost 26% there (`pre-v1.jsonl`). Outputs in exact mode are identical (tested).
+
+**Fewer experts in decode: `--max-experts N`, off by default.** 4-bit, everything in RAM, medians of
+three rounds; tasks as in the [task benchmark](#task-benchmark-against-llamacpp-december-22):
+
+| Experts per token | Decode tok/s | Perplexity | Tool | Retrieval | Code |
+|---|---:|---:|---:|---:|---:|
+| 8 (all) | 49.1 | 11.29 | 68/80 | 23/24 | 29/30 |
+| 6 | 58.4 (+19%) | 11.70 (+3.6%) | 67/80 | 23/24 | 27/30 |
+| 5 | 61.8 (+26%) | 12.43 (+10%) | 66/80 | 23/24 | 27/30 |
+| 4 | 68.0 (+38%) | 13.59 (+20%) | | | |
+
+Code loses 2 of 30 with 6 or 5 experts (paired interval -16.7 to 0 points), too few tasks to tell
+from chance, so the option stays off. LUMI scales the kept weights up to the original sum; at 6
+experts that gave perplexity 7.93 against 7.66 without (all 8: 7.48; a different text cut).
+
+Checked again after merging main ecca377 (three alternating rounds, 576 scored tokens): decode 52.2
+tok/s on main, 53.0 here and 62.5 with `--max-experts 6`, with the same perplexity as main when the
+option is off; first token after 5.78 s on main and 1.05 s here (1 agent in RAM, 5 s pause here).
+
+**Tried and dropped.**
+
+- *Moving the KV after a cut instead of reading again.* The first token came after 178 ms instead of
+  2,015, but only 20 of 48 lookups in the kept text were right, against 39 when it was read again.
+  The loss grows with the size of the cut: with 1, 5, 15 and 30 of 72 records dropped, 8, 6, 4 and
+  3 of 8 were right (read again: 7 each). After four cuts in a row it was 0 of 6 (read again: 5).
+  Reading the first 32 or 128 moved tokens again didn't help. Perplexity on ordinary text hardly
+  moved (+0.006 nats per token), so perplexity alone hides this. ESPA's paper leaves the effect of
+  moving on answers to future work.
+- *An anchor slot per layer*, never evicted (300 MB cache): perplexity 8.12 and 8.04 without, 8.07
+  and 8.12 with one slot, 8.08 and 8.19 with three. No gain.
+
 ## Not measured yet
 
 - TPU, Trainium/Inferentia (`pjrt`) and 3FS (`hf3fs`) paths: built in CI, never run on that
