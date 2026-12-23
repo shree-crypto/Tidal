@@ -598,11 +598,35 @@ impl Model {
         direct: bool,
     ) -> Result<Self> {
         let meta = PackMeta::load(dir)?;
-        let cfg = meta.config.clone();
-        let layers = layers.unwrap_or(0..cfg.layers);
+        let layers = layers.unwrap_or(0..meta.config.layers);
         let mut store =
             ExpertStore::open_layers(dir, &meta, layers.clone(), cache_bytes, readers, direct)?;
         store.use_panels(panel::isa().is_some());
+        Self::with_store(dir, meta, layers, store)
+    }
+
+    /// Like [`Model::load`], with the base planes left on the SSD
+    /// ([`ExpertStore::open_base_on_ssd`]): RAM must hold only the dense weights, the KV and the
+    /// refinement cache, and whatever is free keeps the base planes used most.
+    pub fn load_base_on_ssd(
+        dir: &Path,
+        cache_bytes: usize,
+        readers: usize,
+        direct: bool,
+    ) -> Result<Self> {
+        let meta = PackMeta::load(dir)?;
+        let layers = 0..meta.config.layers;
+        let store = ExpertStore::open_base_on_ssd(dir, &meta, cache_bytes, readers, direct)?;
+        Self::with_store(dir, meta, layers, store)
+    }
+
+    fn with_store(
+        dir: &Path,
+        meta: PackMeta,
+        layers: std::ops::Range<usize>,
+        store: ExpertStore,
+    ) -> Result<Self> {
+        let cfg = meta.config.clone();
         let (dense, dense_bytes, names) = load_dense(dir, &meta, &layers)?;
         let profile = Profile::load(dir, &cfg)?;
         let hd = cfg.head_dim;
@@ -702,7 +726,10 @@ impl Model {
             "the GPU backend runs whole models only, not a pipeline stage"
         );
         // the GPU code reads the pack's row layout
-        self.store.use_panels(false);
+        anyhow::ensure!(
+            self.store.use_panels(false),
+            "the GPU needs the base planes in RAM (--base ram)"
+        );
         let c = &self.cfg;
         let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
         let shape = crate::experts_gpu::Shape {
@@ -750,7 +777,10 @@ impl Model {
             "the GPU forward pass needs every layer of the model in this process"
         );
         // the graph reads the pack's row layout, not the CPU's interleaved panels
-        self.store.use_panels(false);
+        anyhow::ensure!(
+            self.store.use_panels(false),
+            "the GPU needs the base planes in RAM (--base ram)"
+        );
         let c = &self.cfg;
         let shape = GraphShape {
             vocab: c.vocab,
@@ -1183,6 +1213,19 @@ impl Model {
             };
             (w * w * s) as f64
         };
+
+        // base planes on the SSD: start reading this layer's, and those the next layer probably
+        // needs
+        if self.store.base_on_ssd() {
+            for r in &routes {
+                self.store.base_soon(l, r.iter().map(|&(e, _)| e));
+            }
+            if decode && opts.lookahead && l + 1 < self.layers.end {
+                for r in &self.route(l + 1, x, n) {
+                    self.store.base_soon(l + 1, r.iter().map(|&(e, _)| e));
+                }
+            }
+        }
 
         // lookahead: queue refinements for the predicted top-R experts of the next layer
         if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < self.layers.end {

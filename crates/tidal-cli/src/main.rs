@@ -83,6 +83,11 @@
 //!   --kv k8v4|q4|f32           KV cache format (default k8v4: 8-bit keys, 4-bit values)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
+//!   --base ram|ssd             where the 2-bit base planes live. ssd: for models too big for RAM;
+//!                              the OS keeps the experts in use in free RAM and reads the rest
+//!                              when needed, outside --budget-mb and --mem-gb. The first run
+//!                              writes base.panels.bin into the pack (as large as base.bin, which
+//!                              is then needed only by --base ram). CPU only
 //!   --readers 4                SSD reader threads
 //!   --direct on|off            unbuffered SSD reads (default on)
 //!   --threads N                compute threads (default: all cores)
@@ -241,7 +246,11 @@ fn load_model(a: &Args) -> Result<Model> {
     let cache_bytes = bytes_arg(a, "cache-mb", 1024.0, 1e6)?;
     // `m` is only mutated when the pjrt feature attaches an accelerator
     #[allow(unused_mut)]
-    let mut m = Model::load(
+    let mut m = match a.s("base", "ram").as_str() {
+        "ram" => Model::load,
+        "ssd" => Model::load_base_on_ssd,
+        o => bail!("--base {o}: use ram or ssd"),
+    }(
         &dir,
         cache_bytes,
         a.n("readers", 4usize)?,
@@ -341,13 +350,18 @@ fn load_model(a: &Args) -> Result<Model> {
         bail!("--pjrt {p}: this build has no accelerator plugins (build with --features pjrt on Linux)");
     }
     eprintln!(
-        "loaded {} ({} layers, {} experts, top-{}): dense {:.2} GB, base planes {:.2} GB in RAM, low planes {:.2} GB on SSD (reader: {}, direct I/O: {}), kernels: {}",
+        "loaded {} ({} layers, {} experts, top-{}): dense {:.2} GB, base planes {:.2} GB {}, low planes {:.2} GB on SSD (reader: {}, direct I/O: {}), kernels: {}",
         m.cfg.family,
         m.cfg.layers,
         m.cfg.experts,
         m.cfg.top_k,
         m.dense_bytes() as f64 / 1e9,
-        m.store.base_bytes_total() as f64 / 1e9,
+        m.store.base_all().len() as f64 / 1e9,
+        if m.store.base_on_ssd() {
+            "on SSD (free RAM keeps those in use)"
+        } else {
+            "in RAM"
+        },
         (m.cfg.layers * m.cfg.experts * m.store.low_rec) as f64 / 1e9,
         m.store.io_name(),
         m.store.direct,

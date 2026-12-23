@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Expert store: base planes pinned in RAM, low (refinement) planes read from SSD into a bounded
+//! Expert store: base planes in RAM (or mapped from the SSD, for models too big for that), low (refinement) planes read from SSD into a bounded
 //! cache by background reader threads. Callers never wait for a read in decode: they ask whether a
 //! refinement is ready, and if not they may queue one (subject to the per-token budget) and carry
 //! on with the base plane. Prefill can fetch blocking.
@@ -269,6 +269,100 @@ fn join(
     row
 }
 
+/// Where the base planes are.
+enum BasePlanes {
+    Ram(AlignedBuf),
+    /// Mapped read-only from [`BASE_PANELS`], already interleaved: the OS keeps the experts in use
+    /// in RAM and drops others when memory runs short.
+    Ssd(memmap2::Mmap),
+}
+
+impl BasePlanes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            BasePlanes::Ram(b) => b.as_slice(),
+            BasePlanes::Ssd(m) => m,
+        }
+    }
+}
+
+/// `base.bin` with 16 rows interleaved, as the kernels read it. Written beside `base.bin` the
+/// first time a pack runs with its base planes on the SSD, which then no longer needs `base.bin`.
+pub const BASE_PANELS: &str = "base.panels.bin";
+
+/// Map [`BASE_PANELS`], writing it first if it is not there (a few MB of RAM at a time).
+fn map_base(dir: &Path, rec: usize, len: usize, dims: (usize, usize)) -> Result<memmap2::Mmap> {
+    use rayon::prelude::*;
+    use std::io::{Read, Write};
+    let path = dir.join(BASE_PANELS);
+    if std::fs::metadata(&path).map_or(true, |m| m.len() != len as u64) {
+        let mut f = std::fs::File::open(dir.join("base.bin")).context("open base.bin")?;
+        let have = f.metadata()?.len();
+        anyhow::ensure!(
+            have == len as u64,
+            "base.bin is {have} bytes, expected {len}"
+        );
+        // under another name until it is complete
+        let tmp = dir.join(format!("{BASE_PANELS}.{}.tmp", std::process::id()));
+        let mut write = || -> Result<()> {
+            let mut out = std::fs::File::create(&tmp)?;
+            let mut buf = vec![0u8; rec * 64];
+            let mut left = len;
+            while left > 0 {
+                let n = left.min(buf.len());
+                f.read_exact(&mut buf[..n])?;
+                buf[..n]
+                    .par_chunks_exact_mut(rec)
+                    .for_each(|r| crate::panel::expert_base(r, dims.0, dims.1, true));
+                out.write_all(&buf[..n])?;
+                left -= n;
+            }
+            out.sync_all()?;
+            drop(out);
+            Ok(std::fs::rename(&tmp, &path)?)
+        };
+        write().map_err(|e| {
+            std::fs::remove_file(&tmp).ok();
+            e.context(format!("write {} (needs {len} bytes)", path.display()))
+        })?;
+    }
+    let file = std::fs::File::open(&path)?;
+    // SAFETY: a read-only map; as `open_with` says, pack files must stay unchanged meanwhile.
+    Ok(unsafe { memmap2::Mmap::map(&file)? })
+}
+
+/// Ask the OS to start reading `m[at..at + n]`. Only a hint: whoever needs a page waits for it.
+fn read_soon(m: &memmap2::Mmap, at: usize, n: usize) {
+    #[cfg(unix)]
+    {
+        // one request is cut short at the largest transfer of the device, so ask in pieces
+        const PIECE: usize = 256 << 10;
+        let (mut a, end) = (at & !4095, at + n);
+        while a < end {
+            let _ = m.advise_range(memmap2::Advice::WillNeed, a, PIECE.min(end - a));
+            a += PIECE;
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Range(*const u8, usize);
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn PrefetchVirtualMemory(
+                process: *mut std::ffi::c_void,
+                n: usize,
+                ranges: *const Range,
+                flags: u32,
+            ) -> i32;
+        }
+        let r = Range(m[at..at + n].as_ptr(), n);
+        // SAFETY: one range inside a live map.
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0) };
+    }
+}
+
 /// Expert planes of one pack: base planes in RAM, low planes on SSD behind a bounded cache.
 pub struct ExpertStore {
     /// Number of layers.
@@ -290,7 +384,7 @@ pub struct ExpertStore {
     pub nb: usize,
     /// Bytes of one cache unit: a bundle, or a whole record for a pack without bundles.
     pub unit: usize,
-    base: AlignedBuf,
+    base: BasePlanes,
     base_len: usize,
     /// (hidden, inter) of the experts
     dims: (usize, usize),
@@ -344,6 +438,40 @@ impl ExpertStore {
             readers,
             try_direct,
             magnitude_io,
+            false,
+        )
+    }
+
+    /// Open the store with the base planes left on the SSD, for models whose base planes do not
+    /// fit in RAM. A read that comes late costs time here, not precision. Picks the reader of the
+    /// low planes as [`ExpertStore::open`].
+    pub fn open_base_on_ssd(
+        dir: &Path,
+        meta: &PackMeta,
+        cache_bytes: usize,
+        readers: usize,
+        try_direct: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            crate::panel::isa().is_some()
+                && meta.bundles == 0
+                && crate::panel::fits(meta.config.hidden, meta.config.inter),
+            "base planes on the SSD need the interleaved kernels: x86-64 with AVX2, a pack \
+             without channel bundles, TIDAL_NO_PANELS unset"
+        );
+        let magnitude_io = std::env::var("TIDAL_IO")
+            .map(|v| v != "direct" && v != "3fs")
+            .unwrap_or(true);
+        let all = 0..meta.config.layers;
+        Self::open_range(
+            dir,
+            meta,
+            all,
+            cache_bytes,
+            readers,
+            try_direct,
+            magnitude_io,
+            true,
         )
     }
 
@@ -366,9 +494,11 @@ impl ExpertStore {
             readers,
             try_direct,
             magnitude_io,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_range(
         dir: &Path,
         meta: &PackMeta,
@@ -377,6 +507,7 @@ impl ExpertStore {
         readers: usize,
         try_direct: bool,
         magnitude_io: bool,
+        base_on_ssd: bool,
     ) -> Result<Self> {
         use std::io::{Read, Seek, SeekFrom};
         let cfg = &meta.config;
@@ -398,18 +529,23 @@ impl ExpertStore {
             held.end,
             cfg.layers
         );
-        let mut f = std::fs::File::open(dir.join("base.bin")).context("open base.bin")?;
-        let have = f.metadata()?.len() as usize;
-        anyhow::ensure!(have == want, "base.bin is {have} bytes, expected {want}");
         // layer-major records: a stage reads one contiguous slice
         let lb = cfg.experts * meta.base_rec;
         let base_len = held.len() * lb;
-        let mut base = AlignedBuf::new(base_len);
-        f.seek(SeekFrom::Start((held.start * lb) as u64))?;
-        f.read_exact(&mut base.as_mut_slice()[..base_len])
-            .context("read base.bin")?;
         let dims = (cfg.hidden, cfg.inter);
-        let panels = Arc::new(AtomicBool::new(false));
+        let base = if base_on_ssd {
+            BasePlanes::Ssd(map_base(dir, meta.base_rec, want, dims)?)
+        } else {
+            let mut f = std::fs::File::open(dir.join("base.bin")).context("open base.bin")?;
+            let have = f.metadata()?.len() as usize;
+            anyhow::ensure!(have == want, "base.bin is {have} bytes, expected {want}");
+            let mut base = AlignedBuf::new(base_len);
+            f.seek(SeekFrom::Start((held.start * lb) as u64))?;
+            f.read_exact(&mut base.as_mut_slice()[..base_len])
+                .context("read base.bin")?;
+            BasePlanes::Ram(base)
+        };
+        let panels = Arc::new(AtomicBool::new(base_on_ssd));
         let low = dir.join("low.bin");
         // A short tail read can leave another expert's bytes in a recycled buffer.
         let size = std::fs::metadata(&low).context("stat low.bin")?.len();
@@ -590,8 +726,8 @@ impl ExpertStore {
 
     /// Interleave the base planes in place and hand out low planes the same way, or go back to
     /// rows (the pack's layout, which the GPU code reads). Empties the refinement cache. Returns
-    /// false, changing nothing, if the experts' shape has no interleaved form or the pack has
-    /// channel bundles (their partial records are read row by row).
+    /// false, changing nothing, if the experts' shape has no interleaved form, the pack has
+    /// channel bundles (their partial records are read row by row) or the base is on the SSD.
     pub fn use_panels(&mut self, on: bool) -> bool {
         let (h, i) = self.dims;
         if on == self.panels() {
@@ -600,12 +736,17 @@ impl ExpertStore {
         if !crate::panel::fits(h, i) || self.bundles.is_some() {
             return false;
         }
+        if self.base_on_ssd() {
+            return false;
+        }
         self.clear();
         let pinned: Vec<u32> = self.pinned.drain().map(|(k, _)| k).collect();
         use rayon::prelude::*;
-        self.base.as_mut_slice()[..self.base_len]
-            .par_chunks_exact_mut(self.base_rec)
-            .for_each(|r| crate::panel::expert_base(r, h, i, on));
+        if let BasePlanes::Ram(base) = &mut self.base {
+            base.as_mut_slice()[..self.base_len]
+                .par_chunks_exact_mut(self.base_rec)
+                .for_each(|r| crate::panel::expert_base(r, h, i, on));
+        }
         self.panels.store(on, Relaxed);
         self.pin(&pinned);
         true
@@ -624,9 +765,26 @@ impl ExpertStore {
     pub fn io_name(&self) -> &'static str {
         self.file.name()
     }
-    /// Bytes of base planes held in RAM.
+    /// Bytes of base planes held in RAM: 0 with the base on the SSD, where the OS decides.
     pub fn base_bytes_total(&self) -> usize {
-        self.base_len
+        match self.base {
+            BasePlanes::Ram(_) => self.base_len,
+            BasePlanes::Ssd(_) => 0,
+        }
+    }
+
+    /// Whether the base planes stay on the SSD.
+    pub fn base_on_ssd(&self) -> bool {
+        matches!(self.base, BasePlanes::Ssd(_))
+    }
+
+    /// Start reading these experts' base planes, if they are on the SSD.
+    pub fn base_soon(&self, l: usize, experts: impl Iterator<Item = usize>) {
+        if let BasePlanes::Ssd(m) = &self.base {
+            for e in experts {
+                read_soon(m, (l * self.experts + e) * self.base_rec, self.base_rec);
+            }
+        }
     }
 
     /// The complete refinement planes (row-major) if they are in RAM (marks them recently used).
