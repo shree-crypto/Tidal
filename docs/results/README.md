@@ -30,6 +30,7 @@ All files come from the 4 vCPU cloud VM described in [../RESULTS.md](../RESULTS.
 | `bench.jsonl`, `bench_single.jsonl` | Earlier runs before the kernel work (AVX2 only); kept for history, not cited |
 | `cpu-kernels/` | CPU kernel options (December 22); see [cpu-kernels/README.md](cpu-kernels/README.md) |
 | `ram-speed/` | In-RAM speed against llama.cpp (December 22): `ab-*.txt` alternating runs (`ab.sh`), `before-now.txt` (`rambench`), `llama-amx.txt`, `fetch-ctx1024.txt` (`fetch` prefetches weights, `fetch2` also attention), `fetch-ahead.txt` (`rb-new` before, `rb-fetch` with prefetching), `long-prompts.txt` (prompts of 512 to 4,096 tokens), `kv-formats.txt` (KV formats, long prompts on Marco-Nano), `memory-read.txt`, `quality.jsonl`, `capped.txt` (`capped.sh`) |
+| `big-model-dec23/` | Models bigger than memory (December 23, development build): Qwen3-Next-80B on 16.9 GB (`res80*.jsonl`, `ppl80*`, `cfg80.txt`, `sum.py` makes `summary80.md`), disk speed, Bienenelfe-Mini in RAM and at 5 GB |
 | `escalation/` | Selective escalation (December 22): raw `tidal tasks` output, per-token costs, scores |
 | `task-bench/` | Task benchmark against llama.cpp (December 22); see [task-bench/README.md](task-bench/README.md) |
 
