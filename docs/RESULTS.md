@@ -1218,7 +1218,7 @@ Same VM (4 vCPUs, 4 threads), OLMoE-1B-7B, default-scales pack, against main 53f
 technique is and where it comes from: [DESIGN.md](DESIGN.md#what-came-from-espa). Raw files and
 commands: [results/espa/](results/espa/). Not measured on a laptop yet.
 
-**Long chats: `serve --trim-to 0.6` and `--ahead`.** One agent keeps a 2,048-token context full;
+**Long chats: `serve --trim-to 0.6` and `--ahead`.** One agent, with a `session_id`, keeps a 2,048-token context full;
 each turn adds a tool result, and the client pauses between turns as a tool run would. On main
 the client has to drop the oldest messages itself on every turn, so the prefix cache never matches
 past the opening. Time to the first token, mean / worst turn:

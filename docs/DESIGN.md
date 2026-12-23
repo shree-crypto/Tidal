@@ -140,8 +140,8 @@ are in [RESULTS.md](RESULTS.md#espa-techniques-december-23).
   again, exactly, but while the agent's tool runs: a reply that leaves less than a tenth of the room
   makes the cut at once, not when the next message arrives. Preparing a context ahead of the next
   turn is known from SmoothAgent (arXiv 2607.00151), ReCAP (arXiv 2609.40118) and NVIDIA Dynamo's
-  speculative prefill; here it needs no word from the agent framework and runs only when no
-  request does.
+  speculative prefill; here the client only sends its usual `session_id`, and the work runs only
+  when no request does.
 - **Reading the next layer in prefill (`--prefill-ahead`, default on).** LUMI reads the experts of
   its next wave while the current one computes (appendix A.4). Tidal's prefill runs a layer at a
   time, so the router of layer l+1 on layer l's input predicts the reads instead, when the cache
