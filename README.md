@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <b>Run mixture-of-experts LLMs on a machine with less RAM than the model, without stalling on the SSD.</b>
+  <b>Run mixture-of-experts LLMs that are bigger than your RAM, streaming from the SSD without stalling.</b>
 </p>
 
 <p align="center">
@@ -19,7 +19,9 @@
 
 Tidal is a CPU inference engine for mixture-of-experts (MoE) models, written in Rust. It is built
 for the case most engines handle badly: **the model is bigger than your RAM**, and you still want a
-steady token rate, possibly with several agents sharing the same machine.
+steady token rate, possibly with several agents sharing the same machine. In a development build it
+ran Qwen3-Next-80B (about 46 GB at 4 bits) on a 16.9 GB machine at 5.9 tok/s, against 3.3 for
+llama.cpp on the same machine ([below](#models-bigger-than-memory)).
 
 When the model does not fit, the usual choices are to drop to a much smaller quant (fast, but
 quality falls) or to page weights from the SSD (good quality, but every token waits on the disk).
@@ -35,13 +37,36 @@ Tidal takes a middle path:
 
 ## Results
 
-All numbers below are measured on one 4-core Linux cloud VM (Intel Xeon, AVX2 and AVX-VNNI),
-OLMoE-1B-7B, 4 threads. Perplexity is on the first 12,000 characters of llama.cpp's WikiText-2
-`wiki.test.raw`, context 512, scored the way `llama-perplexity` scores it (lower is better). Raw
-files and methods: [docs/RESULTS.md](docs/RESULTS.md).
+All numbers are measured on 4-core Linux cloud VMs (Intel Xeon), 4 threads, unless a row says
+otherwise. Perplexity is lower-is-better. Raw files and methods: [docs/RESULTS.md](docs/RESULTS.md).
+Losses are listed too; Tidal is not faster everywhere.
 
-**Model bigger than RAM** (process capped at 3.2 GB in a memory cgroup; the Q4 model is 4.2 GB;
-file pages evicted before each run; December 22, commit d0b18f2; two alternating rounds):
+### Models bigger than memory
+
+**Qwen3-Next-80B-A3B-Instruct, 4-bit, about 46 GB, on a 16.9 GB machine** (December 23, 128-token
+prompts, 64 tokens written, medians of 9 warm requests with the lowest and highest; perplexity on
+1,024 tokens of WikiText-2). **Development build:** this used GGUF model support and a paged base
+copy that are not in the downloads yet, so a current build cannot run this model.
+
+| Engine and setting | Writing tok/s | Perplexity |
+|---|---:|---:|
+| llama.cpp Q4_K_M, `--no-repack` (pages from the SSD) | 3.3 (3.0-3.5) | 3.77 |
+| llama.cpp Q4_K_M, default settings (weight repacking on) | exited under memory pressure | |
+| **Tidal, exact 4-bit** | **5.9 (5.3-6.9)** | **3.87** |
+| Tidal, 4-bit within a per-token SSD budget | 8.1 (7.1-8.7) | 4.14 |
+| Tidal, 2-bit only | 10.0 (8.1-11.3) | 5.44 |
+| Tidal, exact 4-bit, process limited to 8 GB | 4.8 (4.5-5.2) | |
+
+That is about 1.8x llama.cpp's speed, at 3% higher perplexity, for a model that does not fit in
+memory, on one machine. llama.cpp's 2-bit file and llama.cpp under the 8 GB limit were not measured.
+Raw: [docs/results/big-model-dec23/](docs/results/big-model-dec23/).
+
+**Bienenelfe-Mini (11.9B mixture), 5 GB of memory** (December 23, development build, 3 rounds):
+Tidal wrote 19.7 to 25.0 tok/s, llama.cpp's Q4_K_M 2.7 to 8.2. But Tidal mixed 2-bit and 4-bit
+experts to fit, so its perplexity was 15.54 against 12.84 for llama.cpp: faster, with worse text.
+
+**OLMoE-1B-7B (4.2 GB at 4 bits), process capped at 3.2 GB** (memory cgroup; file pages evicted
+before each run; December 22, commit d0b18f2; two alternating rounds):
 
 | Engine and setting | Decode tok/s | Perplexity |
 |---|---:|---:|
@@ -79,7 +104,9 @@ laptop's NVMe, so laptop numbers may differ; they are not measured yet.
 | Rate control (`--rate-reservoir 3`), top 2, 300 MB cache, equal SSD bytes | perplexity 8.46 to 8.00 at about 12 MB/token; 7.97 at 23.6 MB/token to 7.84 at 21.8 MB/token |
 | Parity with Hugging Face transformers (OLMoE, exact 4-bit) | same next token on 43 of 43 positions |
 
-**When the whole model fits in RAM** (December 22, same kind of VM, exact 4-bit against Q4_K_M, medians of
+### When the whole model fits in RAM
+
+(December 22, same kind of VM, exact 4-bit against Q4_K_M, medians of
 three alternating rounds, tok/s):
 
 | Model | Work | Tidal before | Tidal now | llama.cpp |
@@ -96,6 +123,15 @@ three alternating rounds, tok/s):
 llama.cpp was built for the CPU's AVX-512 VNNI. These are cloud numbers; the gap on a laptop is
 not measured yet. What changed is in
 [docs/DESIGN.md](docs/DESIGN.md#speed-against-llamacpp-when-everything-fits-in-ram).
+
+**Where Tidal loses or is unproven**
+
+- Text quality: on two Qwen3 mixtures Tidal's 4-bit text is 13% to 18% worse by perplexity than
+  llama.cpp's Q4_K_M (OLMoE 1%). Its 2-bit-only mode is much worse on them.
+- Ordinary (dense) models through the unreleased GGUF support: reading prompts was slower than
+  llama.cpp on 5 of 11 models.
+- GPU, NPU and laptop numbers for the current build are not published yet.
+
 
 ## Download
 
