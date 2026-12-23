@@ -1249,3 +1249,33 @@ perplexity not measured).
 Result: on this VM, under a memory cap, Tidal and llama.cpp Q4_K_M decode at about the same
 speed, and llama.cpp's perplexity is about 5% lower. The December 21 figure of 9.1 tok/s for
 llama.cpp under the cap did not reproduce.
+
+## Models bigger than memory (December 23, development build)
+
+Qwen3-Next-80B-A3B-Instruct (512 experts, 48 layers), packed from the BF16 GGUF into Tidal's 2+2-bit
+layout: base 24.16 GB, refinement 19.33 GB, the rest 2.10 GB. Cloud VM with 16.9 GB of memory, 4 vCPU,
+local disk about 2.4 to 3.0 GB/s ([disk-speed.jsonl](results/big-model-dec23/disk-speed.jsonl)).
+Tidal: development build with the unreleased GGUF model support and `TIDAL_BASE=paged` (the base
+copy is paged from the SSD too). llama.cpp: `llama-server`, Q4_K_M, 4 threads. Each request: a
+128-token prompt, 64 tokens written; 9 warm requests per engine (medians, lowest-highest). Commands:
+[cfg80.txt](results/big-model-dec23/cfg80.txt); summary: [summary80.md](results/big-model-dec23/summary80.md)
+(made by `sum.py` from `res80.jsonl` and `res80-llama.jsonl`).
+
+| Engine | Writing tok/s | Reading tok/s | SSD MB per written token | Perplexity (1,024 tokens) |
+|---|---:|---:|---:|---:|
+| llama.cpp Q4_K_M `--no-repack` | 3.3 (3.0-3.5) | 8.0 (7.0-9.4) | 134 | 3.77 |
+| llama.cpp Q4_K_M, 8 threads | 2.2 (1 run) | 8.2 | 122 | |
+| llama.cpp Q4_K_M, default (repacking on) | exited | | | |
+| Tidal exact 4-bit | 5.9 (5.3-6.9) | 14.3 (12.5-16.1) | 111 | 3.87 |
+| Tidal 4-bit within SSD budget, 1 GB cache | 8.1 (7.1-8.7) | 15.1 (13.8-16.5) | 26 | 4.14 |
+| Tidal 2-bit only | 10.0 (8.1-11.3) | 28.8 (24.7-38.7) | 9 | 5.44 |
+| Tidal exact 4-bit, 12 GB limit | 5.5 (2 runs) | 11.8 | 114 | |
+| Tidal exact 4-bit, 8 GB limit | 4.8 (2 runs) | 11.4 | 150 | |
+| Tidal budget, 8 GB limit | 6.7 (2 runs) | 11.5 | 70 | |
+
+Not measured: llama.cpp's Q2_K file, llama.cpp under the 8 and 12 GB limits, a laptop. A current
+download cannot run this model until the GGUF support is merged.
+
+Bienenelfe-Mini (11.9B mixture) at 5 GB, and in RAM: raw `bienenelfe-lowmem.jsonl` and
+`bienenelfe.jsonl` in the same folder. At 5 GB Tidal wrote 19.7 to 25.0 tok/s against 2.7 to 8.2
+for llama.cpp's Q4_K_M, with perplexity 15.54 against 12.84 (Tidal mixed 2- and 4-bit experts).
