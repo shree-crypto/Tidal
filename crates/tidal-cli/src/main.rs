@@ -104,6 +104,8 @@
 //!                              KV spill/restore are off.
 //!   --gpu-ctx 4096             KV positions per session on the GPU (--gpu-graph)
 //!   --gpu-sessions 1           sessions whose KV the GPU keeps at once; others are replayed
+//!   --gpu-experts 0            experts per layer the GPU holds (0: all); fewer makes a cache that
+//!                              loads missed experts and redoes that layer, for models that do not fit
 //!   --npu on|off|emulate       read prompts with the NPU: the busiest experts of each layer run
 //!                              there, the others on the CPU at the same time (AMD Ryzen AI chips
 //!                              with an XDNA 2 NPU, Windows, builds with --features npu). emulate:
@@ -311,7 +313,11 @@ fn load_model(a: &Args) -> Result<Model> {
         #[cfg(feature = "ggml-gpu")]
         {
             let ctx = a.n("gpu-ctx", 4096usize)?;
-            match m.enable_gpu_graph(ctx, a.n("gpu-sessions", 1usize)?) {
+            match m.enable_gpu_graph(
+                ctx,
+                a.n("gpu-sessions", 1usize)?,
+                a.n("gpu-experts", 0usize)?,
+            ) {
                 Ok(info) => {
                     eprintln!("gpu: {info}");
                     #[cfg(feature = "gpu-any")]
@@ -600,6 +606,7 @@ fn cmd_run(a: &Args) -> Result<()> {
         100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
         (m.store.stats.bytes_read.load(Relaxed) - b0) as f64 / 1e6 / (out.len().max(1)) as f64
     );
+    print_gpu_cache(&m);
     Ok(())
 }
 
@@ -651,6 +658,15 @@ fn cmd_pass_cost(a: &Args) -> Result<()> {
         serde_json::json!({"prompt_len": plen, "reps": reps, "mode": a.s("mode", "tidal"), "passes": rows})
     );
     Ok(())
+}
+
+fn print_gpu_cache(m: &Model) {
+    if let Some((evals, passes, loads)) = m.gpu_cache_stats() {
+        eprintln!(
+            "GPU expert cache: {evals} batches took {passes} passes ({:.2} each), {loads} experts loaded",
+            passes as f64 / evals.max(1) as f64
+        );
+    }
 }
 
 fn cmd_logits(a: &Args) -> Result<()> {
@@ -802,6 +818,7 @@ fn cmd_ppl(a: &Args) -> Result<()> {
             .map(|&(c, r)| (1000.0 * r as f64 / c.max(1) as f64).round() / 10.0).collect::<Vec<_>>(),
     });
     println!("{}", res);
+    print_gpu_cache(&m);
     Ok(())
 }
 

@@ -68,7 +68,8 @@ fn gpu_experts_match_cpu() {
 
 /// The whole forward pass on the GPU (`enable_gpu_graph`) matches the CPU: a prefill, then
 /// single-token decode steps, and a second session that takes over the only GPU KV cache, so the
-/// first session's history is replayed.
+/// first session's history is replayed. Also with an expert cache of 2 slots for 4 experts, so
+/// most batches miss experts, redo layers and split.
 #[cfg(feature = "ggml-gpu")]
 #[test]
 fn gpu_graph_matches_cpu() {
@@ -93,7 +94,12 @@ fn gpu_graph_matches_cpu() {
             pack(&src, &out, DType::GgQ8_0).unwrap(); // dense as real packs: ggml blocks
             let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
             let more: Vec<u32> = vec![5, 99, 200];
-            for decode in [Precision::Full, Precision::Base] {
+            for (slots, decode) in [
+                (0usize, Precision::Full),
+                (0, Precision::Base),
+                (2, Precision::Full),
+                (2, Precision::Base),
+            ] {
                 let opts = RunOpts {
                     decode,
                     prefill_full: decode == Precision::Full,
@@ -101,8 +107,9 @@ fn gpu_graph_matches_cpu() {
                 };
                 let cpu = Model::load(&out, 64 << 20, 1, false).unwrap();
                 let mut gpu = Model::load(&out, 64 << 20, 1, false).unwrap();
-                let info = gpu.enable_gpu_graph(64, 1).unwrap();
+                let info = gpu.enable_gpu_graph(64, 1, slots).unwrap();
                 eprintln!("{fam:?} {decode:?} on {info}");
+                let decode = (decode, slots); // shown in every message below
                 let mut a = cpu.new_session(KvMode::F32);
                 let mut b = gpu.new_session(KvMode::F32);
                 let mut la = cpu.forward(&mut a, &toks, &opts, true);
@@ -154,6 +161,14 @@ fn gpu_graph_matches_cpu() {
                     failed.push(format!(
                         "flash {fa} {fam:?} {decode:?}: differ by {d}, top-1 agreed on {same}/{n}"
                     ));
+                }
+                if let Some((evals, passes, loads)) = gpu.graph.as_ref().unwrap().cache_stats() {
+                    eprintln!("  cache: {evals} batches, {passes} passes, {loads} experts loaded");
+                    if passes <= evals || loads == 0 {
+                        failed.push(format!(
+                            "flash {fa} {fam:?} {decode:?}: the cache never missed"
+                        ));
+                    }
                 }
             }
         }
