@@ -1918,7 +1918,10 @@ impl Model {
                 .unwrap_or_else(|e| fail(e));
                 out[s].extend_from_slice(&r.logits);
                 if route {
-                    self.graph_account(&r, part, decode, opts, pc, &refined);
+                    // with an expert cache the pass may have loaded experts: account by what ran
+                    let now = if cached { g.refined() } else { Vec::new() };
+                    let rf = if cached { &now } else { &refined };
+                    self.graph_account(&r, part, decode, opts, pc, rf);
                 } else if decode {
                     self.graph_account_all_refined(part, opts, pc);
                 }
