@@ -1,0 +1,11 @@
+{"pattern": "seq", "block_kb": 1024, "depth": 1, "GB_s": 2.39, "iops": 2281, "ms_each": 0.44}
+{"pattern": "seq", "block_kb": 1024, "depth": 8, "GB_s": 2.88, "iops": 2748, "ms_each": 2.91}
+{"pattern": "rand", "block_kb": 1536, "depth": 1, "GB_s": 2.84, "iops": 1805, "ms_each": 0.55}
+{"pattern": "rand", "block_kb": 1536, "depth": 4, "GB_s": 3.01, "iops": 1913, "ms_each": 2.09}
+{"pattern": "rand", "block_kb": 1536, "depth": 16, "GB_s": 2.71, "iops": 1721, "ms_each": 9.3}
+{"pattern": "rand", "block_kb": 128, "depth": 1, "GB_s": 1.64, "iops": 12483, "ms_each": 0.08}
+{"pattern": "rand", "block_kb": 128, "depth": 4, "GB_s": 2.62, "iops": 20011, "ms_each": 0.2}
+{"pattern": "rand", "block_kb": 128, "depth": 16, "GB_s": 2.41, "iops": 18378, "ms_each": 0.87}
+{"pattern": "rand", "block_kb": 4, "depth": 1, "GB_s": 0.09, "iops": 22206, "ms_each": 0.05}
+{"pattern": "rand", "block_kb": 4, "depth": 4, "GB_s": 0.25, "iops": 62159, "ms_each": 0.06}
+{"pattern": "rand", "block_kb": 4, "depth": 32, "GB_s": 0.19, "iops": 46136, "ms_each": 0.69}

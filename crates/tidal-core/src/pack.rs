@@ -6,6 +6,7 @@
 //!   dense.bin       attention, embeddings, lm_head (bf16, Q8, nested 4-bit or ggml blocks; see
 //!                   [`DType`]); norms and routers f32
 //!   base.bin        per (layer, expert): base planes of gate, up, down  (pinned in RAM at run time)
+//!   base.panels.bin  written by the engine when it first runs with `--base ssd`
 //!   low.bin         per (layer, expert): low planes of gate, up, down, padded to 4096 (read from SSD)
 //!   tokenizer.json  copied from the checkpoint (with tokenizer_config.json and
 //!                   chat_template.jinja, if present)
@@ -482,6 +483,13 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
         );
     }
     std::fs::create_dir_all(out)?;
+    // made from an earlier pack's base.bin (see `store::BASE_PANELS`)
+    match std::fs::remove_file(out.join(crate::store::BASE_PANELS)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("remove the old base.panels.bin")
+        }
+        _ => {}
+    }
     let ck = Checkpoint::open(src)?;
     let t0 = std::time::Instant::now();
 

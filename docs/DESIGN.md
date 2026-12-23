@@ -3,7 +3,8 @@
 ## Storage layout (`tidal pack`)
 
 * `base.bin`: per (layer, expert), the base planes of gate, up and down. Per 64 weights: f16 scale,
-  f16 min and 64 two-bit high codes = 2.5 bits per weight. Loaded whole into RAM.
+  f16 min and 64 two-bit high codes = 2.5 bits per weight. Loaded whole into RAM (or not:
+  [`--base ssd`](#base-planes-on-the-ssd---base-ssd)).
 * `low.bin`: per (layer, expert), the 64 two-bit low codes per group = 2.0 bits per weight, one
   4096-aligned record per expert, read unbuffered.
 * `dense.bin`: attention, embeddings and head as bf16 (exact), Q8, nested 4-bit (both planes in
@@ -121,6 +122,43 @@ bound violated at 1.8% under cancellation); partial-prefix snapshots under a wri
 a 4K suffix costs far more than writing 160 MB on OLMoE); full-prefix replay verification (3.8x to
 5.5x slower than cached decoding in TierKV's own runs); the lab's separate `tidal-native` engine
 (a smaller reimplementation of this one; its HTTP `/completion` server is a candidate follow-up).
+
+### What came from ESPA
+
+ESPA (arXiv 2612.29160, December 2026) runs MoE models larger than memory on NVIDIA and Apple
+machines. Its engine, LUMI, is a compiled download whose source is not published, so these are
+written from the paper; no ESPA code is used. Only methods Tidal lacked were tried. Measurements
+are in [RESULTS.md](RESULTS.md#espa-techniques-december-23).
+
+- **Rare, large cuts (`serve --trim-to 0.6`).** From Log-Structured Context (section 3.3): a full
+  conversation drops its oldest turns down to 60% and keeps that cut until it is full again.
+  Changed for Tidal: ESPA's agent keeps the log; here the cut is a function of the messages alone,
+  so any OpenAI client gets it without a change and the server stores nothing. ESPA has the
+  model summarise what is dropped; Tidal does not.
+- **The cut's prefill during the pause (`serve --ahead`, default on).** ESPA moves the kept KV to
+  its new positions instead of reading the text again, and leaves the effect on answers to future
+  work. Measured here, it halves the correct lookups (see below). So Tidal reads the kept text
+  again, exactly, but while the agent's tool runs: a reply that leaves less than a tenth of the room
+  makes the cut at once, not when the next message arrives. Preparing a context ahead of the next
+  turn is known from SmoothAgent (arXiv 2607.00151), ReCAP (arXiv 2609.40118) and NVIDIA Dynamo's
+  speculative prefill; here the client only sends its usual `session_id`, and the work runs only
+  when no request does.
+- **Reading the next layer in prefill (`--prefill-ahead`, default on).** LUMI reads the experts of
+  its next wave while the current one computes (appendix A.4). Tidal's prefill runs a layer at a
+  time, so the router of layer l+1 on layer l's input predicts the reads instead, when the cache
+  has room for both layers. A wrong guess costs a read, never a wrong result.
+- **Fewer experts in decode (`--max-experts N`, off by default).** LUMI's opt-in lossy mode drops the
+  router's lowest choices. Unlike LUMI, Tidal does not scale up the weights of the rest: on OLMoE,
+  which was trained without renormalisation, that made perplexity worse.
+
+Tried and dropped: **moving the KV after a cut** (rotating each cached key to its new position), **an anchor slot per layer** (never evicting a layer's most used refinements; no
+gain).
+
+Already in Tidal in some form: one contiguous 4 KiB-aligned record per expert read around the OS
+cache, computing on resident experts while misses load, low-bit kernels, and prefix KV reuse. Not
+applicable: GPU-inside-host cache inclusion, copying host hits during SSD reads and CUDA graph
+replay (integrated GPUs share the CPU's memory). Not built: shortening one oversized message by
+extracting sentences.
 
 ## Six techniques from the Tidal techniques study (December 22)
 
@@ -280,6 +318,21 @@ due now; a decode refinement is submitted as read-ahead, which the engine orders
 `TIDAL_IO=direct` switches to Tidal's own positional direct reader, and `TIDAL_IO=3fs` to the DeepSeek
 3FS reader (builds with `--features hf3fs` only; untested without a 3FS cluster).
 
+## Base planes on the SSD (`--base ssd`)
+
+By default every base plane is in RAM, so the smallest machine for a model is one that holds the
+base planes, the dense weights and the KV: about 0.6 of the 4-bit pack for Qwen3-30B-A3B. With `--base ssd` the base
+planes are a read-only memory map of `base.panels.bin` (the same planes, already interleaved for the
+kernels), and the OS decides which experts stay in free RAM, as it does for llama.cpp's mapped
+weights. What Tidal adds is that only the 2-bit half of an expert has to be there, and that the
+engine asks for it early: when a layer's router has run it requests all of that layer's experts,
+and in decode also those that the next layer's router would pick now (the lookahead that the
+refinements use). Refinements keep their own cache, budget and direct reads.
+
+What changes for the user: a base plane that is not there is waited for, so late reads cost time
+and not only precision, and `--budget-mb` does not cover them. The logits are the same as with the
+base in RAM. Results: [bigger than RAM](RESULTS.md#qwen3-30b-a3b-with-the-base-on-the-ssd).
+
 ## Memory lending (`sched.rs`)
 
 Each active agent holds a KV reservation (context length x bytes per token). When an agent pauses,
@@ -361,6 +414,28 @@ Shared prompt prefixes (`tidal bench --prefix-cache on`, after vLLM's prefix cac
 vLLM), are kept read-only in a pool (`--prefix-blocks`, default as many as fit 1 GiB, least recently used
 blocks that no session holds are evicted) and are attached to any session whose prompt starts with
 the same tokens. Positions after the shared blocks are private to each session.
+
+## Guessing ahead (`--draft N`)
+
+A text often repeats itself: a tool call copies names and values from the prompt, an edit copies
+the code. `spec.rs` looks up the last 4, 2 or 1 tokens in the text so far and guesses that what
+followed them last time follows again (prompt lookup, Saxena 2023; llama.cpp's `lookup`). The next
+pass runs the new token and up to N guesses together, and every guess the model would have written
+anyway saves a pass. Wrong guesses are dropped with `Session::rollback`.
+
+Checking a guess is not free on a mixture, because each token brings its own experts. So the
+number of guesses is the k with the most expected tokens per second, `(1 + p + ... + p^k)` over
+the time of a pass of k + 1 tokens (the rule of arXiv 2610.34440). Tidal measures both sides while
+it writes: the time of a pass, as a fixed part and a part per further token, and the hit rate `p`,
+kept separately for matches of 1, 2-3, 4-7, 8-15 and 16 or more tokens and updated on every
+token, guessed or not. When guessing does not pay it stops, as in Cascade (arXiv 2506.20675), and because
+hit rates are kept while it is off, it resumes by itself when the text starts repeating.
+
+On the CPU the logits are bit for bit those of one pass per token, so the text cannot change.
+That needed one care: attention has a faster kernel for four or more queries, which rounds the
+last bit of a float differently. Activations are rounded to 8 bits and experts are picked after
+it, so that one bit moved logits by up to 9 and changed 1 of 14 texts. Passes with guesses use the
+one-query kernel. On a GPU, passes of different lengths may round differently.
 
 ## Speed against llama.cpp when everything fits in RAM
 

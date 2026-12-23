@@ -28,7 +28,7 @@
 //!                Expert read totals include background reads completed during the phase's reported drain time.
 //!   tidal serve  --pack DIR [--port 8080] [--slots 4] [--queue 16] [--ctx 4096] [--max-tokens 512]
 //!                [--deadline-s 600] [--mem-gb G] [--lending on|off] [run options]
-//!                [--chat-template FILE] [--alias NAME]
+//!                [--chat-template FILE] [--alias NAME] [--trim-to 0.6] [--ahead on|off]
 //!                local HTTP server: GET /health, POST /completion (llama.cpp format),
 //!                POST /v1/chat/completions, GET /v1/models (OpenAI format); see docs/SERVER.md
 //!   tidal tasks  --pack DIR --tasks FILE.jsonl --prompt-file FILE --out FILE.jsonl [--max-tokens 64]
@@ -69,6 +69,10 @@
 //!                              per read and run experts on the bundles that have arrived (tidal);
 //!                              0 reads whole records (default)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
+//!   --max-experts N            decode with only the N experts each token's router weighs most
+//!                              (default 0: all it picks); faster, less exact, not with --gpu-graph
+//!   --prefill-ahead on|off     exact prefill: read the next layer's experts while a layer computes
+//!                              (default on; the result is the same)
 //!   --refine-rank profile|gate rank candidates by gate^2 x profile error score (default) or by
 //!                              gate weight; packs without profile.bin always rank by gate
 //!   --rate-reservoir R         rate control: unspent decode budget carries over (up to R tokens'
@@ -84,6 +88,14 @@
 //!   --kv k8v4|q4|f32           KV cache format (default k8v4: 8-bit keys, 4-bit values)
 //!   --cache-mb N               refinement cache size for run/ppl/logits (default 1024)
 //!   --mem-gb G                 bench: engine RAM budget; cache = budget - dense - base - KV - reserve
+//!   --base ram|ssd             where the 2-bit base planes live. ssd: for models too big for RAM;
+//!                              the OS keeps the experts in use in free RAM and reads the rest
+//!                              when needed, outside --budget-mb and --mem-gb. The first run
+//!                              writes base.panels.bin into the pack (as large as base.bin, which
+//!                              is then needed only by --base ram). CPU only
+//!   --draft 0                  run/gen/serve: most tokens guessed ahead per pass, looked up in the
+//!                              text so far; same text, fewer passes, off by itself when it
+//!                              does not pay (0: never guess)
 //!   --readers 4                SSD reader threads
 //!   --direct on|off            unbuffered SSD reads (default on)
 //!   --threads N                compute threads (default: all cores)
@@ -133,6 +145,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
+use tidal_core::spec::Guesser;
 
 /// `tidal CMD --key value ...`; a flag with no value (or followed by another flag) reads as "on".
 struct Args {
@@ -209,6 +222,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         budget_bytes: (a.n("budget-mb", 25.0f64)? * 1e6) as usize,
         wait_us: a.n("wait-us", 2000u64)?,
         lookahead: a.on("lookahead", true),
+        prefill_ahead: a.on("prefill-ahead", true),
         prefetch_hot: a.on("prefetch-hot", true),
         refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))
             .context("--refine-rank must be gate or profile")?,
@@ -220,6 +234,7 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         prefill_tail,
         rate_reservoir: a.n("rate-reservoir", 0.0f32)?,
         rate_eta: a.n("rate-eta", 0.2f32)?,
+        max_experts: a.n("max-experts", 0usize)?,
         hook: None,
         bundle_reads: a.n("bundles", 0usize)?,
     })
@@ -244,7 +259,11 @@ fn load_model(a: &Args) -> Result<Model> {
     let cache_bytes = bytes_arg(a, "cache-mb", 1024.0, 1e6)?;
     // `m` is only mutated when the pjrt feature attaches an accelerator
     #[allow(unused_mut)]
-    let mut m = Model::load(
+    let mut m = match a.s("base", "ram").as_str() {
+        "ram" => Model::load,
+        "ssd" => Model::load_base_on_ssd,
+        o => bail!("--base {o}: use ram or ssd"),
+    }(
         &dir,
         cache_bytes,
         a.n("readers", 4usize)?,
@@ -310,6 +329,10 @@ fn load_model(a: &Args) -> Result<Model> {
         );
     }
     if a.on("gpu-graph", false) {
+        anyhow::ensure!(
+            a.n("max-experts", 0usize)? == 0,
+            "--max-experts does not work with --gpu-graph, whose graph runs every chosen expert"
+        );
         #[cfg(feature = "ggml-gpu")]
         {
             let ctx = a.n("gpu-ctx", 4096usize)?;
@@ -348,13 +371,18 @@ fn load_model(a: &Args) -> Result<Model> {
         bail!("--pjrt {p}: this build has no accelerator plugins (build with --features pjrt on Linux)");
     }
     eprintln!(
-        "loaded {} ({} layers, {} experts, top-{}): dense {:.2} GB, base planes {:.2} GB in RAM, low planes {:.2} GB on SSD (reader: {}, direct I/O: {}), kernels: {}",
+        "loaded {} ({} layers, {} experts, top-{}): dense {:.2} GB, base planes {:.2} GB {}, low planes {:.2} GB on SSD (reader: {}, direct I/O: {}), kernels: {}",
         m.cfg.family,
         m.cfg.layers,
         m.cfg.experts,
         m.cfg.top_k,
         m.dense_bytes() as f64 / 1e9,
-        m.store.base_bytes_total() as f64 / 1e9,
+        m.store.base_all().len() as f64 / 1e9,
+        if m.store.base_on_ssd() {
+            "on SSD (free RAM keeps those in use)"
+        } else {
+            "in RAM"
+        },
         (m.cfg.layers * m.cfg.experts * m.store.low_rec) as f64 / 1e9,
         m.store.io_name(),
         m.store.direct,
@@ -540,7 +568,7 @@ fn cmd_gen(a: &Args) -> Result<()> {
         base: opts,
     };
     let mut out = std::io::BufWriter::new(std::fs::File::create(a.req("out")?)?);
-    tasks::gen(&r, &prompts, &mut out)
+    tasks::gen(&r, &prompts, a.n("draft", 0)?, &mut out)
 }
 
 fn cmd_bundle_order(a: &Args) -> Result<()> {
@@ -579,6 +607,7 @@ fn cmd_run(a: &Args) -> Result<()> {
     let tp = t0.elapsed().as_secs_f64();
     let b0 = m.store.stats.bytes_read.load(Relaxed);
     let mut out = Vec::new();
+    let mut guess = Guesser::new(a.n("draft", 0)?, &ids);
     let t1 = Instant::now();
     for _ in 0..n {
         let t = argmax(&logits);
@@ -586,7 +615,7 @@ fn cmd_run(a: &Args) -> Result<()> {
             break;
         }
         out.push(t);
-        logits = m.forward(&mut s, &[t], &opts, false);
+        logits = m.next_logits(&mut s, t, &opts, &mut guess);
     }
     let td = t1.elapsed().as_secs_f64();
     println!(
@@ -606,6 +635,16 @@ fn cmd_run(a: &Args) -> Result<()> {
         100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
         (m.store.stats.bytes_read.load(Relaxed) - b0) as f64 / 1e6 / (out.len().max(1)) as f64
     );
+    if guess.guessed > 0 {
+        let (one, more) = guess.cost();
+        eprintln!(
+            "{} passes, {} tokens guessed; a pass takes {:.1} ms and {:.1} ms more per guess",
+            guess.passes,
+            guess.guessed,
+            one * 1e3,
+            more * 1e3
+        );
+    }
     print_gpu_cache(&m);
     Ok(())
 }

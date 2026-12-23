@@ -5,10 +5,15 @@
 
 mod common;
 
+#[cfg(feature = "ggml-gpu")]
+use common::next_logits_untimed;
+
 use common::{max_rel_diff, temp_dir, write_checkpoint, Family, Tiny};
 use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, Precision, RunOpts};
 use tidal_core::pack::{pack, DType};
+#[cfg(feature = "ggml-gpu")]
+use tidal_core::spec::Guesser;
 
 /// TIDAL_GPU_BACKEND picks ggml or wgpu when both are built (default: auto, ggml first)
 fn backend() -> String {
@@ -130,13 +135,21 @@ fn gpu_graph_matches_cpu() {
                 b.rollback(keep);
                 la.extend(cpu.forward(&mut a, &[3], &opts, false));
                 lb.extend(gpu.forward(&mut b, &[3], &opts, false));
+                // the same through the guesser, on a text that repeats: fewer passes than tokens
+                let mut g = Guesser::new(4, &toks);
+                let text = [5u32, 99, 200, 7].repeat(5);
+                for &t in &text {
+                    la.extend(cpu.forward(&mut a, &[t], &opts, false));
+                    lb.extend(next_logits_untimed(&gpu, &mut b, t, &opts, &mut g));
+                }
+                assert!(g.passes < text.len() as u64, "{} passes", g.passes);
                 let dg = max_rel_diff(&ga, &gb);
                 if dg >= 0.08 {
                     failed.push(format!(
                         "flash {fa} {fam:?} {decode:?}: guess check differs by {dg}"
                     ));
                 }
-                let n = toks.len() + more.len() + 1;
+                let n = toks.len() + more.len() + 1 + text.len();
                 let v = la.len() / n;
                 let rows: Vec<String> = (0..n)
                     .map(|i| {
@@ -157,7 +170,8 @@ fn gpu_graph_matches_cpu() {
                 // both sides quantise activations to 8 bits for the Q8_0 matmuls, each its own
                 // way, so the tolerance is wider than the experts-only test's; a wrong kernel
                 // shows up as 0.3 or more
-                if d >= 0.08 || same + 1 < n {
+                // a near tie may fall the other way on one token in 16
+                if d >= 0.08 || same + n.div_ceil(16) < n {
                     failed.push(format!(
                         "flash {fa} {fam:?} {decode:?}: differ by {d}, top-1 agreed on {same}/{n}"
                     ));

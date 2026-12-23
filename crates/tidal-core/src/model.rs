@@ -14,7 +14,7 @@ use crate::quant::{self, Dense, Xq};
 use crate::store::ExpertStore;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -92,6 +92,9 @@ pub struct RunOpts {
     /// predict the next layer's experts with its router on the current hidden state and queue
     /// their refinements one layer early (pre-gating; prior art, used here to hide read latency)
     pub lookahead: bool,
+    /// exact prefill: while a layer computes, read the experts its input predicts for the next
+    /// layer. Changes when planes are read, never what is computed.
+    pub prefill_ahead: bool,
     /// spend budget left after a pass on the highest-gate-mass experts not yet cached (needs
     /// `ExpertStore::track_mass`; APRO-MoE's higher-precision set, filled incrementally)
     pub prefetch_hot: bool,
@@ -126,6 +129,9 @@ pub struct RunOpts {
     /// Step size of the price update, as a share of the mean candidate value per unit of
     /// relative overspend.
     pub rate_eta: f32,
+    /// decode: run only each token's this many experts with the highest gate weights (0: all the
+    /// router picks). Faster and less exact; the gate weights of the rest are not made up for.
+    pub max_experts: usize,
     /// Research hook called at every MoE layer (see [`MoeHook`]). `None` in normal runs.
     pub hook: Option<Hook>,
     /// Channel bundles (Tidal mode, bundle packs only): extend a missing or partial refinement
@@ -171,6 +177,7 @@ impl Default for RunOpts {
             budget_bytes: 25_000_000,
             wait_us: 2000,
             lookahead: true,
+            prefill_ahead: true,
             prefetch_hot: true,
             refine_rank: RefineRank::Profile,
             use_resident: true,
@@ -181,6 +188,7 @@ impl Default for RunOpts {
             prefill_tail: 0,
             rate_reservoir: 0.0,
             rate_eta: 0.2,
+            max_experts: 0,
             hook: None,
             bundle_reads: 0,
         }
@@ -598,11 +606,35 @@ impl Model {
         direct: bool,
     ) -> Result<Self> {
         let meta = PackMeta::load(dir)?;
-        let cfg = meta.config.clone();
-        let layers = layers.unwrap_or(0..cfg.layers);
+        let layers = layers.unwrap_or(0..meta.config.layers);
         let mut store =
             ExpertStore::open_layers(dir, &meta, layers.clone(), cache_bytes, readers, direct)?;
         store.use_panels(panel::isa().is_some());
+        Self::with_store(dir, meta, layers, store)
+    }
+
+    /// Like [`Model::load`], with the base planes left on the SSD
+    /// ([`ExpertStore::open_base_on_ssd`]): RAM must hold only the dense weights, the KV and the
+    /// refinement cache, and whatever is free keeps the base planes used most.
+    pub fn load_base_on_ssd(
+        dir: &Path,
+        cache_bytes: usize,
+        readers: usize,
+        direct: bool,
+    ) -> Result<Self> {
+        let meta = PackMeta::load(dir)?;
+        let layers = 0..meta.config.layers;
+        let store = ExpertStore::open_base_on_ssd(dir, &meta, cache_bytes, readers, direct)?;
+        Self::with_store(dir, meta, layers, store)
+    }
+
+    fn with_store(
+        dir: &Path,
+        meta: PackMeta,
+        layers: std::ops::Range<usize>,
+        store: ExpertStore,
+    ) -> Result<Self> {
+        let cfg = meta.config.clone();
         let (dense, dense_bytes, names) = load_dense(dir, &meta, &layers)?;
         let profile = Profile::load(dir, &cfg)?;
         let hd = cfg.head_dim;
@@ -702,7 +734,10 @@ impl Model {
             "the GPU backend runs whole models only, not a pipeline stage"
         );
         // the GPU code reads the pack's row layout
-        self.store.use_panels(false);
+        anyhow::ensure!(
+            self.store.use_panels(false),
+            "the GPU needs the base planes in RAM (--base ram)"
+        );
         let c = &self.cfg;
         let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
         let shape = crate::experts_gpu::Shape {
@@ -757,7 +792,10 @@ impl Model {
             "the GPU forward pass needs every layer of the model in this process"
         );
         // the graph reads the pack's row layout, not the CPU's interleaved panels
-        self.store.use_panels(false);
+        anyhow::ensure!(
+            self.store.use_panels(false),
+            "the GPU needs the base planes in RAM (--base ram)"
+        );
         let c = &self.cfg;
         let shape = GraphShape {
             vocab: c.vocab,
@@ -1141,6 +1179,9 @@ impl Model {
                 return y;
             }
         }
+        if decode && opts.max_experts > 0 {
+            routes.iter_mut().for_each(|r| r.truncate(opts.max_experts));
+        }
         // routes are sorted by gate weight; the frequency policy votes only for the top few
         let vote = self.store.vote_top();
         self.store
@@ -1202,6 +1243,19 @@ impl Model {
             (w * w * s) as f64
         };
 
+        // base planes on the SSD: start reading this layer's, and those the next layer probably
+        // needs
+        if self.store.base_on_ssd() {
+            for r in &routes {
+                self.store.base_soon(l, r.iter().map(|&(e, _)| e));
+            }
+            if decode && opts.lookahead && l + 1 < self.layers.end {
+                for r in &self.route(l + 1, x, n) {
+                    self.store.base_soon(l + 1, r.iter().map(|&(e, _)| e));
+                }
+            }
+        }
+
         // lookahead: queue refinements for the predicted top-R experts of the next layer
         if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < self.layers.end {
             let pred = self.route(l + 1, x, n);
@@ -1236,6 +1290,17 @@ impl Model {
             // queue every read first so the reader threads work in parallel
             for &e in by_e.keys() {
                 self.store.request(l, e);
+            }
+            if !decode && opts.prefill_ahead && l + 1 < self.layers.end {
+                // the SSD would sit idle while this layer computes: read what the next layer's
+                // router picks from this layer's input, if the cache has room for both
+                let next = self.route(l + 1, x, n);
+                let next: BTreeSet<usize> = next.iter().flatten().map(|u| u.0).collect();
+                if by_e.len() + next.len() <= self.store.capacity() / rec {
+                    for e in next {
+                        self.store.request(l + 1, e);
+                    }
+                }
             }
         }
         for (e, uses) in by_e {
@@ -2103,7 +2168,7 @@ impl Model {
         opts: &RunOpts,
         all_logits: bool,
     ) -> Vec<Vec<f32>> {
-        self.forward_batch_inner(sessions, toks, opts, all_logits, true)
+        self.forward_batch_inner(sessions, toks, opts, all_logits, Some(false))
     }
 
     /// One forward pass over tokens from several sessions at once (continuous batching, as in
@@ -2117,7 +2182,52 @@ impl Model {
         opts: &RunOpts,
         all_logits: bool,
     ) -> Vec<Vec<f32>> {
-        self.forward_batch_inner(sessions, toks, opts, all_logits, false)
+        self.forward_batch_inner(sessions, toks, opts, all_logits, None)
+    }
+
+    /// As [`Model::forward_batch`], for decode steps that carry guessed tokens
+    /// ([`crate::spec`]): the decode precision and SSD budget apply to every token, although a
+    /// session may have several. Returns the logits of every token.
+    pub fn decode_batch(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        opts: &RunOpts,
+    ) -> Vec<Vec<f32>> {
+        self.forward_batch_inner(sessions, toks, opts, true, Some(true))
+    }
+
+    /// The logits after `t`, the token just written: from the last pass if it guessed `t`, or
+    /// else from a pass over `t` and new guesses. On the CPU
+    /// the logits are bit for bit what one pass per token gives (in Tidal mode, up to which
+    /// refinements arrive in time, as always); a GPU may round a longer pass differently.
+    /// Call [`Session::rollback`] with [`crate::spec::Guesser::held`] tokens fewer when done
+    /// before the session is used in another way.
+    pub fn next_logits(
+        &self,
+        sess: &mut Session,
+        t: u32,
+        opts: &RunOpts,
+        g: &mut crate::spec::Guesser,
+    ) -> Vec<f32> {
+        let len = sess.kv.len - g.held();
+        if let Some(logits) = g.ready(t) {
+            return logits;
+        }
+        // shortcut: the session's working set (`mass`) keeps the rejected guesses' gate mass; it
+        // only ranks reads ahead, and decays within some tens of tokens
+        sess.rollback(len);
+        #[allow(unused_mut)]
+        let mut ctx = self.cfg.max_ctx;
+        #[cfg(feature = "ggml-gpu")]
+        if let Some(gpu) = &self.graph {
+            ctx = ctx.min(gpu.ctx_len);
+        }
+        let toks = g.plan(t, ctx.saturating_sub(len + 1));
+        let batch: Vec<(usize, u32)> = toks.iter().map(|&t| (0, t)).collect();
+        let t0 = Instant::now();
+        let rows = self.decode_batch(&mut [sess], &batch, opts).pop().unwrap();
+        g.ran(&toks, rows, Some(t0.elapsed().as_secs_f64()))
     }
 
     fn forward_batch_inner(
@@ -2126,9 +2236,9 @@ impl Model {
         toks: &[(usize, u32)],
         opts: &RunOpts,
         all_logits: bool,
-        force_prefill: bool,
+        decode: Option<bool>,
     ) -> Vec<Vec<f32>> {
-        match self.forward_stage(sessions, toks, None, opts, all_logits, force_prefill) {
+        match self.forward_stage(sessions, toks, None, opts, all_logits, decode) {
             StageOut::Logits(v) => v,
             StageOut::Hidden(_) => panic!(
                 "this model holds layers {}..{} of {}; run it through forward_stage",
@@ -2141,9 +2251,9 @@ impl Model {
     /// this stage's first layer (`[toks.len(), hidden]`), or `None` on the first stage, which
     /// embeds the tokens. A stage that ends before the last layer returns the hidden state
     /// leaving it; the last stage returns logits. Each stage keeps the KV of its own layers in
-    /// its sessions, so only `hidden` floats per token cross a stage boundary. `force_prefill`
-    /// applies the prefill precision policy even to one token per session, as
-    /// [`Model::prefill_batch`] does.
+    /// its sessions, so only `hidden` floats per token cross a stage boundary. `decode` says
+    /// whether the decode or the prefill precision policy applies; `None` picks decode for one
+    /// token per session and prefill otherwise.
     pub fn forward_stage(
         &self,
         sessions: &mut [&mut Session],
@@ -2151,7 +2261,7 @@ impl Model {
         input: Option<&[f32]>,
         opts: &RunOpts,
         all_logits: bool,
-        force_prefill: bool,
+        decode: Option<bool>,
     ) -> StageOut {
         let cfg = &self.cfg;
         let n = toks.len();
@@ -2166,8 +2276,8 @@ impl Model {
                 p
             })
             .collect();
-        // one token per session is decode; anything longer is prefill
-        let decode = !force_prefill && count.iter().all(|&c| c <= 1);
+        // unless the caller says, one token per session is decode; anything longer is prefill
+        let decode = decode.unwrap_or_else(|| count.iter().all(|&c| c <= 1));
         // the per-token SSD budget scales with the batch in decode; prefill gets one token's worth
         let total = if decode {
             opts.budget_bytes.saturating_mul(n)
@@ -2325,7 +2435,7 @@ impl Model {
                         x.copy_from_slice(&q[at(i)..at(i) + hd]);
                     }
                     let kv = &sessions[toks[r.start].0].kv;
-                    kv.attend_run(kl, qh, h, cfg.heads, pos[r.start] + 1, out);
+                    kv.attend_run(kl, qh, h, cfg.heads, pos[r.start] + 1, decode, out);
                     for (i, x) in r.zip(out.chunks(hd)) {
                         // SAFETY: head `h` of token `i` in `att`, which holds `n * heads * hd`
                         // floats; no other unit touches it.

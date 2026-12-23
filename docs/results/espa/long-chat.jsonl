@@ -1,0 +1,162 @@
+{"run": "main", "turn": 0, "first_token_s": 6.951, "prompt": 1546, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 1, "first_token_s": 6.691, "prompt": 1536, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 2, "first_token_s": 7.055, "prompt": 1522, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 3, "first_token_s": 7.008, "prompt": 1526, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 4, "first_token_s": 6.536, "prompt": 1508, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 5, "first_token_s": 6.505, "prompt": 1501, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 6, "first_token_s": 6.267, "prompt": 1495, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 7, "first_token_s": 6.734, "prompt": 1483, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 8, "first_token_s": 6.255, "prompt": 1484, "cached": 132, "dropped": 0}
+{"run": "main", "turn": 9, "first_token_s": 6.363, "prompt": 1482, "cached": 132, "dropped": 0}
+{"run": "main", "who": "client", "pause_s": 2.0, "mean_first_token_s": 6.636, "median_s": 6.614, "worst_s": 7.055, "prefilled_tokens": 13763}
+{"run": "trim", "turn": 0, "first_token_s": 0.763, "prompt": 1684, "cached": 1570, "dropped": 0}
+{"run": "trim", "turn": 1, "first_token_s": 0.929, "prompt": 1822, "cached": 1707, "dropped": 0}
+{"run": "trim", "turn": 2, "first_token_s": 4.922, "prompt": 1240, "cached": 132, "dropped": 10}
+{"run": "trim", "turn": 3, "first_token_s": 0.764, "prompt": 1375, "cached": 1263, "dropped": 10}
+{"run": "trim", "turn": 4, "first_token_s": 0.786, "prompt": 1508, "cached": 1398, "dropped": 10}
+{"run": "trim", "turn": 5, "first_token_s": 0.893, "prompt": 1648, "cached": 1531, "dropped": 10}
+{"run": "trim", "turn": 6, "first_token_s": 0.848, "prompt": 1782, "cached": 1671, "dropped": 10}
+{"run": "trim", "turn": 7, "first_token_s": 4.869, "prompt": 1211, "cached": 132, "dropped": 20}
+{"run": "trim", "turn": 8, "first_token_s": 0.831, "prompt": 1348, "cached": 1234, "dropped": 20}
+{"run": "trim", "turn": 9, "first_token_s": 0.759, "prompt": 1482, "cached": 1371, "dropped": 20}
+{"run": "trim", "turn": 10, "first_token_s": 0.781, "prompt": 1615, "cached": 1505, "dropped": 20}
+{"run": "trim", "turn": 11, "first_token_s": 0.943, "prompt": 1753, "cached": 1638, "dropped": 20}
+{"run": "trim", "turn": 12, "first_token_s": 5.031, "prompt": 1220, "cached": 132, "dropped": 30}
+{"run": "trim", "turn": 13, "first_token_s": 0.775, "prompt": 1350, "cached": 1243, "dropped": 30}
+{"run": "trim", "who": "server", "pause_s": 2.0, "mean_first_token_s": 1.707, "median_s": 0.839, "worst_s": 5.031, "prefilled_tokens": 4511}
+{"run": "ahead2", "turn": 0, "first_token_s": 0.772, "prompt": 1684, "cached": 1572, "dropped": 0}
+{"run": "ahead2", "turn": 1, "first_token_s": 0.804, "prompt": 1822, "cached": 1709, "dropped": 0}
+{"run": "ahead2", "turn": 2, "first_token_s": 3.155, "prompt": 1240, "cached": 580, "dropped": 10}
+{"run": "ahead2", "turn": 3, "first_token_s": 0.692, "prompt": 1375, "cached": 1265, "dropped": 10}
+{"run": "ahead2", "turn": 4, "first_token_s": 0.765, "prompt": 1508, "cached": 1400, "dropped": 10}
+{"run": "ahead2", "turn": 5, "first_token_s": 0.832, "prompt": 1648, "cached": 1533, "dropped": 10}
+{"run": "ahead2", "turn": 6, "first_token_s": 0.664, "prompt": 1782, "cached": 1673, "dropped": 10}
+{"run": "ahead2", "turn": 7, "first_token_s": 3.382, "prompt": 1211, "cached": 580, "dropped": 20}
+{"run": "ahead2", "turn": 8, "first_token_s": 0.688, "prompt": 1348, "cached": 1236, "dropped": 20}
+{"run": "ahead2", "turn": 9, "first_token_s": 0.679, "prompt": 1482, "cached": 1373, "dropped": 20}
+{"run": "ahead2", "turn": 10, "first_token_s": 0.853, "prompt": 1615, "cached": 1507, "dropped": 20}
+{"run": "ahead2", "turn": 11, "first_token_s": 0.76, "prompt": 1753, "cached": 1640, "dropped": 20}
+{"run": "ahead2", "turn": 12, "first_token_s": 3.196, "prompt": 1220, "cached": 516, "dropped": 30}
+{"run": "ahead2", "turn": 13, "first_token_s": 0.633, "prompt": 1350, "cached": 1245, "dropped": 30}
+{"run": "ahead2", "who": "server", "pause_s": 2.0, "mean_first_token_s": 1.277, "median_s": 0.768, "worst_s": 3.382, "prefilled_tokens": 3209}
+{"run": "ahead10", "turn": 0, "first_token_s": 0.83, "prompt": 1684, "cached": 1572, "dropped": 0}
+{"run": "ahead10", "turn": 1, "first_token_s": 0.818, "prompt": 1822, "cached": 1709, "dropped": 0}
+{"run": "ahead10", "turn": 2, "first_token_s": 0.722, "prompt": 1240, "cached": 1136, "dropped": 10}
+{"run": "ahead10", "turn": 3, "first_token_s": 0.729, "prompt": 1375, "cached": 1265, "dropped": 10}
+{"run": "ahead10", "turn": 4, "first_token_s": 0.721, "prompt": 1508, "cached": 1400, "dropped": 10}
+{"run": "ahead10", "turn": 5, "first_token_s": 0.748, "prompt": 1648, "cached": 1533, "dropped": 10}
+{"run": "ahead10", "turn": 6, "first_token_s": 0.75, "prompt": 1782, "cached": 1673, "dropped": 10}
+{"run": "ahead10", "turn": 7, "first_token_s": 0.735, "prompt": 1211, "cached": 1103, "dropped": 20}
+{"run": "ahead10", "turn": 8, "first_token_s": 0.738, "prompt": 1348, "cached": 1236, "dropped": 20}
+{"run": "ahead10", "turn": 9, "first_token_s": 0.764, "prompt": 1482, "cached": 1373, "dropped": 20}
+{"run": "ahead10", "turn": 10, "first_token_s": 0.79, "prompt": 1615, "cached": 1507, "dropped": 20}
+{"run": "ahead10", "turn": 11, "first_token_s": 0.817, "prompt": 1753, "cached": 1640, "dropped": 20}
+{"run": "ahead10", "turn": 12, "first_token_s": 0.811, "prompt": 1220, "cached": 1106, "dropped": 30}
+{"run": "ahead10", "turn": 13, "first_token_s": 0.731, "prompt": 1350, "cached": 1245, "dropped": 30}
+{"run": "ahead10", "who": "server", "pause_s": 10.0, "mean_first_token_s": 0.765, "median_s": 0.749, "worst_s": 0.83, "prefilled_tokens": 1540}
+{"run": "ssd-main", "agent": 0, "turn": 0, "first_token_s": 6.35, "prompt": 1546, "cached": 132, "dropped": 0}
+{"run": "ssd-main", "agent": 0, "turn": 1, "first_token_s": 6.45, "prompt": 1536, "cached": 132, "dropped": 0}
+{"run": "ssd-main", "agent": 0, "turn": 2, "first_token_s": 6.029, "prompt": 1522, "cached": 132, "dropped": 0}
+{"run": "ssd-main", "agent": 0, "turn": 3, "first_token_s": 6.488, "prompt": 1526, "cached": 132, "dropped": 0}
+{"run": "ssd-main", "agent": 0, "turn": 4, "first_token_s": 6.203, "prompt": 1508, "cached": 132, "dropped": 0}
+{"run": "ssd-main", "who": "client", "agents": 1, "pause_s": 10.0, "mean_first_token_s": 6.304, "median_s": 6.35, "worst_s": 6.488, "prefilled_tokens": 6978}
+{"run": "ssd-trim", "agent": 0, "turn": 0, "first_token_s": 1.169, "prompt": 1684, "cached": 1570, "dropped": 0}
+{"run": "ssd-trim", "agent": 0, "turn": 1, "first_token_s": 1.095, "prompt": 1822, "cached": 1707, "dropped": 0}
+{"run": "ssd-trim", "agent": 0, "turn": 2, "first_token_s": 5.146, "prompt": 1240, "cached": 132, "dropped": 10}
+{"run": "ssd-trim", "agent": 0, "turn": 3, "first_token_s": 1.078, "prompt": 1375, "cached": 1263, "dropped": 10}
+{"run": "ssd-trim", "agent": 0, "turn": 4, "first_token_s": 1.091, "prompt": 1508, "cached": 1398, "dropped": 10}
+{"run": "ssd-trim", "agent": 0, "turn": 5, "first_token_s": 1.143, "prompt": 1648, "cached": 1531, "dropped": 10}
+{"run": "ssd-trim", "agent": 0, "turn": 6, "first_token_s": 1.148, "prompt": 1782, "cached": 1671, "dropped": 10}
+{"run": "ssd-trim", "agent": 0, "turn": 7, "first_token_s": 4.674, "prompt": 1211, "cached": 132, "dropped": 20}
+{"run": "ssd-trim", "agent": 0, "turn": 8, "first_token_s": 1.074, "prompt": 1348, "cached": 1234, "dropped": 20}
+{"run": "ssd-trim", "agent": 0, "turn": 9, "first_token_s": 1.131, "prompt": 1482, "cached": 1371, "dropped": 20}
+{"run": "ssd-trim", "who": "server", "agents": 1, "pause_s": 10.0, "mean_first_token_s": 1.875, "median_s": 1.137, "worst_s": 5.146, "prefilled_tokens": 3091}
+{"run": "ssd-ahead", "agent": 0, "turn": 0, "first_token_s": 1.074, "prompt": 1684, "cached": 1572, "dropped": 0}
+{"run": "ssd-ahead", "agent": 0, "turn": 1, "first_token_s": 1.126, "prompt": 1822, "cached": 1709, "dropped": 0}
+{"run": "ssd-ahead", "agent": 0, "turn": 2, "first_token_s": 1.063, "prompt": 1240, "cached": 1136, "dropped": 10}
+{"run": "ssd-ahead", "agent": 0, "turn": 3, "first_token_s": 1.069, "prompt": 1375, "cached": 1265, "dropped": 10}
+{"run": "ssd-ahead", "agent": 0, "turn": 4, "first_token_s": 1.08, "prompt": 1508, "cached": 1400, "dropped": 10}
+{"run": "ssd-ahead", "agent": 0, "turn": 5, "first_token_s": 1.082, "prompt": 1648, "cached": 1533, "dropped": 10}
+{"run": "ssd-ahead", "agent": 0, "turn": 6, "first_token_s": 1.106, "prompt": 1782, "cached": 1673, "dropped": 10}
+{"run": "ssd-ahead", "agent": 0, "turn": 7, "first_token_s": 1.011, "prompt": 1211, "cached": 1103, "dropped": 20}
+{"run": "ssd-ahead", "agent": 0, "turn": 8, "first_token_s": 1.033, "prompt": 1348, "cached": 1236, "dropped": 20}
+{"run": "ssd-ahead", "agent": 0, "turn": 9, "first_token_s": 1.041, "prompt": 1482, "cached": 1373, "dropped": 20}
+{"run": "ssd-ahead", "who": "server", "agents": 1, "pause_s": 10.0, "mean_first_token_s": 1.069, "median_s": 1.071, "worst_s": 1.126, "prefilled_tokens": 1100}
+{"run": "3-main", "agent": 1, "turn": 0, "first_token_s": 19.469, "prompt": 1529, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 2, "turn": 0, "first_token_s": 19.475, "prompt": 1581, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 0, "turn": 0, "first_token_s": 19.474, "prompt": 1546, "cached": 132, "dropped": 0}
+{"run": "3-main", "agent": 1, "turn": 1, "first_token_s": 19.893, "prompt": 1545, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 0, "turn": 1, "first_token_s": 19.611, "prompt": 1536, "cached": 132, "dropped": 0}
+{"run": "3-main", "agent": 2, "turn": 1, "first_token_s": 19.771, "prompt": 1588, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 1, "turn": 2, "first_token_s": 18.749, "prompt": 1539, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 2, "turn": 2, "first_token_s": 18.493, "prompt": 1599, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 0, "turn": 2, "first_token_s": 18.62, "prompt": 1522, "cached": 132, "dropped": 0}
+{"run": "3-main", "agent": 1, "turn": 3, "first_token_s": 19.599, "prompt": 1539, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 0, "turn": 3, "first_token_s": 19.332, "prompt": 1526, "cached": 132, "dropped": 0}
+{"run": "3-main", "agent": 2, "turn": 3, "first_token_s": 19.476, "prompt": 1601, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 1, "turn": 4, "first_token_s": 18.116, "prompt": 1537, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 2, "turn": 4, "first_token_s": 17.867, "prompt": 1590, "cached": 141, "dropped": 0}
+{"run": "3-main", "agent": 0, "turn": 4, "first_token_s": 17.995, "prompt": 1508, "cached": 132, "dropped": 0}
+{"run": "3-main", "who": "client", "agents": 3, "pause_s": 10.0, "mean_first_token_s": 19.063, "median_s": 19.469, "worst_s": 19.893, "prefilled_tokens": 21216}
+{"run": "3-trim", "agent": 0, "turn": 0, "first_token_s": 2.509, "prompt": 1684, "cached": 1570, "dropped": 0}
+{"run": "3-trim", "agent": 1, "turn": 0, "first_token_s": 2.511, "prompt": 1660, "cached": 1537, "dropped": 0}
+{"run": "3-trim", "agent": 2, "turn": 0, "first_token_s": 2.507, "prompt": 1713, "cached": 1589, "dropped": 0}
+{"run": "3-trim", "agent": 0, "turn": 1, "first_token_s": 2.873, "prompt": 1822, "cached": 1707, "dropped": 0}
+{"run": "3-trim", "agent": 2, "turn": 1, "first_token_s": 2.85, "prompt": 1860, "cached": 1736, "dropped": 0}
+{"run": "3-trim", "agent": 1, "turn": 1, "first_token_s": 2.863, "prompt": 1806, "cached": 1683, "dropped": 0}
+{"run": "3-trim", "agent": 0, "turn": 2, "first_token_s": 15.162, "prompt": 1240, "cached": 132, "dropped": 10}
+{"run": "3-trim", "agent": 1, "turn": 2, "first_token_s": 15.139, "prompt": 1256, "cached": 141, "dropped": 10}
+{"run": "3-trim", "agent": 2, "turn": 2, "first_token_s": 15.151, "prompt": 1154, "cached": 141, "dropped": 12}
+{"run": "3-trim", "agent": 0, "turn": 3, "first_token_s": 2.46, "prompt": 1375, "cached": 1263, "dropped": 10}
+{"run": "3-trim", "agent": 2, "turn": 3, "first_token_s": 2.186, "prompt": 1298, "cached": 1177, "dropped": 12}
+{"run": "3-trim", "agent": 1, "turn": 3, "first_token_s": 2.33, "prompt": 1399, "cached": 1279, "dropped": 10}
+{"run": "3-trim", "agent": 0, "turn": 4, "first_token_s": 2.478, "prompt": 1508, "cached": 1398, "dropped": 10}
+{"run": "3-trim", "agent": 1, "turn": 4, "first_token_s": 2.451, "prompt": 1537, "cached": 1422, "dropped": 10}
+{"run": "3-trim", "agent": 2, "turn": 4, "first_token_s": 2.468, "prompt": 1438, "cached": 1321, "dropped": 12}
+{"run": "3-trim", "agent": 0, "turn": 5, "first_token_s": 3.165, "prompt": 1648, "cached": 1531, "dropped": 10}
+{"run": "3-trim", "agent": 2, "turn": 5, "first_token_s": 3.137, "prompt": 1581, "cached": 1461, "dropped": 12}
+{"run": "3-trim", "agent": 1, "turn": 5, "first_token_s": 3.154, "prompt": 1674, "cached": 1560, "dropped": 10}
+{"run": "3-trim", "agent": 0, "turn": 6, "first_token_s": 2.952, "prompt": 1782, "cached": 1671, "dropped": 10}
+{"run": "3-trim", "agent": 1, "turn": 6, "first_token_s": 2.922, "prompt": 1816, "cached": 1697, "dropped": 10}
+{"run": "3-trim", "agent": 2, "turn": 6, "first_token_s": 2.948, "prompt": 1723, "cached": 1604, "dropped": 12}
+{"run": "3-trim", "agent": 0, "turn": 7, "first_token_s": 14.7, "prompt": 1211, "cached": 132, "dropped": 20}
+{"run": "3-trim", "agent": 2, "turn": 7, "first_token_s": 14.669, "prompt": 1147, "cached": 141, "dropped": 22}
+{"run": "3-trim", "agent": 1, "turn": 7, "first_token_s": 14.684, "prompt": 1262, "cached": 141, "dropped": 20}
+{"run": "3-trim", "agent": 0, "turn": 8, "first_token_s": 2.689, "prompt": 1348, "cached": 1234, "dropped": 20}
+{"run": "3-trim", "agent": 1, "turn": 8, "first_token_s": 2.481, "prompt": 1404, "cached": 1285, "dropped": 20}
+{"run": "3-trim", "agent": 2, "turn": 8, "first_token_s": 2.58, "prompt": 1297, "cached": 1170, "dropped": 22}
+{"run": "3-trim", "agent": 0, "turn": 9, "first_token_s": 2.488, "prompt": 1482, "cached": 1371, "dropped": 20}
+{"run": "3-trim", "agent": 2, "turn": 9, "first_token_s": 2.463, "prompt": 1434, "cached": 1320, "dropped": 22}
+{"run": "3-trim", "agent": 1, "turn": 9, "first_token_s": 2.476, "prompt": 1541, "cached": 1427, "dropped": 20}
+{"run": "3-trim", "who": "server", "agents": 3, "pause_s": 10.0, "mean_first_token_s": 5.115, "median_s": 2.769, "worst_s": 15.162, "prefilled_tokens": 9259}
+{"run": "3-ahead", "agent": 1, "turn": 0, "first_token_s": 2.455, "prompt": 1660, "cached": 1539, "dropped": 0}
+{"run": "3-ahead", "agent": 0, "turn": 0, "first_token_s": 2.457, "prompt": 1684, "cached": 1572, "dropped": 0}
+{"run": "3-ahead", "agent": 2, "turn": 0, "first_token_s": 2.454, "prompt": 1713, "cached": 1591, "dropped": 0}
+{"run": "3-ahead", "agent": 1, "turn": 1, "first_token_s": 2.643, "prompt": 1806, "cached": 1685, "dropped": 0}
+{"run": "3-ahead", "agent": 2, "turn": 1, "first_token_s": 2.629, "prompt": 1860, "cached": 1738, "dropped": 0}
+{"run": "3-ahead", "agent": 0, "turn": 1, "first_token_s": 2.636, "prompt": 1822, "cached": 1709, "dropped": 0}
+{"run": "3-ahead", "agent": 1, "turn": 2, "first_token_s": 7.89, "prompt": 1256, "cached": 141, "dropped": 10}
+{"run": "3-ahead", "agent": 0, "turn": 2, "first_token_s": 7.88, "prompt": 1240, "cached": 1028, "dropped": 10}
+{"run": "3-ahead", "agent": 2, "turn": 2, "first_token_s": 7.883, "prompt": 1154, "cached": 1031, "dropped": 12}
+{"run": "3-ahead", "agent": 0, "turn": 3, "first_token_s": 2.407, "prompt": 1375, "cached": 1265, "dropped": 10}
+{"run": "3-ahead", "agent": 2, "turn": 3, "first_token_s": 2.407, "prompt": 1298, "cached": 1179, "dropped": 12}
+{"run": "3-ahead", "agent": 1, "turn": 3, "first_token_s": 2.412, "prompt": 1399, "cached": 1281, "dropped": 10}
+{"run": "3-ahead", "agent": 1, "turn": 4, "first_token_s": 2.48, "prompt": 1537, "cached": 1424, "dropped": 10}
+{"run": "3-ahead", "agent": 0, "turn": 4, "first_token_s": 2.491, "prompt": 1508, "cached": 1400, "dropped": 10}
+{"run": "3-ahead", "agent": 2, "turn": 4, "first_token_s": 2.486, "prompt": 1438, "cached": 1323, "dropped": 12}
+{"run": "3-ahead", "agent": 1, "turn": 5, "first_token_s": 2.947, "prompt": 1674, "cached": 1562, "dropped": 10}
+{"run": "3-ahead", "agent": 2, "turn": 5, "first_token_s": 2.93, "prompt": 1581, "cached": 1463, "dropped": 12}
+{"run": "3-ahead", "agent": 0, "turn": 5, "first_token_s": 2.939, "prompt": 1648, "cached": 1533, "dropped": 10}
+{"run": "3-ahead", "agent": 1, "turn": 6, "first_token_s": 2.61, "prompt": 1816, "cached": 1699, "dropped": 10}
+{"run": "3-ahead", "agent": 0, "turn": 6, "first_token_s": 2.599, "prompt": 1782, "cached": 1673, "dropped": 10}
+{"run": "3-ahead", "agent": 2, "turn": 6, "first_token_s": 2.606, "prompt": 1723, "cached": 1606, "dropped": 12}
+{"run": "3-ahead", "agent": 1, "turn": 7, "first_token_s": 7.034, "prompt": 1262, "cached": 141, "dropped": 20}
+{"run": "3-ahead", "agent": 2, "turn": 7, "first_token_s": 7.026, "prompt": 1147, "cached": 1030, "dropped": 22}
+{"run": "3-ahead", "agent": 0, "turn": 7, "first_token_s": 7.028, "prompt": 1211, "cached": 1028, "dropped": 20}
+{"run": "3-ahead", "agent": 1, "turn": 8, "first_token_s": 2.268, "prompt": 1404, "cached": 1287, "dropped": 20}
+{"run": "3-ahead", "agent": 0, "turn": 8, "first_token_s": 2.254, "prompt": 1348, "cached": 1236, "dropped": 20}
+{"run": "3-ahead", "agent": 2, "turn": 8, "first_token_s": 2.258, "prompt": 1297, "cached": 1172, "dropped": 22}
+{"run": "3-ahead", "agent": 1, "turn": 9, "first_token_s": 2.319, "prompt": 1541, "cached": 1429, "dropped": 20}
+{"run": "3-ahead", "agent": 2, "turn": 9, "first_token_s": 2.303, "prompt": 1434, "cached": 1322, "dropped": 22}
+{"run": "3-ahead", "agent": 0, "turn": 9, "first_token_s": 2.312, "prompt": 1482, "cached": 1373, "dropped": 20}
+{"run": "3-ahead", "who": "server", "agents": 3, "pause_s": 10.0, "mean_first_token_s": 3.501, "median_s": 2.545, "worst_s": 7.89, "prefilled_tokens": 5640}
