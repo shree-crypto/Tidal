@@ -1265,6 +1265,9 @@ copy is paged from the SSD too). llama.cpp: `llama-server`, Q4_K_M, 4 threads. E
 | llama.cpp Q4_K_M `--no-repack` | 3.3 (3.0-3.5) | 8.0 (7.0-9.4) | 134 | 3.77 |
 | llama.cpp Q4_K_M, 8 threads | 2.2 (1 run) | 8.2 | 122 | |
 | llama.cpp Q4_K_M, default (repacking on) | exited | | | |
+| llama.cpp Q2_K (29.2 GB) `--no-repack` | 6.1 (5.7-7.0) | 11.9 (7.2-14.3) | 31 | 5.00 |
+| llama.cpp Q2_K `--no-repack`, 12 GB limit | 5.0 (2 requests) | 9.6 | 90 | |
+| llama.cpp Q2_K `--no-repack`, 8 GB limit | 3.8 (2 requests) | 8.2 | 169 | |
 | llama.cpp Q4_K_M `--no-repack`, 12 GB limit | 3.0 (2 requests) | 6.3 | 211 | |
 | llama.cpp Q4_K_M `--no-repack`, 8 GB limit | 2.6 (2 requests) | 5.8 | 321 | |
 | Tidal exact 4-bit | 5.9 (5.3-6.9) | 14.3 (12.5-16.1) | 111 | 3.87 |
@@ -1274,7 +1277,11 @@ copy is paged from the SSD too). llama.cpp: `llama-server`, Q4_K_M, 4 threads. E
 | Tidal exact 4-bit, 8 GB limit | 4.8 (2 runs) | 11.4 | 150 | |
 | Tidal budget, 8 GB limit | 6.7 (2 runs) | 11.5 | 70 | |
 
-Not measured: llama.cpp's Q2_K file, a laptop. A current
+llama.cpp's Q2_K writes as fast as exact 4-bit in Tidal without a limit, but its perplexity is 5.00
+against 3.87; the budgeted mode is ahead of it on both. Tidal and llama.cpp ran one after the other
+here, not in turns, because the disk does not hold both copies.
+
+Not measured: a laptop. A current
 download cannot run this model until the GGUF support is merged.
 
 Bienenelfe-Mini (11.9B mixture) at 5 GB, and in RAM: raw `bienenelfe-lowmem.jsonl` and
