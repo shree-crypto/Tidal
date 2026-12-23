@@ -877,10 +877,13 @@ impl Model {
         let store = &self.store;
         let base = |l: usize, e: usize, k: usize| &store.base(l, e)[eoff[k]..eoff[k] + nb[k]];
         let g = GraphGpu::new(shape, ctx_len, sessions, dense, base)?;
-        // one token through the whole graph now, so an op the GPU lacks shows up here
-        let x = vec![0f32; self.cfg.hidden];
+        // one token through the whole graph now, so an op the GPU lacks shows up here; then a
+        // prompt-sized batch, so the GPU builds its matrix-matrix code at load and not during
+        // the first prompt (id 0 is no session's, so the slot is free again for the first one)
+        let x = vec![0f32; self.cfg.hidden * 64];
         let (slot, _) = g.slot(0);
-        g.eval(slot, 0, &x, 1)?;
+        g.eval(slot, 0, &x[..self.cfg.hidden], 1)?;
+        g.eval(slot, 0, &x, 0)?;
         let info = g.info.clone();
         self.graph = Some(g);
         Ok(info)
@@ -1819,26 +1822,48 @@ impl Model {
             quant::low_bytes(c.hidden, c.inter),
         ];
         let refined = g.refined();
+        let full = opts.decode == Precision::Full;
+        if full {
+            // queue every missing read first so the reader threads work in parallel
+            for l in 0..c.layers {
+                for e in 0..c.experts {
+                    if !refined[l * c.experts + e] {
+                        self.store.request(l, e);
+                    }
+                }
+            }
+        }
         for l in 0..c.layers {
-            for e in 0..c.experts {
-                if refined[l * c.experts + e] {
-                    continue;
-                }
-                let low = if opts.decode == Precision::Full {
-                    self.store.fetch_blocking(l, e)
-                } else if self.store.state(l, e) == 2 {
-                    self.store.try_low(l, e)
-                } else {
-                    None
-                };
-                let Some(low) = low else { continue };
-                let (b, lo) = (self.store.base(l, e), low.as_slice());
-                let base: [&[u8]; 3] = std::array::from_fn(|k| &b[eb[k]..eb[k] + nb[k]]);
-                let lows: [&[u8]; 3] = std::array::from_fn(|k| &lo[el[k]..el[k] + nl[k]]);
-                if let Err(err) = g.refine(l, e, base, lows) {
-                    eprintln!("warning: {err:#}");
-                    return;
-                }
+            let lows: Vec<(usize, Arc<AlignedBuf>)> = (0..c.experts)
+                .filter(|&e| !refined[l * c.experts + e])
+                .filter_map(|e| {
+                    let low = if full {
+                        self.store.fetch_blocking(l, e)
+                    } else if self.store.state(l, e) == 2 {
+                        self.store.try_low(l, e)
+                    } else {
+                        None
+                    };
+                    low.map(|b| (e, b))
+                })
+                .collect();
+            if lows.is_empty() {
+                continue;
+            }
+            let items: Vec<crate::gpu_graph::ExpertPlanes<'_>> = lows
+                .iter()
+                .map(|(e, low)| {
+                    let (b, lo) = (self.store.base(l, *e), low.as_slice());
+                    (
+                        *e,
+                        std::array::from_fn(|k| &b[eb[k]..eb[k] + nb[k]]),
+                        std::array::from_fn(|k| &lo[el[k]..el[k] + nl[k]]),
+                    )
+                })
+                .collect();
+            if let Err(err) = g.refine_layer(l, &items) {
+                eprintln!("warning: {err:#}");
+                return;
             }
         }
     }

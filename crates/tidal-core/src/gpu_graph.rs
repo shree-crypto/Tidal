@@ -142,6 +142,10 @@ pub struct EvalOut {
     pub wts: Vec<f32>,
 }
 
+/// One expert for [`GraphGpu::refine_layer`]: its index, base planes and refinement planes,
+/// each for gate, up and down.
+pub type ExpertPlanes<'a> = (usize, [&'a [u8]; 3], [&'a [u8]; 3]);
+
 pub struct GraphGpu {
     ctx: *mut c_void,
     inner: Mutex<Inner>,
@@ -376,6 +380,56 @@ impl GraphGpu {
         }
         inn.refined[l * s.experts + e] = true;
         inn.uploads += 1;
+        Ok(())
+    }
+
+    /// Refine several experts of layer `l` at once: `items` holds each expert's index, base
+    /// planes and refinement planes. Converts on all cores and uploads each run of consecutive
+    /// experts with one copy per matrix, rather than three copies per expert.
+    pub fn refine_layer(&self, l: usize, items: &[ExpertPlanes<'_>]) -> Result<()> {
+        use rayon::prelude::*;
+        let s = &self.shape;
+        let dims = [
+            (s.inter, s.hidden),
+            (s.inter, s.hidden),
+            (s.hidden, s.inter),
+        ];
+        let mut items: Vec<&ExpertPlanes<'_>> = items.iter().collect();
+        items.sort_by_key(|it| it.0);
+        // runs of consecutive experts, each uploaded as one block of the bank
+        let mut runs: Vec<&[&ExpertPlanes<'_>]> = Vec::new();
+        let mut start = 0;
+        for i in 1..=items.len() {
+            if i == items.len() || items[i].0 != items[i - 1].0 + 1 {
+                runs.push(&items[start..i]);
+                start = i;
+            }
+        }
+        let mut inn = self.inner.lock();
+        for run in runs {
+            for (k, &(rows, cols)) in dims.iter().enumerate() {
+                let eb = self.expert_bytes[k];
+                let mut q = vec![0u8; run.len() * eb];
+                q.par_chunks_mut(eb)
+                    .zip(run.par_iter())
+                    .for_each(|(out, it)| nested_to_q4_1(it.1[k], Some(it.2[k]), rows, cols, out));
+                let rc = unsafe {
+                    tt_set(
+                        self.ctx,
+                        l as i32,
+                        kind::GATE + k as i32,
+                        q.as_ptr(),
+                        run[0].0 * eb,
+                        q.len(),
+                    )
+                };
+                ensure!(rc == 0, "expert upload failed");
+            }
+            for it in run {
+                inn.refined[l * s.experts + it.0] = true;
+            }
+            inn.uploads += run.len() as u64;
+        }
         Ok(())
     }
 
