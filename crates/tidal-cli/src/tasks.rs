@@ -24,6 +24,7 @@ use serde_json::{json, Map, Value};
 use std::time::Instant;
 use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, logprob, Model, Precision, RunOpts, Session};
+use tidal_core::spec::Guesser;
 
 const DAYS: [&str; 7] = [
     "Monday",
@@ -575,7 +576,13 @@ pub fn run(
 /// A prompt with a text `answer` also gets `answer_nll`, minus the log of the odds the model gives
 /// that answer: two builds can be compared prompt by prompt with far fewer prompts than right and
 /// wrong answers need.
-pub fn gen(r: &Runner, prompts: &[Value], out: &mut dyn std::io::Write) -> Result<()> {
+/// `draft`: the most tokens guessed per pass ([`tidal_core::spec`]), 0 for none.
+pub fn gen(
+    r: &Runner,
+    prompts: &[Value],
+    draft: usize,
+    out: &mut dyn std::io::Write,
+) -> Result<()> {
     let o = &r.base;
     for (i, t) in prompts.iter().enumerate() {
         let prompt = t["prompt"].as_str().context("prompt missing")?;
@@ -611,6 +618,7 @@ pub fn gen(r: &Runner, prompts: &[Value], out: &mut dyn std::io::Write) -> Resul
             let odds = rows.chunks(r.m.cfg.vocab).zip(&gold);
             nll = Some(-odds.map(|(row, &g)| logprob(row, g)).sum::<f64>());
         }
+        let mut guess = Guesser::new(draft, &ids);
         let t1 = Instant::now();
         let mut outt: Vec<u32> = Vec::new();
         let mut text = String::new();
@@ -624,7 +632,7 @@ pub fn gen(r: &Runner, prompts: &[Value], out: &mut dyn std::io::Write) -> Resul
             if text.contains(stop) || outt.len() >= max {
                 break;
             }
-            logits = r.m.forward(&mut s, &[tok], o, false);
+            logits = r.m.next_logits(&mut s, tok, o, &mut guess);
         }
         if let Some(k) = text.find(stop) {
             text.truncate(k);
@@ -640,7 +648,8 @@ pub fn gen(r: &Runner, prompts: &[Value], out: &mut dyn std::io::Write) -> Resul
             out,
             "{}",
             json!({"id": t["id"], "text": text, "answer_nll": nll, "prompt_tokens": ids.len(), "reused_tokens": reused,
-                   "gen_tokens": outt.len(), "prefill_secs": tp, "decode_secs": td, "ssd_bytes": ssd})
+                   "gen_tokens": outt.len(), "passes": guess.passes, "guessed_tokens": guess.guessed,
+                   "prefill_secs": tp, "decode_secs": td, "ssd_bytes": ssd})
         )?;
         out.flush()?;
         eprintln!("prompt {}/{}", i + 1, prompts.len());

@@ -1,0 +1,7 @@
+tidal-full|tidal-lines|TIDAL_BASE=paged /root/w/bin/tidal-gguf2 lines --pack /root/w/packs/q80 --ctx 1024 --threads 4 --mode full --cache-mb 1500
+tidal-budget|tidal-lines|TIDAL_BASE=paged /root/w/bin/tidal-gguf2 lines --pack /root/w/packs/q80 --ctx 1024 --threads 4 --mode tidal --cache-mb 1000
+tidal-2bit|tidal-lines|TIDAL_BASE=paged /root/w/bin/tidal-gguf2 lines --pack /root/w/packs/q80 --ctx 1024 --threads 4 --mode base --cache-mb 0
+llama-q4|llama.cpp|/root/w/llama.cpp/build/bin/llama-server -m /root/w/gguf/80B-Q4_K_M.gguf -c 1024 -np 1 -t 4 -tb 4 -ngl 0 --no-webui --cache-ram 0 --no-warmup --no-repack --host 127.0.0.1 --port {port}
+llama-q4-default|llama.cpp|/root/w/llama.cpp/build/bin/llama-server -m /root/w/gguf/80B-Q4_K_M.gguf -c 1024 -np 1 -t 4 -tb 4 -ngl 0 --no-webui --cache-ram 0 --no-warmup --host 127.0.0.1 --port {port}
+llama-q4-t8|llama.cpp|/root/w/llama.cpp/build/bin/llama-server -m /root/w/gguf/80B-Q4_K_M.gguf -c 1024 -np 1 -t 8 -tb 8 -ngl 0 --no-webui --cache-ram 0 --no-warmup --no-repack --host 127.0.0.1 --port {port}
+llama-q2|llama.cpp|/root/w/llama.cpp/build/bin/llama-server -m /root/w/gguf/80B-Q2_K.gguf -c 1024 -np 1 -t 4 -tb 4 -ngl 0 --no-webui --cache-ram 0 --no-warmup --no-repack --host 127.0.0.1 --port {port}

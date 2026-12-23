@@ -1,0 +1,3 @@
+{"name":"tidal-full","arch":"qwen3next","tokens_scored":1024,"ppl":3.867175399156841,"top1_acc":0.69140625,"seconds":93.265708488}
+{"name":"tidal-2bit","arch":"qwen3next","tokens_scored":1024,"ppl":5.4373707070311745,"top1_acc":0.62890625,"seconds":59.281579325}
+{"name":"tidal-budget","arch":"qwen3next","tokens_scored":1024,"ppl":4.137868236726857,"top1_acc":0.68359375,"seconds":259.193081125}
