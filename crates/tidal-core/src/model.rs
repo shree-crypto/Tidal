@@ -6,7 +6,7 @@
 use crate::config::{ModelConfig, QkNorm, Routing};
 use crate::dio::AlignedBuf;
 use crate::kv::{KvCache, KvMode, RUN};
-use crate::pack::{DType, PackMeta};
+use crate::pack::{expert_mats, DType, ExpertMat, PackMeta};
 use crate::panel;
 use crate::pool::{for_chunks, pool, SendPtr};
 use crate::profile::Profile;
@@ -437,25 +437,17 @@ pub fn expert_ffn(
     m: usize,
 ) -> Vec<f32> {
     let (h, inter) = (cfg.hidden, cfg.inter);
-    let (bo, lo) = PackMeta::expert_offsets(cfg);
-    let (bg, lg) = (quant::base_bytes(inter, h), quant::low_bytes(inter, h));
-    let (bd, ld) = (quant::base_bytes(h, inter), quant::low_bytes(h, inter));
-    let xq = Xq::new(x, m, h);
-    let mut g = vec![0f32; m * inter];
-    let mut u = vec![0f32; m * inter];
-    let part = |k: usize, nb: usize, nl: usize| {
-        (&base[bo[k]..bo[k] + nb], low.map(|p| &p[lo[k]..lo[k] + nl]))
+    let [gate, up, down] = expert_mats(h, inter);
+    let mul = |w: &ExpertMat, x: &Xq| {
+        let mut y = vec![0f32; m * w.rows];
+        let low = low.map(|l| w.low_in(l));
+        quant::matmul_nested(w.base_in(base), low, w.rows, w.cols, x, &mut y);
+        y
     };
-    let (b0, l0) = part(0, bg, lg);
-    quant::matmul_nested(b0, l0, inter, h, &xq, &mut g);
-    let (b1, l1) = part(1, bg, lg);
-    quant::matmul_nested(b1, l1, inter, h, &xq, &mut u);
-    quant::silu_mul(&mut g, &u);
-    let aq = Xq::new(&g, m, inter);
-    let mut y = vec![0f32; m * h];
-    let (b2, l2) = part(2, bd, ld);
-    quant::matmul_nested(b2, l2, h, inter, &aq, &mut y);
-    y
+    let xq = Xq::new(x, m, h);
+    let mut g = mul(&gate, &xq);
+    quant::silu_mul(&mut g, &mul(&up, &xq));
+    mul(&down, &Xq::new(&g, m, inter))
 }
 
 /// A device that can run some dense matmuls. Returns false to fall back to the CPU.
@@ -682,45 +674,18 @@ impl Model {
             "the NPU runs experts of whole models only, not of a pipeline stage"
         );
         let c = &self.cfg;
-        let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
-        let shape = crate::experts_gpu::Shape {
-            layers: c.layers,
-            experts: c.experts,
-            hidden: c.hidden,
-            inter: c.inter,
-            base_rec: self.store.base_rec,
-            low_payload: self.store.low_payload,
-            eoff_base,
-            eoff_low,
-        };
+        let shape = crate::experts_gpu::Shape::new(c.layers, c.experts, c.hidden, c.inter);
         let npu = crate::npu::Experts::new(dev, shape, bytes)?;
         if npu.holds_all() {
             // once at start, so that the first prompt does not wait for it
-            npu.load_all(|l, e| self.expert_rows(l, e, self.store.fetch_blocking(l, e)))?;
+            npu.load_all(|l, e| {
+                let low = self.store.fetch_blocking(l, e);
+                self.store.rows(l, e, low.as_deref())
+            })?;
         }
         let info = npu.info();
         self.npu = Some(npu);
         Ok(info)
-    }
-
-    /// Copies of an expert's planes, row by row (they may be interleaved in RAM).
-    #[cfg(feature = "npu")]
-    fn expert_rows(
-        &self,
-        l: usize,
-        e: usize,
-        low: Option<Arc<AlignedBuf>>,
-    ) -> (Vec<u8>, Option<Vec<u8>>) {
-        let mut base = self.store.base(l, e).to_vec();
-        let mut low = low.map(|b| b.as_slice().to_vec());
-        if self.store.panels() {
-            let (h, i) = (self.cfg.hidden, self.cfg.inter);
-            panel::expert_base(&mut base, h, i, false);
-            if let Some(low) = &mut low {
-                panel::expert_low_rows(low, h, i);
-            }
-        }
-        (base, low)
     }
 
     /// Run experts on the GPU. `backend`: "ggml" (llama.cpp's Vulkan or CUDA code, the
@@ -739,17 +704,7 @@ impl Model {
             "the GPU needs the base planes in RAM (--base ram)"
         );
         let c = &self.cfg;
-        let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
-        let shape = crate::experts_gpu::Shape {
-            layers: c.layers,
-            experts: c.experts,
-            hidden: c.hidden,
-            inter: c.inter,
-            base_rec: self.store.base_rec,
-            low_payload: self.store.low_payload,
-            eoff_base,
-            eoff_low,
-        };
+        let shape = crate::experts_gpu::Shape::new(c.layers, c.experts, c.hidden, c.inter);
         let backend = match backend {
             "auto" if cfg!(feature = "ggml-gpu") => "ggml",
             "auto" => "wgpu",
@@ -812,12 +767,7 @@ impl Model {
             qk_norm: c.qk_norm,
             routing: c.routing,
         };
-        let (eoff, _) = PackMeta::expert_offsets(c);
-        let nb = [
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.hidden, c.inter),
-        ];
+        let mats = expert_mats(c.hidden, c.inter);
         let gg_ty = |gt: crate::ggml::GgType| match gt {
             crate::ggml::GgType::Q8_0 => ty::Q8_0,
             crate::ggml::GgType::Q4K => ty::Q4_K,
@@ -882,7 +832,7 @@ impl Model {
             })
         };
         let store = &self.store;
-        let base = |l: usize, e: usize, k: usize| &store.base(l, e)[eoff[k]..eoff[k] + nb[k]];
+        let base = |l: usize, e: usize, k: usize| mats[k].base_in(store.base(l, e));
         let g = GraphGpu::new(shape, ctx_len, sessions, expert_slots, dense, base)?;
         // one token through the whole graph now, so an op the GPU lacks shows up here; then a
         // prompt-sized batch, so the GPU builds its matrix-matrix code at load and not during
@@ -1451,7 +1401,7 @@ impl Model {
         let load = |&i: &usize| match &plan[i].2 {
             // complete planes only; a prefix of channel bundles stays on the CPU
             Some((low, k)) if *k == self.store.nb => {
-                let (base, low) = self.expert_rows(l, plan[i].0, Some(low.clone()));
+                let (base, low) = self.store.rows(l, plan[i].0, Some(&**low));
                 npu.load(l, plan[i].0, &base, low.as_deref())
             }
             _ => Ok(()),
@@ -1697,7 +1647,7 @@ impl Model {
         sc.g.resize(total * inter, 0.0);
         sc.u.resize(total * inter, 0.0);
         sc.y.resize(total * h, 0.0);
-        let (bo, lo) = PackMeta::expert_offsets(&self.cfg);
+        let mats = expert_mats(h, inter);
         let picks: Vec<Vec<u32>> = plan
             .iter()
             .map(|p| p.1.iter().map(|u| u.0 as u32).collect())
@@ -1741,13 +1691,8 @@ impl Model {
             }
             // the three products of expert `i`; `k` is 0 for gate, 1 for up, 2 for down
             let weights = |i: usize, k: usize| {
-                let (r, c) = if k == 2 { (h, inter) } else { (inter, h) };
-                let (nb, nl) = (quant::base_bytes(r, c), quant::low_bytes(r, c));
-                let low = plan[i].2.as_ref().map(|b| b.as_slice());
-                panel::Fmt::Nested(
-                    &self.store.base(l, plan[i].0)[bo[k]..bo[k] + nb],
-                    low.map(|b| &b[lo[k]..lo[k] + nl]),
-                )
+                let low = plan[i].2.as_ref().map(|b| mats[k].low_in(b.as_slice()));
+                panel::Fmt::Nested(mats[k].base_in(self.store.base(l, plan[i].0)), low)
             };
             let mut jobs = Vec::with_capacity(2 * now.len());
             for (k, buf) in [&mut sc.g, &mut sc.u].into_iter().enumerate() {
@@ -1825,17 +1770,7 @@ impl Model {
         if opts.decode == Precision::Base {
             return;
         }
-        let (eb, el) = PackMeta::expert_offsets(c);
-        let nb = [
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.hidden, c.inter),
-        ];
-        let nl = [
-            quant::low_bytes(c.inter, c.hidden),
-            quant::low_bytes(c.inter, c.hidden),
-            quant::low_bytes(c.hidden, c.inter),
-        ];
+        let mats = expert_mats(c.hidden, c.inter);
         let refined = g.refined();
         // experts outside the GPU's cache are refined as they are loaded, not here
         let held = g.held();
@@ -1873,8 +1808,8 @@ impl Model {
                     let (b, lo) = (self.store.base(l, *e), low.as_slice());
                     (
                         *e,
-                        std::array::from_fn(|k| &b[eb[k]..eb[k] + nb[k]]),
-                        std::array::from_fn(|k| &lo[el[k]..el[k] + nl[k]]),
+                        std::array::from_fn(|k| mats[k].base_in(b)),
+                        std::array::from_fn(|k| mats[k].low_in(lo)),
                     )
                 })
                 .collect();
@@ -1909,12 +1844,7 @@ impl Model {
         // with every expert refined in full mode the routing changes nothing: skip reading it
         // (an expert cache needs it to see misses)
         let route = cached || !(opts.decode == Precision::Full && refined.iter().all(|&r| r));
-        let (eb, el) = PackMeta::expert_offsets(c);
-        let dims = [
-            (c.inter, c.hidden),
-            (c.inter, c.hidden),
-            (c.hidden, c.inter),
-        ];
+        let mats = expert_mats(c.hidden, c.inter);
         // an expert the GPU's cache lacks, as Q4_1: refined when its planes are at hand (full
         // mode reads them), else its base
         let load = |l: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
@@ -1926,12 +1856,9 @@ impl Model {
                 None
             };
             let b = self.store.base(l, e);
-            for (k, &(rows, cols)) in dims.iter().enumerate() {
-                let base = &b[eb[k]..eb[k] + quant::base_bytes(rows, cols)];
-                let lo = low
-                    .as_ref()
-                    .map(|lo| &lo.as_slice()[el[k]..el[k] + quant::low_bytes(rows, cols)]);
-                crate::ggml_gpu::nested_to_q4_1(base, lo, rows, cols, &mut q[k]);
+            for (m, q) in mats.iter().zip(q) {
+                let lo = low.as_ref().map(|lo| m.low_in(lo.as_slice()));
+                crate::ggml_gpu::nested_to_q4_1(m.base_in(b), lo, m.rows, m.cols, q);
             }
             low.is_some()
         };

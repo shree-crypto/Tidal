@@ -2,6 +2,7 @@
 //! What the forward pass asks of a GPU expert backend. Two backends implement it: llama.cpp's
 //! ggml (Vulkan or CUDA, `ggml_gpu.rs`) and wgpu (Vulkan, DirectX 12, Metal, `gpu/`).
 
+use crate::pack::expert_mats;
 use anyhow::Result;
 
 /// One expert to run in a layer: its id, how many tokens, its base planes and, if refined, its
@@ -25,6 +26,23 @@ pub struct Shape {
     /// byte offsets of gate, up, down inside one expert's base record and low record
     pub eoff_base: [usize; 3],
     pub eoff_low: [usize; 3],
+}
+
+impl Shape {
+    /// The shape of a whole model's experts.
+    pub fn new(layers: usize, experts: usize, hidden: usize, inter: usize) -> Self {
+        let mats = expert_mats(hidden, inter);
+        Self {
+            layers,
+            experts,
+            hidden,
+            inter,
+            base_rec: mats[2].base.end,
+            low_payload: mats[2].low.end,
+            eoff_base: std::array::from_fn(|k| mats[k].base.start),
+            eoff_low: std::array::from_fn(|k| mats[k].low.start),
+        }
+    }
 }
 
 pub trait ExpertGpu: Send + Sync {
