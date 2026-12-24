@@ -2238,6 +2238,27 @@ impl Model {
         all_logits: bool,
         decode: Option<bool>,
     ) -> Vec<Vec<f32>> {
+        let t0 = std::time::Instant::now();
+        let out = self.forward_batch_body(sessions, toks, opts, all_logits, decode);
+        if gpu_prof() {
+            // beside the per-pass lines from ggml_graph.c: what the whole step costs
+            eprintln!(
+                "tidal forward: {} tokens in {:.2} ms",
+                toks.len(),
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        out
+    }
+
+    fn forward_batch_body(
+        &self,
+        sessions: &mut [&mut Session],
+        toks: &[(usize, u32)],
+        opts: &RunOpts,
+        all_logits: bool,
+        decode: Option<bool>,
+    ) -> Vec<Vec<f32>> {
         match self.forward_stage(sessions, toks, None, opts, all_logits, decode) {
             StageOut::Logits(v) => v,
             StageOut::Hidden(_) => panic!(
@@ -2628,6 +2649,12 @@ pub enum StageOut {
 }
 
 /// Index of the largest value (the first one on ties).
+/// TIDAL_GPU_PROF=1: print each GPU pass's timings and each forward step's total.
+fn gpu_prof() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TIDAL_GPU_PROF").is_some())
+}
+
 pub fn argmax(v: &[f32]) -> u32 {
     let mut b = 0;
     for i in 1..v.len() {

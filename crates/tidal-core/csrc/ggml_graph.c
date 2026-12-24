@@ -38,6 +38,12 @@ typedef struct tt_ctx {
     ggml_gallocr_t alloc;
     ggml_backend_buffer_t pin;       // pinned host staging for inputs and outputs (may be NULL)
     int checked;                     // graph ops checked against the backend
+    // Graph metadata lives in buffers kept between batches, one per kind of batch, so a batch
+    // of the same kind builds its tensors at the same addresses as last time. ggml's CUDA and
+    // Vulkan backends replay the work they recorded for a graph (CUDA graphs, captured command
+    // buffers) only when its nodes compare equal byte for byte, addresses included.
+    void * meta[6];
+    uint64_t meta_key[6], meta_use[6], meta_clock;
     char name[256];
 } tt_ctx;
 
@@ -138,8 +144,26 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     const tt_cfg * f = &c->cfg;
     const int64_t H = f->hidden, hd = f->head_dim, nh = f->heads, nkh = f->kv_heads, E = f->experts,
                   K = f->top_k, kvd = nkh * hd, qd = nh * hd;
+    static int prof = -1;
+    if (prof < 0) prof = getenv("TIDAL_GPU_PROF") != NULL;
+    const int64_t t0 = prof ? ggml_time_us() : 0;
     size_t meta = ggml_tensor_overhead() * (size_t)(64 * f->layers + 64) + ggml_graph_overhead_custom(8192, false);
-    struct ggml_init_params p = { meta, NULL, true };
+    // the kind of batch: same kind, same node addresses (see tt_ctx.meta)
+    const uint64_t kind = (uint64_t)n | (uint64_t)(logits_rows == 0 ? 0 : logits_rows == 1 ? 1 : 2) << 32 |
+                          (uint64_t)(sel != NULL) << 34 | (uint64_t)(hs_out != NULL) << 35 |
+                          (uint64_t)(stop >= 0) << 36 | (uint64_t)(l0 & 0xffff) << 40;
+    int mi = 0;
+    for (int i = 0; i < 6; i++) {
+        if (c->meta[i] && c->meta_key[i] == kind) { mi = i; break; }
+        if (c->meta_use[i] < c->meta_use[mi]) mi = i;
+        if (i == 5) {
+            if (!c->meta[mi]) c->meta[mi] = malloc(meta);
+            c->meta_key[mi] = kind;
+        }
+    }
+    c->meta_use[mi] = ++c->meta_clock;
+    if (!c->meta[mi]) { tt_err(err, errlen, "out of memory"); return -1; }
+    struct ggml_init_params p = { meta, c->meta[mi], true };
     struct ggml_context * g = ggml_init(p);
     struct ggml_cgraph * gf = ggml_new_graph_custom(g, 8192, false);
 
@@ -280,6 +304,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         }
         c->checked = 1;
     }
+    const int64_t t1 = prof ? ggml_time_us() : 0;
     if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { tt_err(err, errlen, "GPU memory for activations is too small"); rc = -2; goto done; }
     {
         // Copies from ordinary memory make ggml's Vulkan backend wait on each one (it stages
@@ -314,6 +339,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             memcpy(b + o_em, emask, ggml_nbytes(tem));
             ggml_backend_tensor_set_async(c->backend, tem, b + o_em, 0, ggml_nbytes(tem));
         }
+        const int64_t t2 = prof ? ggml_time_us() : 0;
         if (ggml_backend_graph_compute_async(c->backend, gf) != GGML_STATUS_SUCCESS) {
             ggml_backend_synchronize(c->backend);
             free(heap); tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done;
@@ -329,7 +355,14 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             ggml_backend_tensor_get_async(c->backend, omid, b + o_st, 0, ggml_nbytes(omid));
             ggml_backend_tensor_get_async(c->backend, oend, b + o_st + ggml_nbytes(omid), 0, ggml_nbytes(oend));
         }
+        const int64_t t3 = prof ? ggml_time_us() : 0;
         ggml_backend_synchronize(c->backend); // the one wait
+        if (prof) {
+            const int64_t t4 = ggml_time_us();
+            fprintf(stderr, "tidal gpu pass: %d tokens, layers %d-%d: build %.2f ms, allocate and copy %.2f ms, "
+                    "submit %.2f ms, wait %.2f ms\n", n, l0, (int)(stop >= 0 ? stop : f->layers - 1),
+                    (t1 - t0) / 1e3, (t2 - t1) / 1e3, (t3 - t2) / 1e3, (t4 - t3) / 1e3);
+        }
         // only layers l0 .. l_end - 1 are written; the rest of the caller's rows stay as they were
         const size_t ls = (size_t)n * K, lh = (size_t)n * H, nl = (size_t)(l_end - l0);
         if (sel && nl) memcpy(sel + l0 * ls, b + o_sel + l0 * ls * sizeof(int32_t), nl * ls * sizeof(int32_t));
@@ -353,6 +386,7 @@ void tt_close(tt_ctx * c) {
     if (c->wbuf) ggml_backend_buffer_free(c->wbuf);
     ggml_free(c->wctx);
     ggml_backend_free(c->backend);
+    for (int i = 0; i < 6; i++) free(c->meta[i]);
     free(c->w); free(c->kc); free(c->vc); free(c->map);
     free(c);
 }
