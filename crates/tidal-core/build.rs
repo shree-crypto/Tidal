@@ -135,6 +135,9 @@ fn build_ggml_gpu(v: &std::path::Path) {
         }
         // NCCL (multi-GPU collectives) would add a link dependency Tidal does not need
         c.define("GGML_CUDA_NCCL", "OFF");
+        // llama.cpp's own CMakeLists turns CUDA graphs on; ggml alone leaves them off, and then
+        // every kernel of a token is launched one by one and recorded work is never replayed
+        c.define("GGML_CUDA_GRAPHS", "ON");
         c.define("GGML_CUDA", "ON").define(
             "CMAKE_CUDA_ARCHITECTURES",
             std::env::var("TIDAL_CUDA_ARCH").unwrap_or_else(|_| "75;86;89".into()),
