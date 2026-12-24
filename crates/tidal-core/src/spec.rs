@@ -6,8 +6,9 @@
 //! followed the last place where the current last tokens appeared. How many tokens to guess
 //! follows the rule of "Expert Bytes, Kernel Bandwidth and the Best Draft Length" (arXiv
 //! 2610.34440): the k with the most expected tokens per second of pass time. Both sides of that
-//! are measured while writing. A pass over n tokens takes `one + more * (n - 1)` seconds, and
-//! each length of match has its own hit rate, kept up to date on every token, guessed or not. So
+//! are measured while writing. Each pass size has its own measured time (a GPU's time need not
+//! grow evenly with the tokens: on Vulkan 2 to 4 tokens cost more than 5); a size not measured
+//! yet is taken as `one * (1 + MORE * (n - 1))`. Each length of match has its own hit rate, kept up to date on every token, guessed or not. So
 //! guessing stops by itself when it does not pay, as a mixture often needs (Cascade, arXiv
 //! 2506.20675: every guessed token brings its own experts), costs nothing while it is off, and
 //! starts again when the text starts repeating.
@@ -31,8 +32,8 @@ pub struct Guesser {
     seen: [(f64, f64); CLASSES],
     /// most tokens guessed per pass; 0 turns guessing off
     max: usize,
-    one: f64,
-    more: f64,
+    /// `[n]`: seconds of a pass over n tokens, as measured lately (0: not yet)
+    secs: Vec<f64>,
     /// guessed tokens the last pass has run already, each with the logits after it
     ahead: VecDeque<(u32, Vec<f32>)>,
     /// passes run and tokens guessed in them, for reports
@@ -56,8 +57,7 @@ impl Guesser {
             // before any evidence: longer matches are righter
             seen: [(0.8, 2.0), (1.0, 2.0), (1.4, 2.0), (1.7, 2.0), (1.9, 2.0)],
             max,
-            one: 0.0,
-            more: 0.0,
+            secs: vec![0.0; max + 2],
             ahead: VecDeque::new(),
             passes: 0,
             guessed: 0,
@@ -102,17 +102,17 @@ impl Guesser {
             return &[];
         };
         let p = self.seen[class].0 / self.seen[class].1;
-        let more = if self.one > 0.0 {
-            self.more / self.one
-        } else {
-            MORE
-        };
+        let one = self.est(1);
         let (mut best, mut k_best) = (1.0, 0);
-        let (mut tokens, mut pk, mut cost) = (1.0, 1.0, 1.0);
+        let (mut tokens, mut pk) = (1.0, 1.0);
         for k in 1..=most.min(self.text.len() - at) {
             pk *= p;
             tokens += pk;
-            cost += more;
+            let cost = if one > 0.0 {
+                self.est(k + 1) / one
+            } else {
+                1.0 + MORE * k as f64
+            };
             if tokens / cost > best {
                 (best, k_best) = (tokens / cost, k);
             }
@@ -166,23 +166,55 @@ impl Guesser {
         first
     }
 
-    /// Seconds of a pass over one token, and what each further token adds, as measured lately.
+    /// Seconds of a pass over one token, and what a second token adds, as measured lately.
     pub fn cost(&self) -> (f64, f64) {
-        (self.one, self.more)
+        let one = self.est(1);
+        (one, (self.est(2) - one).max(0.0))
+    }
+
+    /// Seconds a pass over `n` tokens takes: as measured, else drawn between the nearest
+    /// measured sizes, or on past the largest along the last two (0 with nothing measured).
+    fn est(&self, n: usize) -> f64 {
+        let m: Vec<(usize, f64)> = (1..self.secs.len())
+            .filter(|&k| self.secs[k] > 0.0)
+            .map(|k| (k, self.secs[k]))
+            .collect();
+        let line = |k: usize| 1.0 + MORE * (k - 1) as f64;
+        let lo = m.iter().rev().find(|p| p.0 <= n);
+        let hi = m.iter().find(|p| p.0 >= n);
+        match (lo, hi) {
+            (Some(&(a, sa)), Some(&(b, sb))) if a == b => sa.max(sb),
+            (Some(&(a, sa)), Some(&(b, sb))) => sa + (sb - sa) * (n - a) as f64 / (b - a) as f64,
+            (Some(&(a, sa)), None) => {
+                let slope = match m.len() {
+                    1 => sa / line(a) * MORE,
+                    l => ((m[l - 1].1 - m[l - 2].1) / (m[l - 1].0 - m[l - 2].0) as f64).max(0.0),
+                };
+                sa + slope * (n - a) as f64
+            }
+            (None, Some(&(b, sb))) => sb * line(n) / line(b),
+            (None, None) => 0.0,
+        }
     }
 
     fn timed(&mut self, n: usize, secs: f64) {
-        if self.one == 0.0 {
-            self.one = secs / (1.0 + MORE * (n - 1) as f64);
-            self.more = self.one * MORE;
+        if n >= self.secs.len() {
+            return;
         }
-        if n == 1 {
-            self.one += 0.2 * (secs - self.one);
-            // forget slowly what a further token costs, so one slow pass cannot end guessing
-            self.more += 0.01 * (self.one * MORE - self.more);
+        let s = &mut self.secs[n];
+        *s = if *s > 0.0 {
+            *s + 0.2 * (secs - *s)
         } else {
-            let more = (secs - self.one) / (n - 1) as f64;
-            self.more += 0.2 * (more.max(0.0) - self.more);
+            secs
+        };
+        if n == 1 {
+            // forget slowly what longer passes cost, so a few slow ones cannot end guessing
+            let line = |m: usize| secs * (1.0 + MORE * (m - 1) as f64);
+            for m in 2..self.secs.len() {
+                if self.secs[m] > 0.0 {
+                    self.secs[m] += 0.01 * (line(m) - self.secs[m]);
+                }
+            }
         }
     }
 }
@@ -218,10 +250,37 @@ mod tests {
         assert_eq!(g.plan(2, 8)[..3], [2, 200, 1]);
         // checks that cost more than a pass each turn it off
         for _ in 0..40 {
-            g.timed(3, 4.0);
+            (2..=9).for_each(|n| g.timed(n, 4.0));
         }
         assert_eq!(g.plan(2, 8), [2]);
         assert_eq!(Guesser::new(0, &[1, 2, 3, 1, 2, 3]).plan(3, 8), [3]);
+    }
+
+    #[test]
+    fn picks_the_pass_sizes_that_are_cheap_on_this_gpu() {
+        // Vulkan on an L4 (OLMoE): passes of 2 to 4 tokens cost 3 to 6 passes of one, of 5 to
+        // 8 tokens 2 to 2.5: guess 4 tokens or none, never 1 to 3
+        let mut g = Guesser::new(7, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let sizes = [
+            (1, 5.5),
+            (2, 16.0),
+            (3, 25.0),
+            (4, 33.0),
+            (5, 9.8),
+            (6, 11.0),
+            (7, 12.5),
+            (8, 14.0),
+        ];
+        for _ in 0..40 {
+            for (n, ms) in sizes {
+                g.timed(n, ms);
+            }
+        }
+        for t in [1, 2, 3, 4, 5, 6] {
+            assert!(g.ready(t).is_none());
+        }
+        assert_eq!(g.plan(6, 7), [6, 7, 8, 9, 1], "4 guesses");
+        assert_eq!(g.plan(6, 3), [6], "room for 3 at most: none pays");
     }
 
     #[test]
