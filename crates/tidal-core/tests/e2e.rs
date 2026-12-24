@@ -785,6 +785,11 @@ fn tail_prefill_is_a_base_head_plus_exact_tail() {
     let mut a = m.new_session(KvMode::F32);
     let got = m.forward(&mut a, &toks, &opts, true);
     m.store.clear();
+    // `prefill`, which the commands call, follows the same rule
+    let mut p = m.new_session(KvMode::F32);
+    let prefill = m.prefill(&mut p, &toks, &opts, true);
+    assert!(close(&prefill, &got, 1e-6));
+    m.store.clear();
     let mut b = m.new_session(KvMode::F32);
     let head = RunOpts {
         prefill_full: false,

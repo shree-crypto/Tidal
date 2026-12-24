@@ -228,7 +228,7 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
     };
     // the engine thread owns the model from here on
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, String)>>();
-    let eng_cfg = EngineCfg {
+    let mut eng_cfg = EngineCfg {
         slots,
         ctx,
         kv,
@@ -240,6 +240,8 @@ pub fn cmd_serve(a: &Args) -> Result<()> {
         spill: PathBuf::from(a.s("spill-dir", &default_spill_dir().display().to_string())),
     };
     let m = load_model(a)?;
+    let ctx = m.gpu_ctx().map_or(ctx, |gpu| ctx.min(gpu));
+    eng_cfg.ctx = ctx;
     let (st2, tk2) = (st.clone(), tk.clone());
     std::thread::Builder::new()
         .name("tidal-engine".into())
@@ -1145,10 +1147,9 @@ fn start(
     if keep == 0 {
         *sess = model.new_session(lim.kv);
     } else {
-        sess.kv.truncate(keep);
-        sess.tokens.truncate(keep);
+        sess.rollback(keep);
     }
-    let logits = model.forward(sess, &job.prompt[keep..], opts, false);
+    let logits = model.prefill(sess, &job.prompt[keep..], opts, false);
     st.prompt_tokens
         .fetch_add((job.prompt.len() - keep) as u64, Relaxed);
     st.cached_tokens.fetch_add(keep as u64, Relaxed);

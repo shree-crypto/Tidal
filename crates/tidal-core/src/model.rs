@@ -910,6 +910,20 @@ impl Model {
         self.graph.as_ref().map(|g| (g.bytes(), g.uploads()))
     }
 
+    /// With the whole forward pass on the GPU, sessions keep their KV there and not in RAM, in
+    /// room for this many positions each. `None`: the KV is in RAM and grows as needed.
+    pub fn gpu_ctx(&self) -> Option<usize> {
+        #[cfg(feature = "ggml-gpu")]
+        return self.graph.as_ref().map(|g| g.ctx_len);
+        #[cfg(not(feature = "ggml-gpu"))]
+        None
+    }
+
+    /// Most tokens a session can hold: the model's own limit, or the GPU's room for KV.
+    pub fn max_ctx(&self) -> usize {
+        self.gpu_ctx().unwrap_or(usize::MAX).min(self.cfg.max_ctx)
+    }
+
     /// Share full 16-token KV blocks between sessions with the same prompt prefix.
     pub fn enable_prefix_cache(&mut self, kv: KvMode, cap_blocks: usize) {
         self.prefix = Some(parking_lot::Mutex::new(crate::kv::PrefixPool::new(
@@ -2113,9 +2127,29 @@ impl Model {
         }
     }
 
-    /// Run `tokens` through the model, appending to the session's KV cache.
+    /// Run `tokens` through the model, appending to the session's KV cache: one token as a decode
+    /// step, more as a prompt ([`Model::prefill`]). Whoever knows that it holds a prompt calls
+    /// `prefill`, since what is left of one may be a single token.
     /// Returns logits for the last token, or for every token if `all_logits`.
     pub fn forward(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        opts: &RunOpts,
+        all_logits: bool,
+    ) -> Vec<f32> {
+        if tokens.len() > 1 {
+            return self.prefill(sess, tokens, opts, all_logits);
+        }
+        let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
+        self.forward_batch(&mut [sess], &toks, opts, all_logits)
+            .pop()
+            .unwrap()
+    }
+
+    /// Read a prompt, or the rest of one, whatever its length, under the prefill precision
+    /// policy, tail prefill included. Logits as [`Model::forward`].
+    pub fn prefill(
         &self,
         sess: &mut Session,
         tokens: &[u32],
@@ -2126,34 +2160,23 @@ impl Model {
         if tail >= 2 && opts.prefill_full && tokens.len() > tail + 1 {
             // technique 4: the head never waits (decode rule), the tail runs at exact 4-bit, so
             // the tokens nearest the next decode see exact experts
-            let h = tokens.len() - tail;
-            let mut head = opts.clone();
-            head.prefill_full = false;
-            head.prefill_tail = 0;
-            let mut rest = opts.clone();
-            rest.prefill_tail = 0;
-            let mut a = self.forward(sess, &tokens[..h], &head, all_logits);
-            let b = self.forward(sess, &tokens[h..], &rest, all_logits);
-            if all_logits {
-                a.extend_from_slice(&b);
-                return a;
+            let (head, tail) = tokens.split_at(tokens.len() - tail);
+            let rest = RunOpts {
+                prefill_tail: 0,
+                ..opts.clone()
+            };
+            let decode_rule = RunOpts {
+                prefill_full: false,
+                ..rest.clone()
+            };
+            let mut a = self.prefill(sess, head, &decode_rule, all_logits);
+            let b = self.prefill(sess, tail, &rest, all_logits);
+            if !all_logits {
+                return b;
             }
-            return b;
+            a.extend(b);
+            return a;
         }
-        let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
-        let mut s = [sess];
-        let mut out = self.forward_batch(&mut s, &toks, opts, all_logits);
-        out.pop().unwrap()
-    }
-
-    /// Ingest prompt tokens, including a single token left after prefix reuse.
-    pub fn prefill(
-        &self,
-        sess: &mut Session,
-        tokens: &[u32],
-        opts: &RunOpts,
-        all_logits: bool,
-    ) -> Vec<f32> {
         let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
         self.prefill_batch(&mut [sess], &toks, opts, all_logits)
             .pop()
@@ -2217,13 +2240,7 @@ impl Model {
         // shortcut: the session's working set (`mass`) keeps the rejected guesses' gate mass; it
         // only ranks reads ahead, and decays within some tens of tokens
         sess.rollback(len);
-        #[allow(unused_mut)]
-        let mut ctx = self.cfg.max_ctx;
-        #[cfg(feature = "ggml-gpu")]
-        if let Some(gpu) = &self.graph {
-            ctx = ctx.min(gpu.ctx_len);
-        }
-        let toks = g.plan(t, ctx.saturating_sub(len + 1));
+        let toks = g.plan(t, self.max_ctx().saturating_sub(len + 1));
         let batch: Vec<(usize, u32)> = toks.iter().map(|&t| (0, t)).collect();
         let t0 = Instant::now();
         let rows = self.decode_batch(&mut [sess], &batch, opts).pop().unwrap();

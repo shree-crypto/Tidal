@@ -190,3 +190,61 @@ fn gpu_graph_matches_cpu() {
     std::env::remove_var("TIDAL_GPU_FLASH_ATTN");
     assert!(failed.is_empty(), "GPU vs CPU: {failed:#?}");
 }
+
+/// With the KV on the GPU, a paused agent keeps it there: nothing is spilled or lent (there is
+/// no copy in RAM to write), and the agent goes on as if it had not paused.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_sessions_pause_without_a_spill() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    }
+    let root = temp_dir("gpu-graph-pause");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    write_checkpoint(&src, &Tiny::new(Family::Olmoe), 7);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let opts = RunOpts {
+        decode: Precision::Full,
+        ..Default::default()
+    };
+    let mut m = Model::load(&out, 64 << 20, 1, false).unwrap();
+    m.enable_gpu_graph(256, 1, 0).unwrap();
+    assert_eq!(
+        m.max_ctx(),
+        256,
+        "the GPU's room for KV, below the model's 512"
+    );
+    let toks = [5u32, 99, 200];
+    let mut s = m.new_session(KvMode::F32);
+    m.prefill(&mut s, &toks, &opts, false);
+    let want = m.forward(&mut s, &[7], &opts, false);
+    let mut eng = tidal_core::sched::Engine::new(
+        m,
+        1,
+        KvMode::F32,
+        64,
+        256 << 20,
+        0,
+        true,
+        0.25,
+        root.join("spill"),
+    )
+    .unwrap();
+    eng.model
+        .prefill(&mut eng.agents[0].sess, &toks, &opts, false);
+    let cache = eng.model.store.capacity();
+    eng.pause(0).unwrap();
+    assert_eq!(eng.model.store.capacity(), cache, "nothing was lent");
+    assert_eq!(eng.stats.spill_bytes, 0);
+    eng.resume(0).unwrap();
+    let got = eng
+        .model
+        .forward(&mut eng.agents[0].sess, &[7], &opts, false);
+    assert_eq!(got, want);
+}

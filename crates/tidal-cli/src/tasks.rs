@@ -383,7 +383,7 @@ impl Runner<'_> {
         c: &mut Cost,
     ) -> (Session, Vec<f32>) {
         let mut s = prefix.clone();
-        let logits = self.m.forward(&mut s, ids, &self.opts(p), false);
+        let logits = self.m.prefill(&mut s, ids, &self.opts(p), false);
         match p {
             Precision::Full => {
                 (c.q4_tokens, c.q4_prefill) = (c.q4_tokens + ids.len(), c.q4_prefill + ids.len())
@@ -427,7 +427,7 @@ impl Runner<'_> {
         let mut ids = req.to_vec();
         ids.extend_from_slice(&q2[..upto.saturating_sub(1)]);
         let o = self.opts(Precision::Full);
-        let logits = self.m.forward(&mut s, &ids, &o, true);
+        let logits = self.m.prefill(&mut s, &ids, &o, true);
         c.q4_tokens += ids.len();
         c.q4_prefill += ids.len();
         let v = self.m.cfg.vocab;
@@ -441,8 +441,7 @@ impl Runner<'_> {
             return (None, None, c);
         };
         let keep = base_len + req.len() + j;
-        s.kv.truncate(keep);
-        s.tokens.truncate(keep);
+        s.rollback(keep);
         let r = req.len() - 1 + j;
         let mut out = q2[..j].to_vec();
         let next = logits[r * v..(r + 1) * v].to_vec();
@@ -471,9 +470,7 @@ impl Runner<'_> {
         loop {
             if top_prob(&logits) < tau {
                 // run the step that produced these logits again at 4-bit
-                let n = s.kv.len - 1;
-                s.kv.truncate(n);
-                s.tokens.truncate(n);
+                s.rollback(s.kv.len - 1);
                 logits = self.m.forward(&mut s, &[prev], &hi, false);
                 c.q4_tokens += 1;
             }
@@ -529,7 +526,7 @@ pub fn run(
     let mut prefixes = Vec::new();
     for p in [Precision::Base, Precision::Full] {
         let mut s = r.m.new_session(r.kv);
-        r.m.forward(&mut s, &pre, &r.opts(p), false);
+        r.m.prefill(&mut s, &pre, &r.opts(p), false);
         prefixes.push(s);
     }
     let (q2p, q4p) = (&prefixes[0], &prefixes[1]);
@@ -601,7 +598,7 @@ pub fn gen(
         let t0 = Instant::now();
         let mut s = r.m.new_session(r.kv);
         let reused = r.m.reuse_prefix(&mut s, &ids);
-        let mut logits = r.m.forward(&mut s, &ids[reused..], o, false);
+        let mut logits = r.m.prefill(&mut s, &ids[reused..], o, false);
         let tp = t0.elapsed().as_secs_f64();
         let mut nll = None;
         if let Some(answer) = t["answer"].as_str() {
@@ -612,7 +609,7 @@ pub fn gen(
                     .to_vec();
             let mut rows = logits.clone();
             if gold.len() > 1 {
-                rows.extend(r.m.forward(&mut s, &gold[..gold.len() - 1], o, true));
+                rows.extend(r.m.prefill(&mut s, &gold[..gold.len() - 1], o, true));
                 s.rollback(ids.len());
             }
             let odds = rows.chunks(r.m.cfg.vocab).zip(&gold);

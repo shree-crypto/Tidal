@@ -235,7 +235,8 @@ impl Engine {
         self.spill_dir.join(format!("agent{i}.kv"))
     }
 
-    /// Pause agent `i`: with lending on, write its KV to SSD and lend its RAM to the cache.
+    /// Pause agent `i`: with lending on, write its KV to SSD and lend its RAM to the cache
+    /// (unless the KV is on the GPU).
     pub fn pause(&mut self, i: usize) -> Result<()> {
         if self.agents[i].paused {
             return Ok(());
@@ -251,7 +252,8 @@ impl Engine {
             self.stats.lend_skipped += 1;
         }
         self.agents[i].paused_at = self.clock;
-        if self.lending && !short {
+        // KV on the GPU stays there: there is no copy in RAM to write, or RAM to lend
+        if self.lending && !short && self.model.gpu_ctx().is_none() {
             let p = self.spill_path(i);
             let t = std::time::Instant::now();
             let n = self.agents[i].sess.kv.spill(&p, self.incremental_spill)?;
