@@ -1030,3 +1030,29 @@ fn fewer_experts_apply_to_decode_only() {
     assert_eq!(all.1, run(2).1);
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn refinements_that_arrive_in_time_count_in_every_counter() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let root = temp_dir("late-counts");
+    let out = packed(&root, &Tiny::new(Family::Qwen3Moe), DType::Bf16);
+    let m = Model::load(&out, 64 << 20, 2, false).unwrap();
+    // nothing cached and all the time in the world: candidates run refined on the late planes
+    let opts = RunOpts {
+        decode: Precision::Tidal,
+        wait_us: 5_000_000,
+        lookahead: false,
+        ..Default::default()
+    };
+    let mut s = m.new_session(KvMode::F32);
+    for t in toks() {
+        m.forward(&mut s, &[t], &opts, false);
+    }
+    let refined = m.stats.cand_refined.load(Relaxed);
+    assert!(refined > 0);
+    assert_eq!(m.stats.cand_bundles.load(Relaxed), refined);
+    let by_layer: u64 = m.stats.layer_cand.lock().iter().map(|l| l.1).sum();
+    assert_eq!(by_layer, refined);
+    assert_eq!(s.cand_refined, refined);
+    std::fs::remove_dir_all(root).unwrap();
+}

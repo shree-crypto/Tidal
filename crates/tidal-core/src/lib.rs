@@ -21,7 +21,9 @@
 //! - [`kv`]: the f32 or 4-bit KV cache and shared prompt-prefix blocks.
 //! - [`profile`]: per-expert base tables and error scores (`profile.bin`, from PagedMoE).
 //! - [`bundles`]: channel bundles, partial refinement of an expert along its channels.
-//! - [`model`]: the forward pass and the per-token refinement policy ([`model::Model`]).
+//! - [`model`]: the forward pass ([`model::Model`]).
+//! - `refine`: the per-token refinement policy, the same for the CPU and the GPU: which experts
+//!   run refined, what is read within the budget, and the counters.
 //! - [`sched`]: several agents on one model, with KV spill and memory lending on pause.
 //! - [`spec`]: guessing tokens ahead, several per pass, when it pays.
 //! - [`stage`]: one model split into layer-range stages in separate processes or machines,
@@ -60,6 +62,7 @@ pub mod pool;
 pub mod power;
 pub mod profile;
 pub mod quant;
+mod refine;
 pub mod sched;
 pub mod spec;
 pub mod stage;
