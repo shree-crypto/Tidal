@@ -341,6 +341,9 @@ fn load_model(a: &Args) -> Result<Model> {
                 ctx,
                 a.n("gpu-sessions", 1usize)?,
                 a.n("gpu-experts", 0usize)?,
+                // base-only throughout: the GPU holds experts at 2 bits (Q2_K), as fast as 2 bits
+                // and with twice the experts in the same memory
+                a.s("mode", "tidal") == "base" && a.s("prefill", "full") != "full",
             ) {
                 Ok(info) => {
                     eprintln!("gpu: {info}");

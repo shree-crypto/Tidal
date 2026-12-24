@@ -112,7 +112,7 @@ fn gpu_graph_matches_cpu() {
                 };
                 let cpu = Model::load(&out, 64 << 20, 1, false).unwrap();
                 let mut gpu = Model::load(&out, 64 << 20, 1, false).unwrap();
-                let info = gpu.enable_gpu_graph(64, 1, slots).unwrap();
+                let info = gpu.enable_gpu_graph(64, 1, slots, false).unwrap();
                 eprintln!("{fam:?} {decode:?} on {info}");
                 let decode = (decode, slots); // shown in every message below
                 let mut a = cpu.new_session(KvMode::F32);
@@ -223,7 +223,7 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
             };
             let cpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
             let mut gpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
-            let info = gpu.enable_gpu_graph(64, 1, 2).unwrap();
+            let info = gpu.enable_gpu_graph(64, 1, 2, false).unwrap();
             eprintln!("{fam:?} {decode:?} on {info}");
             let mut a = cpu.new_session(KvMode::F32);
             let mut b = gpu.new_session(KvMode::F32);

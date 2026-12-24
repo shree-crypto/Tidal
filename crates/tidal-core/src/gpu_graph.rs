@@ -7,7 +7,7 @@
 //! decides and reads refinements, and queues their upload.
 
 use crate::config::{QkNorm, Routing};
-use crate::ggml_gpu::{nested_to_q4_1, Q4_1_BLOCK};
+use crate::ggml_gpu::{base_to_q2_k, nested_to_q4_1, Q2_K_BLOCK, Q4_1_BLOCK};
 use crate::quant::G;
 use anyhow::{bail, ensure, Result};
 use parking_lot::Mutex;
@@ -88,6 +88,7 @@ pub fn prompt_chunk() -> usize {
 pub mod ty {
     pub const F32: i32 = 0;
     pub const F16: i32 = 1;
+    pub const Q2_K: i32 = 10;
     pub const Q4_1: i32 = 3;
     pub const Q8_0: i32 = 8;
     pub const Q4_K: i32 = 12;
@@ -207,6 +208,8 @@ pub struct GraphGpu {
     pub shape: GraphShape,
     pub ctx_len: usize,
     expert_bytes: [usize; 3],
+    /// experts are held as Q2_K from their base planes alone (base-only runs), not Q4_1
+    two_bit: bool,
 }
 
 unsafe impl Send for GraphGpu {}
@@ -225,11 +228,15 @@ impl GraphGpu {
     /// caches held on the GPU at once (a session whose cache was given away is replayed).
     /// `slots`: experts each layer's bank holds (0, or at least the expert count: all of them);
     /// fewer than all makes the banks an expert cache, filled through [`GraphGpu::eval_cached`].
+    /// `two_bit`: hold experts as Q2_K from their base planes (for base-only runs; needs
+    /// `hidden` and `inter` multiples of 256, else Q4_1), never refined.
+    #[allow(clippy::too_many_arguments)]
     pub fn new<'a>(
         s: GraphShape,
         ctx_len: usize,
         sessions: usize,
         slots: usize,
+        two_bit: bool,
         mut dense: impl FnMut(&str) -> Option<GpuWeight<'a>>,
         base: impl Fn(usize, usize, usize) -> &'a [u8],
     ) -> Result<Self> {
@@ -314,13 +321,13 @@ impl GraphGpu {
             }),
             info: String::new(),
             ctx_len,
-            expert_bytes: [
-                s.inter * s.hidden / 32 * Q4_1_BLOCK,
-                s.inter * s.hidden / 32 * Q4_1_BLOCK,
-                s.inter * s.hidden / 32 * Q4_1_BLOCK,
-            ],
+            expert_bytes: [s.inter * s.hidden / 32 * Q4_1_BLOCK; 3],
+            two_bit: two_bit && s.hidden.is_multiple_of(256) && s.inter.is_multiple_of(256),
             shape: s,
         };
+        if g.two_bit {
+            g.expert_bytes = [g.shape.inter * g.shape.hidden / 256 * Q2_K_BLOCK; 3];
+        }
         g.load(&mut dense, &base)?;
         Ok(g)
     }
@@ -376,9 +383,10 @@ impl GraphGpu {
         }
         for l in 0..s.layers as i32 {
             unsafe {
-                tt_def(c, l, kind::GATE, ty::Q4_1, h, inter, ne);
-                tt_def(c, l, kind::UP, ty::Q4_1, h, inter, ne);
-                tt_def(c, l, kind::DOWN, ty::Q4_1, inter, h, ne);
+                let t = if self.two_bit { ty::Q2_K } else { ty::Q4_1 };
+                tt_def(c, l, kind::GATE, t, h, inter, ne);
+                tt_def(c, l, kind::UP, t, h, inter, ne);
+                tt_def(c, l, kind::DOWN, t, inter, h, ne);
             }
         }
         let mut err = vec![0u8; 512];
@@ -404,7 +412,7 @@ impl GraphGpu {
             for e in 0..nslots {
                 for (k, &(rows, cols)) in dims.iter().enumerate() {
                     q.resize(self.expert_bytes[k], 0);
-                    nested_to_q4_1(base(l, e, k), None, rows, cols, &mut q);
+                    self.to_bank(base(l, e, k), None, rows, cols, &mut q);
                     let off = e * self.expert_bytes[k];
                     let rc = unsafe {
                         tt_set(c, l as i32, kind::GATE + k as i32, q.as_ptr(), off, q.len())
@@ -426,12 +434,17 @@ impl GraphGpu {
         let free_mb = unsafe { tt_free_mem(c) } >> 20;
         self.info = format!(
             "{name} through llama.cpp's ggml, whole forward pass on the GPU ({} MB: dense, \
-             {} at 4 bits, KV for {} sessions x {} positions; {} MB free)",
+             {} at {}, KV for {} sessions x {} positions; {} MB free)",
             unsafe { tt_bytes(c) } >> 20,
             if nslots < s.experts {
                 format!("a cache of {nslots} of {} experts per layer", s.experts)
             } else {
                 "every expert".into()
+            },
+            if self.two_bit {
+                "2 bits (base)"
+            } else {
+                "4 bits"
             },
             self.inner.lock().slots.len(),
             self.ctx_len,
@@ -480,6 +493,30 @@ impl GraphGpu {
             .map(|c| (c.evals, c.passes, c.loads))
     }
 
+    /// Whether the banks hold experts as Q2_K from their base planes (never refined).
+    pub fn two_bit(&self) -> bool {
+        self.two_bit
+    }
+
+    /// One matrix of an expert in the banks' format: Q2_K from `base` when the banks are 2-bit
+    /// (`low` unused), else Q4_1, refined with `low`. Returns whether it is refined.
+    pub fn to_bank(
+        &self,
+        base: &[u8],
+        low: Option<&[u8]>,
+        rows: usize,
+        cols: usize,
+        out: &mut [u8],
+    ) -> bool {
+        if self.two_bit {
+            base_to_q2_k(base, rows, cols, out);
+            false
+        } else {
+            nested_to_q4_1(base, low, rows, cols, out);
+            low.is_some()
+        }
+    }
+
     /// Snapshot of which experts run refined.
     pub fn refined(&self) -> Vec<bool> {
         self.inner.lock().refined.clone()
@@ -488,6 +525,9 @@ impl GraphGpu {
     /// Copy the refined version of expert `(l, e)` into its bank (its gate, up and down base and
     /// low planes). It is used from the next batch on.
     pub fn refine(&self, l: usize, e: usize, base: [&[u8]; 3], low: [&[u8]; 3]) -> Result<()> {
+        if self.two_bit {
+            return Ok(()); // 2-bit banks hold base planes only
+        }
         let s = &self.shape;
         let dims = [
             (s.inter, s.hidden),
@@ -525,6 +565,9 @@ impl GraphGpu {
     /// planes and refinement planes. Converts on all cores and uploads each run of consecutive
     /// experts with one copy per matrix, rather than three copies per expert.
     pub fn refine_layer(&self, l: usize, items: &[ExpertPlanes<'_>]) -> Result<()> {
+        if self.two_bit {
+            return Ok(()); // 2-bit banks hold base planes only
+        }
         use rayon::prelude::*;
         let s = &self.shape;
         let dims = [
@@ -840,11 +883,6 @@ impl GraphGpu {
         }
     }
 
-    /// Run layer `l` alone for a batch whose experts may not fit the cache: one pass with the
-    /// experts the bank holds (which also gives the routing), then the chosen experts it lacks
-    /// in rounds of at most `slots`, each with the others weighted 0. Returns the hidden state
-    /// entering layer `l + 1`; `out` gets layer `l`'s routing.
-    #[allow(clippy::too_many_arguments)]
     /// One batch with the GPU's expert cache, where experts the GPU lacks run on the CPU instead
     /// of being loaded (llama.cpp's and Fiddler's split): layer by layer the GPU runs attention
     /// and the experts it holds, then `cpu` adds the rest. Nothing is loaded here; see
@@ -996,6 +1034,11 @@ impl GraphGpu {
             .map_or((0, 0), |c| (c.on_gpu, c.on_cpu))
     }
 
+    /// Run layer `l` alone for a batch whose experts may not fit the cache: one pass with the
+    /// experts the bank holds (which also gives the routing), then the chosen experts it lacks
+    /// in rounds of at most `slots`, each with the others weighted 0. Returns the hidden state
+    /// entering layer `l + 1`; `out` gets layer `l`'s routing.
+    #[allow(clippy::too_many_arguments)]
     fn layer_rounds(
         &self,
         slot: usize,

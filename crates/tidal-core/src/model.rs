@@ -797,6 +797,7 @@ impl Model {
         ctx_len: usize,
         sessions: usize,
         expert_slots: usize,
+        two_bit: bool,
     ) -> Result<String> {
         use crate::gpu_graph::{ty, GpuWeight, GraphGpu, GraphShape};
         use std::borrow::Cow;
@@ -933,7 +934,7 @@ impl Model {
             Some(r) => &r.base[(l * ne + e) * brec + eoff[k]..][..nb[k]],
             None => &store.base(l, e)[eoff[k]..eoff[k] + nb[k]],
         };
-        let g = GraphGpu::new(shape, ctx_len, sessions, expert_slots, dense, base)?;
+        let g = GraphGpu::new(shape, ctx_len, sessions, expert_slots, two_bit, dense, base)?;
         // one token through the whole graph now, so an op the GPU lacks shows up here; then a
         // prompt-sized batch, so the GPU builds its matrix-matrix code at load and not during
         // the first prompt (id 0 is no session's, so the slot is free again for the first one)
@@ -1896,6 +1897,9 @@ impl Model {
     /// of them (full mode: read from the SSD first). Base mode keeps the base planes.
     #[cfg(feature = "ggml-gpu")]
     fn graph_refresh(&self, g: &crate::gpu_graph::GraphGpu, opts: &RunOpts) {
+        if g.two_bit() {
+            return; // 2-bit banks are never refined
+        }
         let c = &self.cfg;
         if opts.decode == Precision::Base {
             return;
@@ -2009,14 +2013,14 @@ impl Model {
                 let lo = low
                     .as_ref()
                     .map(|lo| &lo.as_slice()[el[k]..el[k] + quant::low_bytes(rows, cols)]);
-                crate::ggml_gpu::nested_to_q4_1(base, lo, rows, cols, &mut q[k]);
+                g.to_bank(base, lo, rows, cols, &mut q[k]);
             }
-            low.is_some()
+            low.is_some() && !g.two_bit()
         };
         // split mode: the GPU's experts come from the pack's row files, refined unless the
         // policy is base only, so they run as the CPU would run them
         let (ne, brec, lrec) = (c.experts, self.store.base_rec, self.store.low_rec);
-        let refine = opts.decode != Precision::Base;
+        let refine = opts.decode != Precision::Base && !g.two_bit();
         let load_split = |l: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
             let r = split.expect("split mode");
             let key = l * ne + e;
@@ -2025,7 +2029,7 @@ impl Model {
             for (k, &(rows, cols)) in dims.iter().enumerate() {
                 let base = &b[eb[k]..eb[k] + quant::base_bytes(rows, cols)];
                 let low = refine.then(|| &lo[el[k]..el[k] + quant::low_bytes(rows, cols)]);
-                crate::ggml_gpu::nested_to_q4_1(base, low, rows, cols, &mut q[k]);
+                g.to_bank(base, low, rows, cols, &mut q[k]);
             }
             refine
         };

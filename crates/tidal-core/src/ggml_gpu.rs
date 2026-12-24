@@ -40,6 +40,61 @@ extern "C" {
 /// Q4_1 block: f16 scale, f16 min, 16 bytes of 4-bit codes (32 weights).
 pub const Q4_1_BLOCK: usize = 20;
 
+/// Q2_K block (256 weights): 16 sub-block bytes (4-bit scale, 4-bit min), 64 bytes of 2-bit
+/// codes, f16 d, f16 dmin.
+pub const Q2_K_BLOCK: usize = 84;
+
+/// Convert base planes (`rows` x `cols`, `cols` a multiple of 256) to ggml Q2_K rows, so a
+/// base-only expert takes 2.6 bits on the GPU, not Q4_1's 5. Each Q2_K block holds four base
+/// groups: their codes stay as they are, their scales and minimums become 4-bit steps of the
+/// block's d and dmin (about 6% of the weights' size added to the base's own error).
+pub fn base_to_q2_k(base: &[u8], rows: usize, cols: usize, out: &mut [u8]) {
+    debug_assert!(cols.is_multiple_of(256));
+    let blocks = rows * cols / 256;
+    debug_assert_eq!(out.len(), blocks * Q2_K_BLOCK);
+    let code = |b: &[u8], i: usize| (b[4 + i % 16] >> (2 * (i / 16))) & 3;
+    for k in 0..blocks {
+        let gs: [&[u8]; 4] =
+            std::array::from_fn(|j| &base[(4 * k + j) * BASE_GROUP..(4 * k + j + 1) * BASE_GROUP]);
+        let f = |b: &[u8], o: usize| f16::from_le_bytes([b[o], b[o + 1]]).to_f32();
+        // base: w = m + (4 c + 1.5) s, so per group step 4 s and value at code 0 m + 1.5 s
+        let step: [f32; 4] = std::array::from_fn(|j| 4.0 * f(gs[j], 0));
+        let neg: [f32; 4] = std::array::from_fn(|j| -(f(gs[j], 2) + 1.5 * f(gs[j], 0)));
+        let o = &mut out[k * Q2_K_BLOCK..(k + 1) * Q2_K_BLOCK];
+        let d = f16::from_f32(step.iter().fold(0f32, |a, &x| a.max(x)) / 15.0);
+        let sign = if neg.iter().sum::<f32>() < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let dmin = f16::from_f32(sign * neg.iter().fold(0f32, |a, &x| a.max(x.abs())) / 15.0);
+        let q4 = |x: f32, unit: f32| {
+            if unit == 0.0 {
+                0
+            } else {
+                (x / unit).round().clamp(0.0, 15.0) as u8
+            }
+        };
+        for j in 0..4 {
+            let b = q4(step[j], d.to_f32()) | (q4(neg[j], dmin.to_f32()) << 4);
+            o[4 * j..4 * j + 4].fill(b);
+        }
+        // codes: ggml packs 4 weights 32 apart into each byte of a 128-weight half
+        for half in 0..2 {
+            for l in 0..32 {
+                let mut b = 0u8;
+                for s in 0..4 {
+                    let i = half * 128 + 32 * s + l;
+                    b |= code(gs[i / 64], i % 64) << (2 * s);
+                }
+                o[16 + half * 32 + l] = b;
+            }
+        }
+        o[80..82].copy_from_slice(&d.to_le_bytes());
+        o[82..84].copy_from_slice(&dmin.to_le_bytes());
+    }
+}
+
 /// False on a Windows PC without a Vulkan driver. tidal.exe loads vulkan-1.dll on first use
 /// (tidal-cli/build.rs), so ggml's Vulkan code would crash there instead of finding no GPU.
 #[cfg(all(windows, feature = "vulkan"))]
@@ -305,6 +360,53 @@ mod tests {
             }
         }
         v
+    }
+
+    fn dequant_q2_k(q: &[u8], n: usize) -> Vec<f32> {
+        let mut v = vec![0f32; n];
+        for b in 0..n / 256 {
+            let o = &q[b * Q2_K_BLOCK..(b + 1) * Q2_K_BLOCK];
+            let (sc, qs) = (&o[0..16], &o[16..80]);
+            let d = f16::from_le_bytes([o[80], o[81]]).to_f32();
+            let dmin = f16::from_le_bytes([o[82], o[83]]).to_f32();
+            for i in 0..256 {
+                let (half, rest) = (i / 128, i % 128);
+                let code = (qs[half * 32 + rest % 32] >> (2 * (rest / 32))) & 3;
+                let s = sc[i / 16];
+                v[b * 256 + i] = d * (s & 15) as f32 * code as f32 - dmin * (s >> 4) as f32;
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn base_converts_to_q2_k() {
+        let (rows, cols) = (4, 512);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01 * (1.0 + (i / 64 % 3) as f32))
+            .collect();
+        let (b, _) = quantize_matrix_nested(&w, rows, cols);
+        let mut q = vec![0u8; rows * cols / 256 * Q2_K_BLOCK];
+        base_to_q2_k(&b, rows, cols, &mut q);
+        let got = dequant_q2_k(&q, rows * cols);
+        let mut want = vec![0f32; rows * cols];
+        let bb = cols / G * BASE_GROUP;
+        for r in 0..rows {
+            dequant_row_nested(
+                &b[r * bb..(r + 1) * bb],
+                None,
+                &mut want[r * cols..(r + 1) * cols],
+            );
+        }
+        let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+        let err: Vec<f32> = want.iter().zip(&got).map(|(a, g)| a - g).collect();
+        // the 4-bit sub-block scales and mins of Q2_K add a little to the base's own error
+        assert!(
+            rms(&err) < 0.08 * rms(&want),
+            "error {} of {}",
+            rms(&err),
+            rms(&want)
+        );
     }
 
     #[test]
