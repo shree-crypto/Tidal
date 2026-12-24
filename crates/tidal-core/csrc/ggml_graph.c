@@ -81,6 +81,11 @@ tt_ctx * tt_open(const tt_cfg * cfg, char * err, size_t errlen) {
 const char * tt_name(const tt_ctx * c) { return c->name; }
 
 // free device memory in bytes (0 if the backend does not say)
+// 1 when the GPU shares the system's memory (an integrated GPU): its free memory says little
+int tt_shared_mem(const tt_ctx * c) {
+    return ggml_backend_dev_type(ggml_backend_get_device(c->backend)) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
 size_t tt_free_mem(const tt_ctx * c) {
     size_t fr = 0, tot = 0;
     ggml_backend_dev_memory(ggml_backend_get_device(c->backend), &fr, &tot);

@@ -343,7 +343,7 @@ fn load_model(a: &Args) -> Result<Model> {
                 a.n("gpu-experts", 0usize)?,
                 // base-only throughout: the GPU holds experts at 2 bits (Q2_K), as fast as 2 bits
                 // and with twice the experts in the same memory
-                a.s("mode", "tidal") == "base" && a.s("prefill", "full") != "full",
+                run_opts(a).is_ok_and(|o| o.decode == Precision::Base && !o.prefill_full),
             ) {
                 Ok(info) => {
                     eprintln!("gpu: {info}");
@@ -354,7 +354,7 @@ fn load_model(a: &Args) -> Result<Model> {
                 }
                 // asked for a split with the CPU: running on the CPU alone instead is not what
                 // was asked for (and a benchmark would measure the wrong thing), so stop
-                Err(e) if a.get("gpu-experts").is_some() => {
+                Err(e) if a.n("gpu-experts", 0usize)? > 0 => {
                     bail!("--gpu-graph with --gpu-experts could not start: {e:#}")
                 }
                 Err(e) => eprintln!("warning: --gpu-graph unavailable ({e:#}); not using it"),

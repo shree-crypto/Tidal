@@ -39,6 +39,7 @@ extern "C" {
     fn tt_open(cfg: *const TtCfg, err: *mut c_char, n: usize) -> *mut c_void;
     fn tt_name(c: *const c_void) -> *const c_char;
     fn tt_free_mem(c: *const c_void) -> usize;
+    fn tt_shared_mem(c: *const c_void) -> i32;
     fn tt_def(c: *mut c_void, layer: i32, kind: i32, ty: i32, ne0: i64, ne1: i64, ne2: i64) -> i32;
     fn tt_alloc(c: *mut c_void, err: *mut c_char, n: usize) -> i32;
     fn tt_bytes(c: *const c_void) -> usize;
@@ -214,6 +215,12 @@ pub struct GraphGpu {
 
 unsafe impl Send for GraphGpu {}
 unsafe impl Sync for GraphGpu {}
+
+/// A layer's expert-to-slot map as the GPU gets it: an expert the bank lacks points at slot 0
+/// (its weight is 0 or the pass is redone), never at -1, which ggml would read out of bounds.
+fn gpu_map(slot_of: &[i32]) -> Vec<i32> {
+    slot_of.iter().map(|&b| b.max(0)).collect()
+}
 
 fn cstr(b: &[u8]) -> String {
     CStr::from_bytes_until_nul(b)
@@ -401,7 +408,8 @@ impl GraphGpu {
         // activations for a prompt pass, the backend's own buffers, and room to spare
         let room = (512usize << 20).max(free / 25);
         let need = dense_b + banks_b + kv_b + room;
-        if free > 0 && need > free {
+        // an integrated GPU's reported free memory is often only its small reserved part
+        if free > 0 && need > free && unsafe { tt_shared_mem(c) } == 0 {
             let left = free.saturating_sub(dense_b + kv_b + room);
             let fits = left / (s.layers * expert_b);
             let hint = if fits >= s.top_k && fits < nslots {
@@ -455,7 +463,7 @@ impl GraphGpu {
                 }
             }
             if let Some(cache) = self.inner.lock().cache.as_ref() {
-                let m = &cache.slot_of[l * s.experts..(l + 1) * s.experts];
+                let m = gpu_map(&cache.slot_of[l * s.experts..(l + 1) * s.experts]);
                 ensure!(
                     unsafe { tt_set_map(c, l as i32, m.as_ptr()) } == 0,
                     "expert map upload failed"
@@ -1188,7 +1196,7 @@ impl GraphGpu {
             changed = true;
         }
         if changed {
-            let m = &cache.slot_of[l * ne..(l + 1) * ne];
+            let m = gpu_map(&cache.slot_of[l * ne..(l + 1) * ne]);
             let rc = unsafe { tt_set_map(self.ctx, l as i32, m.as_ptr()) };
             ensure!(rc == 0, "expert map upload failed");
         }

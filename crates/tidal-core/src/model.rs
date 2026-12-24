@@ -811,9 +811,12 @@ impl Model {
         // split mode whenever the GPU holds only some experts (the CPU runs the others, from RAM
         // or the SSD); TIDAL_GPU_SPLIT=0 keeps the older mode that copies each missing expert
         // to the GPU, for comparison (not with the base on the SSD)
+        // (packs with channel bundles store refinements bundle by bundle, which split mode's
+        // row reads do not take apart yet: they keep the older mode)
         let split = self.store.base_on_ssd()
             || (expert_slots > 0
                 && expert_slots < self.cfg.experts
+                && self.store.bundles.is_none()
                 && std::env::var("TIDAL_GPU_SPLIT").as_deref() != Ok("0"));
         if self.store.base_on_ssd() {
             anyhow::ensure!(
@@ -949,8 +952,7 @@ impl Model {
         Ok(info)
     }
 
-    /// The GPU expert cache's counters (batches, graph passes, experts loaded), if it has one.
-    /// With the experts on the SSD: expert uses the GPU ran and the CPU ran so far.
+    /// Split mode (the GPU holds only some experts): expert uses the GPU ran and the CPU ran.
     pub fn gpu_split_stats(&self) -> (u64, u64) {
         #[cfg(feature = "ggml-gpu")]
         return self.graph.as_ref().map_or((0, 0), |g| g.split_stats());
@@ -958,6 +960,7 @@ impl Model {
         (0, 0)
     }
 
+    /// The GPU expert cache's counters (batches, graph passes, experts loaded), if it has one.
     pub fn gpu_cache_stats(&self) -> Option<(u64, u64, u64)> {
         #[cfg(feature = "ggml-gpu")]
         return self.graph.as_ref().and_then(|g| g.cache_stats());
@@ -1242,11 +1245,12 @@ impl Model {
         if decode && opts.max_experts > 0 {
             routes.iter_mut().for_each(|r| r.truncate(opts.max_experts));
         }
-        self.moe_routes(l, x, n, routes, decode, opts, pc)
+        self.moe_routes(l, x, n, routes, None, decode, opts, pc)
     }
 
     /// [`Model::moe`] with the routing given: `routes[t]` is row t's (expert, gate weight),
-    /// highest weight first. The GPU's split mode hands over only the experts it lacks.
+    /// highest weight first. `skip[e]`: expert `e` runs elsewhere (the GPU's split mode), so it
+    /// is neither run, read nor voted for here, while the others keep their ranks.
     #[allow(clippy::too_many_arguments)]
     fn moe_routes(
         &self,
@@ -1254,15 +1258,22 @@ impl Model {
         x: &[f32],
         n: usize,
         routes: Vec<Vec<(usize, f32)>>,
+        skip: Option<&[bool]>,
         decode: bool,
         opts: &RunOpts,
         pc: &mut PassCtx,
     ) -> Vec<f32> {
         let cfg = &self.cfg;
+        let here = |e: usize| !skip.is_some_and(|s| s[e]);
         // routes are sorted by gate weight; the frequency policy votes only for the top few
         let vote = self.store.vote_top();
-        self.store
-            .observe(l, routes.iter().flat_map(|r| r.iter().take(vote).copied()));
+        self.store.observe(
+            l,
+            routes
+                .iter()
+                .flat_map(|r| r.iter().take(vote).copied())
+                .filter(|&(e, _)| here(e)),
+        );
         for (t, r) in routes.iter().enumerate() {
             let u = &mut pc.usage[pc.sess[t]];
             for &(e, w) in r {
@@ -1324,7 +1335,8 @@ impl Model {
         // needs
         if self.store.base_on_ssd() {
             for r in &routes {
-                self.store.base_soon(l, r.iter().map(|&(e, _)| e));
+                self.store
+                    .base_soon(l, r.iter().map(|&(e, _)| e).filter(|&e| here(e)));
             }
             if decode && opts.lookahead && l + 1 < self.layers.end {
                 for r in &self.route(l + 1, x, n) {
@@ -1354,7 +1366,9 @@ impl Model {
         let mut by_e: BTreeMap<usize, Vec<ExpertUse>> = BTreeMap::new();
         for (t, r) in routes.iter().enumerate() {
             for (rank, &(e, w)) in order(l, r).iter().enumerate() {
-                by_e.entry(e).or_default().push((t, w, rank));
+                if here(e) {
+                    by_e.entry(e).or_default().push((t, w, rank));
+                }
             }
         }
         let want_full_prefill = !decode && (opts.prefill_full || opts.decode == Precision::Full);
@@ -2063,7 +2077,19 @@ impl Model {
                 let m = (len - have).min(chunk);
                 let x = embed(&sess.tokens[have..have + m]);
                 if split.is_some() {
-                    self.split_eval(g, slot, have, &x, 0, s, false, opts, pc)
+                    // history the GPU no longer holds: redone with no SSD budget and outside
+                    // this pass's counters
+                    let mut quiet = PassCtx {
+                        sess: Vec::new(),
+                        bucket: Vec::new(),
+                        budget: vec![0],
+                        usage: vec![HashMap::new(); pc.usage.len()],
+                        cand: vec![(0, 0); pc.cand.len()],
+                        price: 0.0,
+                        vsum: 0.0,
+                        vcnt: 0,
+                    };
+                    self.split_eval(g, slot, have, &x, 0, s, false, opts, &mut quiet)
                         .unwrap_or_else(|e| fail(e));
                 } else if cached {
                     g.eval_cached(slot, have, &x, 0, &load)
@@ -2137,10 +2163,7 @@ impl Model {
             let routes = (0..n)
                 .map(|i| {
                     (0..k)
-                        .filter_map(|j| {
-                            let e = sel[i * k + j] as usize;
-                            (!held[e]).then_some((e, wts[i * k + j]))
-                        })
+                        .map(|j| (sel[i * k + j] as usize, wts[i * k + j]))
                         .collect()
                 })
                 .collect();
@@ -2148,7 +2171,7 @@ impl Model {
             let bucket = if pc.budget.len() == 1 { 0 } else { s };
             let sess = std::mem::replace(&mut pc.sess, vec![s; n]);
             let buckets = std::mem::replace(&mut pc.bucket, vec![bucket; n]);
-            let y = self.moe_routes(l, &x, n, routes, decode, opts, pc);
+            let y = self.moe_routes(l, &x, n, routes, Some(held), decode, opts, pc);
             pc.sess = sess;
             pc.bucket = buckets;
             y
