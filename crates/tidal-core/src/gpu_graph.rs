@@ -389,6 +389,40 @@ impl GraphGpu {
                 tt_def(c, l, kind::DOWN, t, inter, h, ne);
             }
         }
+        // say plainly, before allocating, when the GPU cannot hold this, and what would fit:
+        // a card that runs out later fails in the middle of a run instead
+        let mb = |b: usize| b >> 20;
+        let dense_b: usize = ws.iter().map(|w| w.2.data.len()).sum();
+        let expert_b: usize = self.expert_bytes.iter().sum();
+        let banks_b = s.layers * nslots * expert_b;
+        let sessions = self.inner.lock().slots.len();
+        let kv_b = 2 * s.layers * s.kv_heads * s.head_dim * 2 * self.ctx_len * sessions;
+        let free = unsafe { tt_free_mem(c) };
+        // activations for a prompt pass, the backend's own buffers, and room to spare
+        let room = (512usize << 20).max(free / 25);
+        let need = dense_b + banks_b + kv_b + room;
+        if free > 0 && need > free {
+            let left = free.saturating_sub(dense_b + kv_b + room);
+            let fits = left / (s.layers * expert_b);
+            let hint = if fits >= s.top_k && fits < nslots {
+                format!("--gpu-experts {fits} fits")
+            } else if fits < s.top_k {
+                "not even top-k experts per layer fit: use a smaller --gpu-ctx, or the CPU".into()
+            } else {
+                "use a smaller --gpu-ctx".into()
+            };
+            bail!(
+                "the GPU has {} MB free but this needs about {} MB (dense {}, experts {} for {} \
+                 per layer, KV {}, working room {}); {hint}",
+                mb(free),
+                mb(need),
+                mb(dense_b),
+                mb(banks_b),
+                nslots,
+                mb(kv_b),
+                mb(room)
+            );
+        }
         let mut err = vec![0u8; 512];
         if unsafe { tt_alloc(c, err.as_mut_ptr() as *mut c_char, err.len()) } != 0 {
             bail!("{}", cstr(&err));

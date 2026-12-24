@@ -938,7 +938,8 @@ impl Model {
         // one token through the whole graph now, so an op the GPU lacks shows up here; then a
         // prompt-sized batch, so the GPU builds its matrix-matrix code at load and not during
         // the first prompt (id 0 is no session's, so the slot is free again for the first one)
-        let x = vec![0f32; self.cfg.hidden * 64];
+        // (a whole prompt piece, so a card short of memory for one says so now, not mid-run)
+        let x = vec![0f32; self.cfg.hidden * crate::gpu_graph::prompt_chunk().min(g.ctx_len)];
         let (slot, _) = g.slot(0);
         g.eval(slot, 0, &x[..self.cfg.hidden], 1, true)?;
         g.eval(slot, 0, &x, 0, false)?;

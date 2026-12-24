@@ -352,6 +352,11 @@ fn load_model(a: &Args) -> Result<Model> {
                         m.gpu = None; // experts run inside the graph
                     }
                 }
+                // asked for a split with the CPU: running on the CPU alone instead is not what
+                // was asked for (and a benchmark would measure the wrong thing), so stop
+                Err(e) if a.get("gpu-experts").is_some() => {
+                    bail!("--gpu-graph with --gpu-experts could not start: {e:#}")
+                }
                 Err(e) => eprintln!("warning: --gpu-graph unavailable ({e:#}); not using it"),
             }
         }
