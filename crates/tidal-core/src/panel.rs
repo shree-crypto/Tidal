@@ -24,6 +24,7 @@
 //! | Q6_K | per 256 columns: 16 f16 d, 32 bytes unused, 16 x 16 i8 scales, per 64 columns 8 x 64 bytes of low 4 bits and 4 x 64 bytes of high 2 bits |
 
 use crate::ggml::GgType;
+use crate::pack::expert_mats;
 use crate::pool::{pool, SendPtr};
 use crate::quant::{Xq, BASE_GROUP, G, LOW_GROUP};
 use std::sync::OnceLock;
@@ -117,7 +118,6 @@ fn low_to_panels(m: &mut [u8], cols: usize, tmp: &mut Vec<u8>) {
 }
 
 /// Undo [`low_to_panels`].
-#[cfg(feature = "npu")]
 fn low_to_rows(m: &mut [u8], cols: usize, tmp: &mut Vec<u8>) {
     let gpr = cols / G;
     let row = gpr * LOW_GROUP;
@@ -159,11 +159,6 @@ fn base_convert(m: &mut [u8], cols: usize, tmp: &mut Vec<u8>, to_panels: bool) {
     }
 }
 
-/// The three matrices of an expert record: (rows, cols) of gate, up and down.
-fn expert_mats(hidden: usize, inter: usize) -> [(usize, usize); 3] {
-    [(inter, hidden), (inter, hidden), (hidden, inter)]
-}
-
 /// Whether experts of this shape can be interleaved.
 pub fn fits(hidden: usize, inter: usize) -> bool {
     hidden.is_multiple_of(ROWS) && inter.is_multiple_of(ROWS)
@@ -172,34 +167,24 @@ pub fn fits(hidden: usize, inter: usize) -> bool {
 /// Interleave one expert's base record in place, or put it back into rows.
 pub fn expert_base(rec: &mut [u8], hidden: usize, inter: usize, to_panels: bool) {
     let mut tmp = Vec::new();
-    let mut off = 0;
-    for (r, c) in expert_mats(hidden, inter) {
-        let n = crate::quant::base_bytes(r, c);
-        base_convert(&mut rec[off..off + n], c, &mut tmp, to_panels);
-        off += n;
+    for m in expert_mats(hidden, inter) {
+        base_convert(&mut rec[m.base], m.cols, &mut tmp, to_panels);
     }
 }
 
 /// Interleave one expert's low record in place (padding after the payload is left alone).
 pub fn expert_low(rec: &mut [u8], hidden: usize, inter: usize) {
     let mut tmp = Vec::new();
-    let mut off = 0;
-    for (r, c) in expert_mats(hidden, inter) {
-        let n = crate::quant::low_bytes(r, c);
-        low_to_panels(&mut rec[off..off + n], c, &mut tmp);
-        off += n;
+    for m in expert_mats(hidden, inter) {
+        low_to_panels(&mut rec[m.low], m.cols, &mut tmp);
     }
 }
 
 /// Put one expert's interleaved low record back into rows.
-#[cfg(feature = "npu")]
 pub fn expert_low_rows(rec: &mut [u8], hidden: usize, inter: usize) {
     let mut tmp = Vec::new();
-    let mut off = 0;
-    for (r, c) in expert_mats(hidden, inter) {
-        let n = crate::quant::low_bytes(r, c);
-        low_to_rows(&mut rec[off..off + n], c, &mut tmp);
-        off += n;
+    for m in expert_mats(hidden, inter) {
+        low_to_rows(&mut rec[m.low], m.cols, &mut tmp);
     }
 }
 

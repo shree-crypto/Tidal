@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Storage type of a dense tensor in `dense.bin`.
@@ -181,9 +182,8 @@ impl PackMeta {
             );
         }
         // the expert records follow from the config; the packer writes exactly these sizes
-        let (h, i) = (c.hidden, c.inter);
-        let base_rec = 2 * quant::base_bytes(i, h) + quant::base_bytes(h, i);
-        let low_payload = 2 * quant::low_bytes(i, h) + quant::low_bytes(h, i);
+        let [.., down] = expert_mats(c.hidden, c.inter);
+        let (base_rec, low_payload) = (down.base.end, down.low.end);
         let low_rec = if self.bundles == 0 {
             align_up(low_payload)
         } else {
@@ -219,13 +219,46 @@ impl PackMeta {
         }
         Ok(())
     }
-    /// offsets of gate, up, down inside a base record and inside a low record
-    pub fn expert_offsets(cfg: &ModelConfig) -> ([usize; 3], [usize; 3]) {
-        let (h, i) = (cfg.hidden, cfg.inter);
-        let bg = quant::base_bytes(i, h);
-        let lg = quant::low_bytes(i, h);
-        ([0, bg, 2 * bg], [0, lg, 2 * lg])
+}
+
+/// One matrix of an expert, and where its planes are in the expert's base and low records.
+#[derive(Clone, Debug)]
+pub struct ExpertMat {
+    pub rows: usize,
+    pub cols: usize,
+    /// Byte range in a base record.
+    pub base: Range<usize>,
+    /// Byte range in a row-major low record.
+    pub low: Range<usize>,
+}
+
+impl ExpertMat {
+    /// This matrix's base planes in the expert's base record `rec`.
+    pub fn base_in<'a>(&self, rec: &'a [u8]) -> &'a [u8] {
+        &rec[self.base.clone()]
     }
+    /// This matrix's low planes in the expert's low record `rec`.
+    pub fn low_in<'a>(&self, rec: &'a [u8]) -> &'a [u8] {
+        &rec[self.low.clone()]
+    }
+}
+
+/// The matrices of an expert, in the order its records hold them: gate, up, down. Whoever reads
+/// or writes expert records takes shapes, offsets and sizes from here. The records end where
+/// down does.
+pub fn expert_mats(hidden: usize, inter: usize) -> [ExpertMat; 3] {
+    let (mut b, mut l) = (0, 0);
+    [(inter, hidden), (inter, hidden), (hidden, inter)].map(|(rows, cols)| {
+        let (b0, l0) = (b, l);
+        b += quant::base_bytes(rows, cols);
+        l += quant::low_bytes(rows, cols);
+        ExpertMat {
+            rows,
+            cols,
+            base: b0..b,
+            low: l0..l,
+        }
+    })
 }
 
 /// Bytes of a `[rows, cols]` dense tensor stored as `dt`, or None if `cols` doesn't fit the
@@ -577,8 +610,8 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
 
     // ---- experts
     let (h, i) = (cfg.hidden, cfg.inter);
-    let base_rec = 2 * quant::base_bytes(i, h) + quant::base_bytes(h, i);
-    let low_payload = 2 * quant::low_bytes(i, h) + quant::low_bytes(h, i);
+    let [.., down] = expert_mats(h, i);
+    let (base_rec, low_payload) = (down.base.end, down.low.end);
     let lay = match opts.bundles {
         0 => None,
         n => Some(crate::bundles::Layout::new(&cfg, n)?),

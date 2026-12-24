@@ -25,7 +25,7 @@
 use crate::config::ModelConfig;
 use crate::dio::align_up;
 use crate::model::{Hook, Model, MoeHook, Precision, RunOpts};
-use crate::pack::PackMeta;
+use crate::pack::{expert_mats, PackMeta};
 use crate::quant::{self, matmul_nested_view, Xq, BASE_GROUP, G, LOW_GROUP};
 use anyhow::{bail, Result};
 use rayon::prelude::*;
@@ -148,14 +148,14 @@ pub fn expert_ffn_bundles(
     m: usize,
 ) -> Vec<f32> {
     let (h, inter, cpb) = (cfg.hidden, cfg.inter, lay.cpb);
-    let (bo, _) = PackMeta::expert_offsets(cfg);
+    let mats = expert_mats(h, inter);
     let (bh, bi) = ((h / G) * BASE_GROUP, (inter / G) * BASE_GROUP);
     let (lh, gp) = ((h / G) * LOW_GROUP, quant::low_bytes(cpb, h));
     let c = n * cpb;
     let xq = Xq::new(x, m, h);
     // gate and up: refined rows bundle by bundle, then the base rows after them
     let rows = |k: usize, low_off: usize| -> Vec<f32> {
-        let mat = &base[bo[k]..];
+        let mat = mats[k].base_in(base);
         let mut out = vec![0f32; m * inter];
         let mut tmp = vec![0f32; m * cpb.max(inter - c)];
         let put = |r0: usize, nr: usize, tmp: &[f32], out: &mut [f32]| {
@@ -206,7 +206,7 @@ pub fn expert_ffn_bundles(
         }
         Xq::new(&s, m, nc)
     };
-    let down = &base[bo[2]..];
+    let down = mats[2].base_in(base);
     let dstride = (cpb / G) * LOW_GROUP;
     for b in 0..n {
         let low = &bun[b * lay.stride + 2 * gp..(b + 1) * lay.stride];
@@ -289,7 +289,7 @@ pub fn calibrate(model: &Model, seqs: &[Vec<u32>], per_expert: usize) -> Vec<Vec
     }
     let got = std::mem::take(&mut *col.got.lock().unwrap());
     let (h, inter, ex) = (cfg.hidden, cfg.inter, cfg.experts);
-    let (bo, lo) = PackMeta::expert_offsets(cfg);
+    let mats = expert_mats(h, inter);
     (0..cfg.layers * ex)
         .into_par_iter()
         .map(|k| {
@@ -301,20 +301,21 @@ pub fn calibrate(model: &Model, seqs: &[Vec<u32>], per_expert: usize) -> Vec<Vec
             let Some(low) = model.store.fetch_blocking(l, e) else {
                 return native;
             };
-            let (base, low) = (model.store.base(l, e), low.as_slice());
-            let deq = |k: usize, rows: usize, cols: usize, full: bool| {
+            let (base, low) = model.store.rows(l, e, Some(&*low));
+            let deq = |k: usize, full: bool| {
+                let cols = mats[k].cols;
                 let (bpr, lpr) = ((cols / G) * BASE_GROUP, (cols / G) * LOW_GROUP);
-                let mut w = vec![0f32; rows * cols];
-                for r in 0..rows {
-                    let b = &base[bo[k] + r * bpr..bo[k] + (r + 1) * bpr];
-                    let lw = full.then(|| &low[lo[k] + r * lpr..lo[k] + (r + 1) * lpr]);
-                    quant::dequant_row_nested(b, lw, &mut w[r * cols..(r + 1) * cols]);
+                let b = mats[k].base_in(&base).chunks_exact(bpr);
+                let l = mats[k].low_in(low.as_ref().unwrap()).chunks_exact(lpr);
+                let mut w = vec![0f32; mats[k].rows * cols];
+                for ((w, b), l) in w.chunks_exact_mut(cols).zip(b).zip(l) {
+                    quant::dequant_row_nested(b, full.then_some(l), w);
                 }
                 w
             };
-            let (gf, gb) = (deq(0, inter, h, true), deq(0, inter, h, false));
-            let (uf, ub) = (deq(1, inter, h, true), deq(1, inter, h, false));
-            let (df, db) = (deq(2, h, inter, true), deq(2, h, inter, false));
+            let (gf, gb) = (deq(0, true), deq(0, false));
+            let (uf, ub) = (deq(1, true), deq(1, false));
+            let (df, db) = (deq(2, true), deq(2, false));
             // column statistics of down: |Wf_j|^2, <Wf_j, Wb_j>, |Wb_j|^2
             let (mut sff, mut sfb, mut sbb) =
                 (vec![0f64; inter], vec![0f64; inter], vec![0f64; inter]);

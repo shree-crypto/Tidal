@@ -164,3 +164,21 @@ fn tidal_bundle_reads_run_partial_then_reach_exact() {
     );
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn calibration_reads_the_same_weights_however_they_are_kept_in_ram() {
+    let root = temp_dir("bundles-calibrate");
+    let plain = pack_to(&root, "plain", 0, None);
+    let seqs = [toks()];
+    let order = |rows: bool| {
+        // a model loads interleaved where the CPU has the kernels for it
+        let mut m = Model::load(&plain, 64 << 20, 1, false).unwrap();
+        assert!(!rows || m.store.use_panels(false));
+        // layer 0 only: later layers' inputs differ in the last bits between the two kernels
+        let mut orders = tidal_core::bundles::calibrate(&m, &seqs, 8);
+        orders.truncate(tiny().experts);
+        orders
+    };
+    assert!(order(true) == order(false), "channel orders differ");
+    std::fs::remove_dir_all(&root).ok();
+}

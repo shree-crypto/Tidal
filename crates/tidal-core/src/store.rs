@@ -761,6 +761,23 @@ impl ExpertStore {
         let k = (l - self.held.start) * self.experts + e;
         &self.base.as_slice()[k * self.base_rec..(k + 1) * self.base_rec]
     }
+
+    /// Copies of expert `e`'s base record and of `low`, a complete low record this store handed
+    /// out, row by row as in the pack, whichever way the planes are kept in RAM. Code that looks
+    /// inside a record, other than the panel kernels, reads it through this.
+    pub fn rows(&self, l: usize, e: usize, low: Option<&AlignedBuf>) -> (Vec<u8>, Option<Vec<u8>>) {
+        let mut base = self.base(l, e).to_vec();
+        let mut low = low.map(|b| b.as_slice().to_vec());
+        if self.panels() {
+            let (h, i) = self.dims;
+            crate::panel::expert_base(&mut base, h, i, false);
+            if let Some(low) = &mut low {
+                crate::panel::expert_low_rows(low, h, i);
+            }
+        }
+        (base, low)
+    }
+
     /// Name of the SSD reader in use.
     pub fn io_name(&self) -> &'static str {
         self.file.name()
