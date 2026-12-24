@@ -116,8 +116,9 @@
 //!                              KV spill/restore are off.
 //!   --gpu-ctx 4096             KV positions per session on the GPU (--gpu-graph)
 //!   --gpu-sessions 1           sessions whose KV the GPU keeps at once; others are replayed
-//!   --gpu-experts 0            experts per layer the GPU holds (0: all); fewer makes a cache that
-//!                              loads missed experts and redoes that layer, for models that do not fit
+//!   --gpu-experts 0            experts per layer the GPU holds (0: all), for models that do not fit:
+//!                              the GPU runs attention and the experts it holds, the CPU the others
+//!                              (from RAM, or the SSD with --base ssd); the most used move to the GPU
 //!   --npu on|off|emulate       read prompts with the NPU: the busiest experts of each layer run
 //!                              there, the others on the CPU at the same time (AMD Ryzen AI chips
 //!                              with an XDNA 2 NPU, Windows, builds with --features npu). emulate:

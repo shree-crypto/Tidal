@@ -807,15 +807,21 @@ impl Model {
         );
         // the graph reads the pack's row layout, not the CPU's interleaved panels; with the
         // base on the SSD it reads the pack's row files and leaves the CPU its panels
-        let split = self.store.base_on_ssd();
-        if split {
+        // split mode whenever the GPU holds only some experts (the CPU runs the others, from RAM
+        // or the SSD); TIDAL_GPU_SPLIT=0 keeps the older mode that copies each missing expert
+        // to the GPU, for comparison (not with the base on the SSD)
+        let split = self.store.base_on_ssd()
+            || (expert_slots > 0
+                && expert_slots < self.cfg.experts
+                && std::env::var("TIDAL_GPU_SPLIT").as_deref() != Ok("0"));
+        if self.store.base_on_ssd() {
             anyhow::ensure!(
                 expert_slots > 0 && expert_slots < self.cfg.experts,
                 "with the experts on the SSD, --gpu-experts N (fewer than {}) sets how many per \
                  layer the GPU holds; the CPU runs the others",
                 self.cfg.experts
             );
-        } else {
+        } else if !split {
             anyhow::ensure!(
                 self.store.use_panels(false),
                 "the GPU needs the base planes in RAM (--base ram)"
