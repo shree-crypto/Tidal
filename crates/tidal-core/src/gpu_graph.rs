@@ -72,6 +72,19 @@ extern "C" {
 /// KV positions are attended in multiples of this (llama.cpp's flash-attention padding)
 pub const KV_PAD: usize = 256;
 
+/// Tokens per GPU pass when reading a prompt: llama.cpp's default batch, 512 (more tokens per
+/// pass share each expert's weights; 256 read prompts slower on an L4). TIDAL_GPU_CHUNK sets it.
+pub fn prompt_chunk() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("TIDAL_GPU_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(512)
+    })
+}
+
 pub mod ty {
     pub const F32: i32 = 0;
     pub const F16: i32 = 1;

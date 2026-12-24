@@ -44,6 +44,17 @@ typedef struct tt_ctx {
     // buffers) only when its nodes compare equal byte for byte, addresses included.
     void * meta[6];
     uint64_t meta_key[6], meta_use[6], meta_clock;
+    // The graph of the last batch, kept: a next batch of the same shape (decode, token after
+    // token) runs it again as it is, without building or placing it again (llama.cpp reuses its
+    // graph the same way). Only the batch right after it may, so the activations are where the
+    // allocator put them for this graph.
+    struct {
+        int64_t key[8];
+        struct ggml_context * g;
+        struct ggml_cgraph * gf;
+        struct ggml_tensor * tx, * trow, * tpos, * tmask, * tem, * out, * omid, * oend;
+        struct ggml_tensor ** osel, ** ow, ** ohs;
+    } last;
     char name[256];
 } tt_ctx;
 
@@ -144,14 +155,33 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     const tt_cfg * f = &c->cfg;
     const int64_t H = f->hidden, hd = f->head_dim, nh = f->heads, nkh = f->kv_heads, E = f->experts,
                   K = f->top_k, kvd = nkh * hd, qd = nh * hd;
-    static int prof = -1;
+    static int prof = -1, reuse_on = -1;
     if (prof < 0) prof = getenv("TIDAL_GPU_PROF") != NULL;
+    if (reuse_on < 0) { const char * r = getenv("TIDAL_GPU_REUSE"); reuse_on = !(r && r[0] == '0'); }
     const int64_t t0 = prof ? ggml_time_us() : 0;
     size_t meta = ggml_tensor_overhead() * (size_t)(64 * f->layers + 64) + ggml_graph_overhead_custom(8192, false);
     // the kind of batch: same kind, same node addresses (see tt_ctx.meta)
     const uint64_t kind = (uint64_t)n | (uint64_t)(logits_rows == 0 ? 0 : logits_rows == 1 ? 1 : 2) << 32 |
                           (uint64_t)(sel != NULL) << 34 | (uint64_t)(hs_out != NULL) << 35 |
                           (uint64_t)(stop >= 0) << 36 | (uint64_t)(l0 & 0xffff) << 40;
+    const int64_t key[8] = { n, n_kv, kv_off, logits_rows, sel != NULL, hs_out != NULL, stop, l0 };
+    const int reuse = reuse_on && c->last.g && !memcmp(key, c->last.key, sizeof key);
+    struct ggml_context * g = NULL;
+    struct ggml_cgraph * gf = NULL;
+    struct ggml_tensor * tx, * trow, * tpos, * tmask, * tem = NULL, * omid = NULL, * oend = NULL, * out = NULL;
+    struct ggml_tensor ** osel, ** ow, ** ohs;
+    const int64_t l_end = stop >= 0 ? stop + 1 : f->layers;
+    int rc = 0;
+    if (reuse) {
+        g = c->last.g; gf = c->last.gf; tx = c->last.tx; trow = c->last.trow; tpos = c->last.tpos;
+        tmask = c->last.tmask; tem = c->last.tem; out = c->last.out; omid = c->last.omid; oend = c->last.oend;
+        osel = c->last.osel; ow = c->last.ow; ohs = c->last.ohs;
+        c->last.g = NULL; c->last.osel = c->last.ow = c->last.ohs = NULL;
+        goto run;
+    }
+    if (c->last.g) { ggml_free(c->last.g); c->last.g = NULL; }
+    free(c->last.osel); free(c->last.ow); free(c->last.ohs);
+    c->last.osel = c->last.ow = c->last.ohs = NULL;
     int mi = 0;
     for (int i = 0; i < 6; i++) {
         if (c->meta[i] && c->meta_key[i] == kind) { mi = i; break; }
@@ -164,20 +194,18 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     c->meta_use[mi] = ++c->meta_clock;
     if (!c->meta[mi]) { tt_err(err, errlen, "out of memory"); return -1; }
     struct ggml_init_params p = { meta, c->meta[mi], true };
-    struct ggml_context * g = ggml_init(p);
-    struct ggml_cgraph * gf = ggml_new_graph_custom(g, 8192, false);
+    g = ggml_init(p);
+    gf = ggml_new_graph_custom(g, 8192, false);
 
-    struct ggml_tensor * tx = ggml_new_tensor_2d(g, GGML_TYPE_F32, H, n);
-    struct ggml_tensor * trow = ggml_new_tensor_1d(g, GGML_TYPE_I32, n);
-    struct ggml_tensor * tpos = ggml_new_tensor_1d(g, GGML_TYPE_I32, n);
-    struct ggml_tensor * tmask = ggml_new_tensor_2d(g, GGML_TYPE_F16, n_kv, n);
+    tx = ggml_new_tensor_2d(g, GGML_TYPE_F32, H, n);
+    trow = ggml_new_tensor_1d(g, GGML_TYPE_I32, n);
+    tpos = ggml_new_tensor_1d(g, GGML_TYPE_I32, n);
+    tmask = ggml_new_tensor_2d(g, GGML_TYPE_F16, n_kv, n);
     ggml_set_input(tx); ggml_set_input(trow); ggml_set_input(tpos); ggml_set_input(tmask);
-    struct ggml_tensor * tem = NULL, * omid = NULL, * oend = NULL;
     if (stop >= 0) { tem = ggml_new_tensor_2d(g, GGML_TYPE_F32, 1, E); ggml_set_input(tem); }
-    const int64_t l_end = stop >= 0 ? stop + 1 : f->layers;
-    struct ggml_tensor ** osel = calloc((size_t)f->layers, sizeof *osel);
-    struct ggml_tensor ** ow = calloc((size_t)f->layers, sizeof *ow);
-    struct ggml_tensor ** ohs = calloc((size_t)f->layers, sizeof *ohs);
+    osel = calloc((size_t)f->layers, sizeof *osel);
+    ow = calloc((size_t)f->layers, sizeof *ow);
+    ohs = calloc((size_t)f->layers, sizeof *ohs);
     if (l0 < 0 || l0 > f->layers || (stop >= 0 && (stop < l0 || stop >= f->layers || !emask || !stop_out))) { tt_err(err, errlen, "bad first layer"); free(osel); free(ow); free(ohs); ggml_free(g); return -1; }
 
     struct ggml_tensor * hs = tx;
@@ -281,7 +309,6 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             ggml_build_forward_expand(gf, osel[l]); ggml_build_forward_expand(gf, ow[l]);
         }
     }
-    struct ggml_tensor * out = NULL;
     if (logits_rows > 0 && stop < 0) {
         struct ggml_tensor * fin = hs;
         if (logits_rows == 1 && n > 1) fin = ggml_view_2d(g, hs, H, 1, hs->nb[1], (size_t)(n - 1) * hs->nb[1]);
@@ -293,7 +320,6 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         ggml_build_forward_expand(gf, hs);
     }
 
-    int rc = 0;
     if (!c->checked) {
         for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
             struct ggml_tensor * t = ggml_graph_node(gf, i);
@@ -304,8 +330,9 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         }
         c->checked = 1;
     }
+run:;
     const int64_t t1 = prof ? ggml_time_us() : 0;
-    if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { tt_err(err, errlen, "GPU memory for activations is too small"); rc = -2; goto done; }
+    if (!reuse && !ggml_gallocr_alloc_graph(c->alloc, gf)) { tt_err(err, errlen, "GPU memory for activations is too small"); rc = -2; goto done; }
     {
         // Copies from ordinary memory make ggml's Vulkan backend wait on each one (it stages
         // them through one shared buffer), so inputs and outputs go through pinned host memory:
@@ -360,8 +387,8 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         if (prof) {
             const int64_t t4 = ggml_time_us();
             fprintf(stderr, "tidal gpu pass: %d tokens, layers %d-%d: build %.2f ms, allocate and copy %.2f ms, "
-                    "submit %.2f ms, wait %.2f ms\n", n, l0, (int)(stop >= 0 ? stop : f->layers - 1),
-                    (t1 - t0) / 1e3, (t2 - t1) / 1e3, (t3 - t2) / 1e3, (t4 - t3) / 1e3);
+                    "submit %.2f ms, wait %.2f ms%s\n", n, l0, (int)(stop >= 0 ? stop : f->layers - 1),
+                    (t1 - t0) / 1e3, (t2 - t1) / 1e3, (t3 - t2) / 1e3, (t4 - t3) / 1e3, reuse ? " (graph reused)" : "");
         }
         // only layers l0 .. l_end - 1 are written; the rest of the caller's rows stay as they were
         const size_t ls = (size_t)n * K, lh = (size_t)n * H, nl = (size_t)(l_end - l0);
@@ -374,8 +401,15 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         free(heap);
     }
 done:
-    free(osel); free(ow); free(ohs);
-    ggml_free(g);
+    if (rc == 0) {
+        memcpy(c->last.key, key, sizeof key);
+        c->last.g = g; c->last.gf = gf; c->last.tx = tx; c->last.trow = trow; c->last.tpos = tpos;
+        c->last.tmask = tmask; c->last.tem = tem; c->last.out = out; c->last.omid = omid; c->last.oend = oend;
+        c->last.osel = osel; c->last.ow = ow; c->last.ohs = ohs;
+    } else {
+        free(osel); free(ow); free(ohs);
+        ggml_free(g);
+    }
     return rc;
 }
 
@@ -386,6 +420,8 @@ void tt_close(tt_ctx * c) {
     if (c->wbuf) ggml_backend_buffer_free(c->wbuf);
     ggml_free(c->wctx);
     ggml_backend_free(c->backend);
+    if (c->last.g) ggml_free(c->last.g);
+    free(c->last.osel); free(c->last.ow); free(c->last.ohs);
     for (int i = 0; i < 6; i++) free(c->meta[i]);
     free(c->w); free(c->kc); free(c->vc); free(c->map);
     free(c);

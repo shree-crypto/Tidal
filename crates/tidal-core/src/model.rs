@@ -1900,7 +1900,7 @@ impl Model {
         pc: &mut PassCtx,
         all_logits: bool,
     ) -> Vec<Vec<f32>> {
-        const CHUNK: usize = 256;
+        let chunk = crate::gpu_graph::prompt_chunk();
         let c = &self.cfg;
         let h = c.hidden;
         self.graph_refresh(g, opts);
@@ -1953,7 +1953,7 @@ impl Model {
             let len = sess.kv.len;
             let mut have = held.min(len);
             while have < len {
-                let m = (len - have).min(CHUNK);
+                let m = (len - have).min(chunk);
                 let x = embed(&sess.tokens[have..have + m]);
                 if cached {
                     g.eval_cached(slot, have, &x, 0, &load)
@@ -1965,7 +1965,7 @@ impl Model {
             }
             let mut done = 0;
             while done < idx.len() {
-                let m = (idx.len() - done).min(CHUNK);
+                let m = (idx.len() - done).min(chunk);
                 let part = &idx[done..done + m];
                 let ts: Vec<u32> = part.iter().map(|&i| toks[i].1).collect();
                 let lr = if all_logits {
