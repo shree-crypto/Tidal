@@ -275,6 +275,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         // the routing goes into the graph now, before the experts, so its nodes stay in the order
         // llama.cpp's graph has (softmax, reshape, argsort, view, get_rows) and the Vulkan backend
         // runs them as one fused top-k step (llama-graph.cpp does the same)
+        struct ggml_tensor * wout = wsel; // the routing as chosen, before any mask
         if (l == stop) {
             // this round's experts only: the others get weight 0
             struct ggml_tensor * sm = ggml_cont(g, s);
@@ -304,7 +305,7 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             // ids are a view of the argsort, which the allocator would reuse, so they are copied;
             // the weights are read in place when they are a tensor of their own
             osel[l] = sc ? sc : ggml_cont(g, s);
-            ow[l] = wsel->view_src ? ggml_cont(g, wsel) : wsel;
+            ow[l] = wout->view_src ? ggml_cont(g, wout) : wout;
             ggml_set_output(osel[l]); ggml_set_output(ow[l]);
             ggml_build_forward_expand(gf, osel[l]); ggml_build_forward_expand(gf, ow[l]);
         }

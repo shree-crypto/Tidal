@@ -190,3 +190,75 @@ fn gpu_graph_matches_cpu() {
     std::env::remove_var("TIDAL_GPU_FLASH_ATTN");
     assert!(failed.is_empty(), "GPU vs CPU: {failed:#?}");
 }
+
+/// Experts on the SSD (`--base ssd`) with the GPU: the GPU holds some experts at full 4 bits
+/// and runs attention, the CPU runs the experts it lacks from RAM or the SSD. Same logits as
+/// the CPU path with the same store, prefill and decode, at full and base precision.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_with_base_on_ssd_matches_cpu() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for fam in [Family::Olmoe, Family::Qwen3Moe] {
+        let root = temp_dir("gpu-ssd");
+        let (src, out) = (root.join("src"), root.join("pack"));
+        std::fs::create_dir_all(&src).unwrap();
+        let t = Tiny::new(fam);
+        write_checkpoint(&src, &t, 7);
+        pack(&src, &out, DType::GgQ8_0).unwrap();
+        let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
+        let more: Vec<u32> = [5u32, 99, 200, 7].repeat(4);
+        for decode in [Precision::Full, Precision::Base] {
+            let opts = RunOpts {
+                decode,
+                prefill_full: decode == Precision::Full,
+                ..Default::default()
+            };
+            let cpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
+            let mut gpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
+            let info = gpu.enable_gpu_graph(64, 1, 2).unwrap();
+            eprintln!("{fam:?} {decode:?} on {info}");
+            let mut a = cpu.new_session(KvMode::F32);
+            let mut b = gpu.new_session(KvMode::F32);
+            let mut la = cpu.forward(&mut a, &toks, &opts, true);
+            let mut lb = gpu.forward(&mut b, &toks, &opts, true);
+            for &t in &more {
+                la.extend(cpu.forward(&mut a, &[t], &opts, false));
+                lb.extend(gpu.forward(&mut b, &[t], &opts, false));
+            }
+            let n = toks.len() + more.len();
+            let v = la.len() / n;
+            let d = max_rel_diff(&la, &lb);
+            let same = (0..n)
+                .filter(|&i| argmax(&la[i * v..(i + 1) * v]) == argmax(&lb[i * v..(i + 1) * v]))
+                .count();
+            eprintln!("{fam:?} {decode:?}: differ by {d}, top-1 agreed on {same}/{n}");
+            if d >= 0.08 || same + n.div_ceil(16) < n {
+                failed.push(format!(
+                    "{fam:?} {decode:?}: differ by {d}, top-1 agreed on {same}/{n}"
+                ));
+            }
+            let (gpu_uses, cpu_uses) = gpu.gpu_split_stats();
+            eprintln!("  expert uses: {gpu_uses} on the GPU, {cpu_uses} on the CPU");
+            let loads = gpu.gpu_cache_stats().map_or(0, |c| c.2);
+            if loads == 0 {
+                failed.push(format!(
+                    "{fam:?} {decode:?}: no expert was moved to the GPU"
+                ));
+            }
+            if gpu_uses == 0 || cpu_uses == 0 {
+                failed.push(format!(
+                    "{fam:?} {decode:?}: no split ({gpu_uses} GPU, {cpu_uses} CPU)"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "GPU + SSD vs CPU: {failed:#?}");
+}

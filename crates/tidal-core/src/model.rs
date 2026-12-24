@@ -289,6 +289,15 @@ impl Session {
     }
 }
 
+/// The GPU's split mode, for experts on the SSD: the pack's row-layout files its slots are
+/// filled from (the CPU's copy of the base is interleaved), and the precision they hold.
+#[cfg(feature = "ggml-gpu")]
+struct SplitRows {
+    base: memmap2::Mmap,
+    low: memmap2::Mmap,
+    fill: parking_lot::Mutex<Option<Precision>>,
+}
+
 /// Per-pass bookkeeping that `moe` fills for `forward_batch`.
 struct PassCtx {
     /// session of each token in the batch
@@ -370,6 +379,9 @@ pub struct Model {
     /// the whole forward pass on the GPU (see gpu_graph.rs)
     #[cfg(feature = "ggml-gpu")]
     pub graph: Option<crate::gpu_graph::GraphGpu>,
+    /// with the experts on the SSD, the GPU's split mode (see `graph_pass`)
+    #[cfg(feature = "ggml-gpu")]
+    split: Option<SplitRows>,
     /// busy experts of prefill passes on the NPU (see npu/mod.rs)
     #[cfg(feature = "npu")]
     pub npu: Option<crate::npu::Experts>,
@@ -664,6 +676,8 @@ impl Model {
             gpu_share: 1.0,
             #[cfg(feature = "ggml-gpu")]
             graph: None,
+            #[cfg(feature = "ggml-gpu")]
+            split: None,
             #[cfg(feature = "npu")]
             npu: None,
         })
@@ -791,11 +805,37 @@ impl Model {
             self.layers == (0..c.layers),
             "the GPU forward pass needs every layer of the model in this process"
         );
-        // the graph reads the pack's row layout, not the CPU's interleaved panels
-        anyhow::ensure!(
-            self.store.use_panels(false),
-            "the GPU needs the base planes in RAM (--base ram)"
-        );
+        // the graph reads the pack's row layout, not the CPU's interleaved panels; with the
+        // base on the SSD it reads the pack's row files and leaves the CPU its panels
+        let split = self.store.base_on_ssd();
+        if split {
+            anyhow::ensure!(
+                expert_slots > 0 && expert_slots < self.cfg.experts,
+                "with the experts on the SSD, --gpu-experts N (fewer than {}) sets how many per \
+                 layer the GPU holds; the CPU runs the others",
+                self.cfg.experts
+            );
+        } else {
+            anyhow::ensure!(
+                self.store.use_panels(false),
+                "the GPU needs the base planes in RAM (--base ram)"
+            );
+        }
+        let rows = if split {
+            let map = |f: &str| -> Result<memmap2::Mmap> {
+                let file =
+                    std::fs::File::open(self.dir.join(f)).with_context(|| format!("open {f}"))?;
+                // SAFETY: the pack's files are not changed while the engine runs
+                Ok(unsafe { memmap2::Mmap::map(&file)? })
+            };
+            Some(SplitRows {
+                base: map("base.bin")?,
+                low: map("low.bin")?,
+                fill: Default::default(),
+            })
+        } else {
+            None
+        };
         let c = &self.cfg;
         let shape = GraphShape {
             vocab: c.vocab,
@@ -882,7 +922,11 @@ impl Model {
             })
         };
         let store = &self.store;
-        let base = |l: usize, e: usize, k: usize| &store.base(l, e)[eoff[k]..eoff[k] + nb[k]];
+        let (ne, brec) = (self.cfg.experts, store.base_rec);
+        let base = |l: usize, e: usize, k: usize| match &rows {
+            Some(r) => &r.base[(l * ne + e) * brec + eoff[k]..][..nb[k]],
+            None => &store.base(l, e)[eoff[k]..eoff[k] + nb[k]],
+        };
         let g = GraphGpu::new(shape, ctx_len, sessions, expert_slots, dense, base)?;
         // one token through the whole graph now, so an op the GPU lacks shows up here; then a
         // prompt-sized batch, so the GPU builds its matrix-matrix code at load and not during
@@ -893,10 +937,19 @@ impl Model {
         g.eval(slot, 0, &x, 0, false)?;
         let info = g.info.clone();
         self.graph = Some(g);
+        self.split = rows;
         Ok(info)
     }
 
     /// The GPU expert cache's counters (batches, graph passes, experts loaded), if it has one.
+    /// With the experts on the SSD: expert uses the GPU ran and the CPU ran so far.
+    pub fn gpu_split_stats(&self) -> (u64, u64) {
+        #[cfg(feature = "ggml-gpu")]
+        return self.graph.as_ref().map_or((0, 0), |g| g.split_stats());
+        #[cfg(not(feature = "ggml-gpu"))]
+        (0, 0)
+    }
+
     pub fn gpu_cache_stats(&self) -> Option<(u64, u64, u64)> {
         #[cfg(feature = "ggml-gpu")]
         return self.graph.as_ref().and_then(|g| g.cache_stats());
@@ -1172,7 +1225,6 @@ impl Model {
         opts: &RunOpts,
         pc: &mut PassCtx,
     ) -> Vec<f32> {
-        let cfg = &self.cfg;
         let mut routes = self.route(l, x, n);
         if let Some(h) = &opts.hook {
             if let Some(y) = h.0.layer(self, l, x, n, decode, &mut routes) {
@@ -1182,6 +1234,23 @@ impl Model {
         if decode && opts.max_experts > 0 {
             routes.iter_mut().for_each(|r| r.truncate(opts.max_experts));
         }
+        self.moe_routes(l, x, n, routes, decode, opts, pc)
+    }
+
+    /// [`Model::moe`] with the routing given: `routes[t]` is row t's (expert, gate weight),
+    /// highest weight first. The GPU's split mode hands over only the experts it lacks.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_routes(
+        &self,
+        l: usize,
+        x: &[f32],
+        n: usize,
+        routes: Vec<Vec<(usize, f32)>>,
+        decode: bool,
+        opts: &RunOpts,
+        pc: &mut PassCtx,
+    ) -> Vec<f32> {
+        let cfg = &self.cfg;
         // routes are sorted by gate weight; the frequency policy votes only for the top few
         let vote = self.store.vote_top();
         self.store
@@ -1903,7 +1972,10 @@ impl Model {
         let chunk = crate::gpu_graph::prompt_chunk();
         let c = &self.cfg;
         let h = c.hidden;
-        self.graph_refresh(g, opts);
+        let split = self.split.as_ref();
+        if split.is_none() {
+            self.graph_refresh(g, opts);
+        }
         let refined = g.refined();
         let cached = g.cache_stats().is_some();
         // with every expert refined in full mode the routing changes nothing: skip reading it
@@ -1935,6 +2007,30 @@ impl Model {
             }
             low.is_some()
         };
+        // split mode: the GPU's experts come from the pack's row files, refined unless the
+        // policy is base only, so they run as the CPU would run them
+        let (ne, brec, lrec) = (c.experts, self.store.base_rec, self.store.low_rec);
+        let refine = opts.decode != Precision::Base;
+        let load_split = |l: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
+            let r = split.expect("split mode");
+            let key = l * ne + e;
+            let b = &r.base[key * brec..(key + 1) * brec];
+            let lo = &r.low[key * lrec..(key + 1) * lrec];
+            for (k, &(rows, cols)) in dims.iter().enumerate() {
+                let base = &b[eb[k]..eb[k] + quant::base_bytes(rows, cols)];
+                let low = refine.then(|| &lo[el[k]..el[k] + quant::low_bytes(rows, cols)]);
+                crate::ggml_gpu::nested_to_q4_1(base, low, rows, cols, &mut q[k]);
+            }
+            refine
+        };
+        if let Some(r) = split {
+            let mut fill = r.fill.lock();
+            if *fill != Some(opts.decode) {
+                g.refill(&load_split)
+                    .unwrap_or_else(|e| panic!("GPU forward pass failed: {e:#}"));
+                *fill = Some(opts.decode);
+            }
+        }
         let embed = |ts: &[u32]| {
             let mut x = vec![0f32; ts.len() * h];
             for (i, &t) in ts.iter().enumerate() {
@@ -1955,7 +2051,10 @@ impl Model {
             while have < len {
                 let m = (len - have).min(chunk);
                 let x = embed(&sess.tokens[have..have + m]);
-                if cached {
+                if split.is_some() {
+                    self.split_eval(g, slot, have, &x, 0, s, false, opts, pc)
+                        .unwrap_or_else(|e| fail(e));
+                } else if cached {
                     g.eval_cached(slot, have, &x, 0, &load)
                         .unwrap_or_else(|e| fail(e));
                 } else {
@@ -1975,14 +2074,20 @@ impl Model {
                 } else {
                     0
                 };
-                let r = if cached {
+                let r = if split.is_some() {
+                    self.split_eval(g, slot, len + done, &embed(&ts), lr, s, decode, opts, pc)
+                } else if cached {
                     g.eval_cached(slot, len + done, &embed(&ts), lr, &load)
                 } else {
                     g.eval(slot, len + done, &embed(&ts), lr, route)
                 }
                 .unwrap_or_else(|e| fail(e));
                 out[s].extend_from_slice(&r.logits);
-                if route {
+                if split.is_some() {
+                    // the CPU's share was accounted as it ran; let hot experts move to the GPU
+                    g.promote(if decode { 4 } else { 16 }, &load_split)
+                        .unwrap_or_else(|e| fail(e));
+                } else if route {
                     // with an expert cache the pass may have loaded experts: account by what ran
                     let now = if cached { g.refined() } else { Vec::new() };
                     let rf = if cached { &now } else { &refined };
@@ -1994,6 +2099,50 @@ impl Model {
             }
         }
         out
+    }
+
+    /// One batch in the GPU's split mode, the CPU running the experts the GPU lacks on Tidal's
+    /// usual path (SSD reads, budget, bounded wait) for session `s`'s rows.
+    #[cfg(feature = "ggml-gpu")]
+    #[allow(clippy::too_many_arguments)]
+    fn split_eval(
+        &self,
+        g: &crate::gpu_graph::GraphGpu,
+        slot: usize,
+        start: usize,
+        x: &[f32],
+        logits_rows: usize,
+        s: usize,
+        decode: bool,
+        opts: &RunOpts,
+        pc: &mut PassCtx,
+    ) -> Result<crate::gpu_graph::EvalOut> {
+        let c = &self.cfg;
+        let (h, k) = (c.hidden, c.top_k);
+        let mut cpu = |l: usize, mid: &[f32], sel: &[i32], wts: &[f32], held: &[bool]| {
+            let n = mid.len() / h;
+            let mut x = mid.to_vec();
+            norm_rows(&mut x, h, self.vecf(&format!("l{l}.ffn_norm")), c.rms_eps);
+            let routes = (0..n)
+                .map(|i| {
+                    (0..k)
+                        .filter_map(|j| {
+                            let e = sel[i * k + j] as usize;
+                            (!held[e]).then_some((e, wts[i * k + j]))
+                        })
+                        .collect()
+                })
+                .collect();
+            // the rows here are this session's, not the batch's: index them as such
+            let bucket = if pc.budget.len() == 1 { 0 } else { s };
+            let sess = std::mem::replace(&mut pc.sess, vec![s; n]);
+            let buckets = std::mem::replace(&mut pc.bucket, vec![bucket; n]);
+            let y = self.moe_routes(l, &x, n, routes, decode, opts, pc);
+            pc.sess = sess;
+            pc.bucket = buckets;
+            y
+        };
+        g.eval_split(slot, start, x, logits_rows, &mut cpu)
     }
 
     /// Tidal's per-layer bookkeeping for a batch the GPU ran (what `moe` does on the CPU path,

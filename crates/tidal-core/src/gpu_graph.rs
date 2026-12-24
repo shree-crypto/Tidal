@@ -157,7 +157,21 @@ struct Cache {
     evals: u64,
     passes: u64,
     loads: u64,
+    /// `[layers * experts]`: uses, halving every `FREQ_HALF_LIFE` tokens (split mode admits by it)
+    freq: Vec<f32>,
+    /// split mode: expert uses run on the GPU and handed to the CPU
+    on_gpu: u64,
+    on_cpu: u64,
 }
+
+/// Tokens over which an expert's use count halves, for admission in split mode.
+const FREQ_HALF_LIFE: f32 = 64.0;
+
+/// What the CPU adds for the experts the GPU lacks in one layer of a split pass:
+/// `(layer, mid, sel, wts, held)` with `mid` the rows' hidden state after attention
+/// (`[n, hidden]`), `sel`/`wts` the rows' routing (`[n, top_k]`) and `held[e]` whether the GPU
+/// ran expert `e`; returns `[n, hidden]`, the weighted output of the other selected experts.
+pub type CpuExperts<'a> = dyn FnMut(usize, &[f32], &[i32], &[f32], &[bool]) -> Vec<f32> + 'a;
 
 struct Inner {
     /// per expert record (layer * experts + expert): the bank holds its refined version
@@ -290,6 +304,9 @@ impl GraphGpu {
                     evals: 0,
                     passes: 0,
                     loads: 0,
+                    freq: vec![0.0; s.layers * s.experts],
+                    on_gpu: 0,
+                    on_cpu: 0,
                 }),
                 slots: (0..sessions.max(1)).map(|_| None).collect(),
                 clock: 0,
@@ -828,6 +845,157 @@ impl GraphGpu {
     /// in rounds of at most `slots`, each with the others weighted 0. Returns the hidden state
     /// entering layer `l + 1`; `out` gets layer `l`'s routing.
     #[allow(clippy::too_many_arguments)]
+    /// One batch with the GPU's expert cache, where experts the GPU lacks run on the CPU instead
+    /// of being loaded (llama.cpp's and Fiddler's split): layer by layer the GPU runs attention
+    /// and the experts it holds, then `cpu` adds the rest. Nothing is loaded here; see
+    /// [`GraphGpu::promote`]. `out.sel`/`out.wts` hold every layer's routing.
+    pub fn eval_split(
+        &self,
+        slot: usize,
+        start: usize,
+        x: &[f32],
+        logits_rows: usize,
+        cpu: &mut CpuExperts<'_>,
+    ) -> Result<EvalOut> {
+        let s = &self.shape;
+        let (h, ne, k, nl) = (s.hidden, s.experts, s.top_k, s.layers);
+        let n = x.len() / h;
+        let mut out = EvalOut {
+            logits: vec![0f32; logits_rows * s.vocab],
+            sel: vec![0i32; nl * n * k],
+            wts: vec![0f32; nl * n * k],
+        };
+        let mut x = x.to_vec();
+        let mut st = vec![0f32; 2 * n * h];
+        for l in 0..nl {
+            let held: Vec<bool> = {
+                let mut g = self.inner.lock();
+                let c = g
+                    .cache
+                    .as_mut()
+                    .expect("split mode needs the GPU expert cache");
+                c.passes += 1;
+                (0..ne).map(|e| c.slot_of[l * ne + e] >= 0).collect()
+            };
+            let mask: Vec<f32> = held.iter().map(|&b| b as u8 as f32).collect();
+            self.raw_eval(
+                slot,
+                start,
+                &x,
+                l,
+                0,
+                true,
+                None,
+                Some((l, &mask[..], &mut st[..])),
+                &mut out,
+            )?;
+            let r = l * n * k..(l + 1) * n * k;
+            let (mid, end) = st.split_at(n * h);
+            let y = cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], &held);
+            for i in 0..n * h {
+                x[i] = end[i] + y[i];
+            }
+            let mut g = self.inner.lock();
+            let c = g.cache.as_mut().unwrap();
+            c.clock += 1;
+            let now = c.clock;
+            let decay = 0.5f32.powf(n as f32 / FREQ_HALF_LIFE);
+            c.freq[l * ne..(l + 1) * ne]
+                .iter_mut()
+                .for_each(|f| *f *= decay);
+            for &e in &out.sel[r] {
+                let e = e as usize;
+                c.freq[l * ne + e] += 1.0;
+                match usize::try_from(c.slot_of[l * ne + e]) {
+                    Ok(b) => {
+                        c.used[l * c.slots + b] = now;
+                        c.on_gpu += 1;
+                    }
+                    Err(_) => c.on_cpu += 1,
+                }
+            }
+        }
+        self.inner.lock().cache.as_mut().unwrap().evals += 1;
+        if logits_rows > 0 {
+            self.raw_eval(
+                slot,
+                start,
+                &x,
+                nl,
+                logits_rows,
+                false,
+                None,
+                None,
+                &mut out,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// Split mode: load into the GPU, over the least recently used one, each layer's most used
+    /// expert it lacks once that expert is used clearly more (ClassLRU-like admission: recency
+    /// picks the victim, frequency admits), at most `max` loads in all, layers with the widest
+    /// margin first.
+    pub fn promote(&self, max: usize, load: &LoadExpert<'_>) -> Result<usize> {
+        let ne = self.shape.experts;
+        let picks: Vec<(usize, usize)> = {
+            let g = self.inner.lock();
+            let c = g.cache.as_ref().unwrap();
+            let mut m: Vec<(f32, usize, usize)> = (0..self.shape.layers)
+                .filter_map(|l| {
+                    let f = &c.freq[l * ne..(l + 1) * ne];
+                    let e = (0..ne)
+                        .filter(|&e| c.slot_of[l * ne + e] < 0)
+                        .max_by(|&a, &b| f[a].total_cmp(&f[b]))?;
+                    let b = (0..c.slots).min_by_key(|&b| c.used[l * c.slots + b])?;
+                    let gap = f[e] - f[c.held[l * c.slots + b]];
+                    (gap > 1.0).then_some((gap, l, e))
+                })
+                .collect();
+            m.sort_by(|a, b| b.0.total_cmp(&a.0));
+            m.into_iter().take(max).map(|(_, l, e)| (l, e)).collect()
+        };
+        let mut q: [Vec<u8>; 3] = std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
+        for &(l, e) in &picks {
+            self.load_into(l, &[e], &mut q, load, true)?;
+        }
+        Ok(picks.len())
+    }
+
+    /// Load every expert the GPU holds again through `load` (split mode fills its slots at the
+    /// precision its policy gives, instead of the base planes `new` starts from).
+    pub fn refill(&self, load: &LoadExpert<'_>) -> Result<()> {
+        let mut q: [Vec<u8>; 3] = std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
+        let mut guard = self.inner.lock();
+        let inn = &mut *guard;
+        let cache = inn
+            .cache
+            .as_ref()
+            .expect("refill needs the GPU expert cache");
+        for l in 0..self.shape.layers {
+            for b in 0..cache.slots {
+                let e = cache.held[l * cache.slots + b];
+                inn.refined[l * self.shape.experts + e] = load(l, e, &mut q);
+                for (i, qi) in q.iter().enumerate() {
+                    let off = b * self.expert_bytes[i];
+                    let kd = kind::GATE + i as i32;
+                    let rc = unsafe { tt_set(self.ctx, l as i32, kd, qi.as_ptr(), off, qi.len()) };
+                    ensure!(rc == 0, "expert upload failed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Split mode: expert uses run on the GPU and handed to the CPU so far.
+    pub fn split_stats(&self) -> (u64, u64) {
+        self.inner
+            .lock()
+            .cache
+            .as_ref()
+            .map_or((0, 0), |c| (c.on_gpu, c.on_cpu))
+    }
+
     fn layer_rounds(
         &self,
         slot: usize,
