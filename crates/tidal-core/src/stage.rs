@@ -548,8 +548,7 @@ impl Stage {
             "gap: step starts at {pos} but session {sid:x} holds {len} positions"
         );
         if pos < len {
-            s.sess.kv.truncate(pos);
-            s.sess.tokens.truncate(pos);
+            s.sess.rollback(pos);
         }
         let t0 = Instant::now();
         let tk: Vec<(usize, u32)> = toks.iter().map(|&t| (0, t)).collect();
