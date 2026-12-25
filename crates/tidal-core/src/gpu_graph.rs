@@ -289,7 +289,17 @@ pub struct GraphGpu {
     /// and of those experts only the ones that many of the batch's rows chose move to the GPU;
     /// the CPU runs the rest (`TIDAL_GPU_PROMPT_MIN_USES`, default 32)
     pub prompt_min_uses: std::sync::atomic::AtomicUsize,
+    /// split mode, writing: the sure swap rule (`TIDAL_GPU_SWAP=sure`): see [`GraphGpu::promote`]
+    pub swap_sure: std::sync::atomic::AtomicBool,
+    /// written tokens since the sure rule last allowed a swap
+    swap_wait: std::sync::atomic::AtomicUsize,
 }
+
+/// Under the sure rule an expert RAM lacks moves to the GPU only when it is used this many times
+/// more (decayed uses) than the GPU's least used one: the fill or the start was plainly wrong.
+const SURE_LEAD: f32 = 8.0;
+/// and at most one swap in this many written tokens, so whole-expert reads stay rare.
+const SURE_EVERY: usize = 4;
 
 unsafe impl Send for GraphGpu {}
 unsafe impl Sync for GraphGpu {}
@@ -431,6 +441,8 @@ impl GraphGpu {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(32)
                 .into(),
+            swap_sure: (std::env::var("TIDAL_GPU_SWAP").as_deref() == Ok("sure")).into(),
+            swap_wait: 0.into(),
             shape: s,
         };
         if g.two_bit {
@@ -1245,8 +1257,23 @@ impl GraphGpu {
     /// expert it lacks once that expert is used clearly more (ClassLRU-like admission: recency
     /// picks the victim, frequency admits), at most `max` loads in all, layers with the widest
     /// margin first.
-    pub fn promote(&self, max: usize, load: &LoadExpert<'_>) -> Result<usize> {
+    pub fn promote(
+        &self,
+        max: usize,
+        writing: bool,
+        in_ram: &dyn Fn(usize, usize) -> bool,
+        load: &LoadExpert<'_>,
+    ) -> Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         let ne = self.shape.experts;
+        // the sure rule, while writing: an expert RAM holds runs on the CPU with no read, so it
+        // never moves; one RAM lacks moves only on a large lead, at most once in SURE_EVERY
+        // tokens. Each move is a whole-expert read from the SSD.
+        let sure = writing && self.swap_sure.load(Relaxed);
+        if sure && self.swap_wait.fetch_add(1, Relaxed) + 1 < SURE_EVERY {
+            return Ok(0);
+        }
+        let max = if sure { max.min(1) } else { max };
         let picks: Vec<(usize, usize)> = {
             let g = self.inner.lock();
             let c = g.cache.as_ref().unwrap();
@@ -1254,9 +1281,9 @@ impl GraphGpu {
                 .filter_map(|l| {
                     let f = &c.freq[l * ne..(l + 1) * ne];
                     let e = (0..ne)
-                        .filter(|&e| c.slot_of[l * ne + e] < 0)
+                        .filter(|&e| c.slot_of[l * ne + e] < 0 && !(sure && in_ram(l, e)))
                         .max_by(|&a, &b| f[a].total_cmp(&f[b]))?;
-                    let b = if victim_freq() {
+                    let b = if sure || victim_freq() {
                         // the held expert with the fewest expected uses, not the least recent
                         (0..c.slots).min_by(|&a, &b| {
                             f[c.held[l * c.slots + a]].total_cmp(&f[c.held[l * c.slots + b]])
@@ -1265,7 +1292,12 @@ impl GraphGpu {
                         (0..c.slots).min_by_key(|&b| c.used[l * c.slots + b])?
                     };
                     let gap = f[e] - f[c.held[l * c.slots + b]];
-                    (gap > promote_gap()).then_some((gap, l, e))
+                    let need = if sure {
+                        (SURE_LEAD - 1.0) * f[c.held[l * c.slots + b]].max(1.0)
+                    } else {
+                        promote_gap()
+                    };
+                    (gap > need).then_some((gap, l, e))
                 })
                 .collect();
             m.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1274,6 +1306,9 @@ impl GraphGpu {
         let mut q: [Vec<u8>; 3] = std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
         for &(l, e) in &picks {
             self.load_into(l, &[e], &mut q, load, true)?;
+        }
+        if sure && !picks.is_empty() {
+            self.swap_wait.store(0, Relaxed);
         }
         Ok(picks.len())
     }

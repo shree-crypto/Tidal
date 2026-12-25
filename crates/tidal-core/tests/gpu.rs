@@ -477,6 +477,59 @@ fn gpu_split_starts_on_the_experts_earlier_runs_used() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The sure swap rule: while writing, the GPU takes in from the SSD only experts RAM lacks, and
+/// only on a large lead in use; with every expert in RAM it swaps none. Answers stay the same.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_swaps_only_what_ram_lacks_under_the_sure_rule() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        return;
+    }
+    let root = temp_dir("gpu-sure");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    let t = Tiny::new(Family::Olmoe);
+    write_checkpoint(&src, &t, 7);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
+    let more: Vec<u32> = [5u32, 99, 200, 7].repeat(4);
+    let opts = RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let run = |sure: bool| {
+        // a cache with room for every expert's refinement: RAM holds all the CPU runs
+        let mut m = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
+        m.enable_gpu_graph(64, 1, 2, false).unwrap();
+        m.set_gpu_swap_sure(sure);
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks, &opts, true);
+        let before = m.gpu_cache_stats().map_or(0, |c| c.2);
+        for &t in &more {
+            l.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        (l, m.gpu_cache_stats().map_or(0, |c| c.2) - before)
+    };
+    let (plain, plain_swaps) = run(false);
+    let (sure, sure_swaps) = run(true);
+    assert!(
+        plain_swaps > 0,
+        "the plain rule swapped nothing while writing"
+    );
+    assert_eq!(
+        sure_swaps, 0,
+        "swapped in {sure_swaps} experts RAM already held"
+    );
+    let d = max_rel_diff(&plain, &sure);
+    assert!(d < 0.08, "answers moved by {d}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Qwen3.5/3.6-MoE (linear attention in 3 of 4 layers, gated attention, a shared expert) on the
 /// GPU against Hugging Face transformers' logits for the same tiny checkpoint
 /// (`tools/qwen3_5_reference.py`), all experts on the GPU and in split mode with the base on the

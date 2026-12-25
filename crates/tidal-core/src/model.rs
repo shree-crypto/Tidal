@@ -919,6 +919,17 @@ impl Model {
 
     /// Set how many rows a batch needs to run the experts the GPU lacks on the GPU, and how
     /// many of its rows must choose such an expert for it to move (split mode).
+    /// Split mode: while writing, swap into the GPU only experts RAM lacks, and only on a large
+    /// lead in use (`TIDAL_GPU_SWAP=sure`); see [`crate::gpu_graph::GraphGpu::promote`].
+    pub fn set_gpu_swap_sure(&self, sure: bool) {
+        #[cfg(feature = "ggml-gpu")]
+        if let Some(g) = &self.graph {
+            g.swap_sure.store(sure, Relaxed);
+        }
+        #[cfg(not(feature = "ggml-gpu"))]
+        let _ = sure;
+    }
+
     pub fn set_gpu_prompt_rows(&self, rows: usize, min_uses: usize) {
         #[cfg(feature = "ggml-gpu")]
         if let Some(g) = &self.graph {
@@ -1909,8 +1920,14 @@ impl Model {
                 out[s].extend_from_slice(&r.logits);
                 if split.is_some() {
                     // the CPU's share was accounted as it ran; let hot experts move to the GPU
-                    g.promote(if pass.decode { promote_max() } else { 16 }, &load_split)
-                        .unwrap_or_else(|e| fail(e));
+                    let in_ram = |l: usize, e: usize| self.store.state(l, e) == 2;
+                    g.promote(
+                        if pass.decode { promote_max() } else { 16 },
+                        pass.decode,
+                        &in_ram,
+                        &load_split,
+                    )
+                    .unwrap_or_else(|e| fail(e));
                 } else if route {
                     // with an expert cache the pass may have loaded experts: account by what ran
                     let now = if cached { g.refined() } else { Vec::new() };
