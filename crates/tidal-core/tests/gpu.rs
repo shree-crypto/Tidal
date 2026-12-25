@@ -530,6 +530,96 @@ fn gpu_swaps_only_what_ram_lacks_under_the_sure_rule() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The sure swap rule with a wrong fill and little RAM: the counts point the GPU at the experts
+/// the text uses least and RAM holds almost nothing, so the experts the text does use lead by
+/// far; the rule swaps them in while writing, at most once in 4 tokens, and the text stays.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_sure_rule_corrects_a_wrong_fill_within_its_rate() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        return;
+    }
+    let root = temp_dir("gpu-sure-wrong");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    let t = Tiny {
+        experts: 32,
+        top_k: 4,
+        ..Tiny::new(Family::Olmoe)
+    };
+    write_checkpoint(&src, &t, 7);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
+    let more: Vec<u32> = (0..48).map(|i| (i * 53 % 251) as u32 + 1).collect();
+    let opts = RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let rec = Model::load(&out, 0, 1, true).unwrap().store.low_rec;
+    // cache: room for one expert's refinement (little RAM); `fill`: go by the counts file
+    let run = |sure: bool, cache: usize, fill: bool| {
+        let mut m = Model::load_base_on_ssd(&out, cache, 1, false).unwrap();
+        if fill {
+            m.store.enable_fill();
+        }
+        m.enable_gpu_graph(128, 1, 8, false).unwrap();
+        m.set_gpu_swap_sure(sure);
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks, &opts, true);
+        // the written tokens after which experts were swapped in, and how many
+        let mut swaps = Vec::new();
+        for (i, &t) in more.iter().enumerate() {
+            let before = m.gpu_cache_stats().map_or(0, |c| c.2);
+            l.extend(m.forward(&mut s, &[t], &opts, false));
+            let n = m.gpu_cache_stats().map_or(0, |c| c.2) - before;
+            if n > 0 {
+                swaps.push((i, n));
+            }
+        }
+        (l, swaps)
+    };
+    // counts from this very text, then turned upside down: the wrong kind of text
+    run(false, 64 << 20, true);
+    let path = out.join("usage.u32");
+    let c: Vec<u32> = std::fs::read(&path)
+        .unwrap()
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let top = *c.iter().max().unwrap();
+    assert!(top > 0, "the first run left no counts");
+    let wrong: Vec<u8> = c
+        .iter()
+        .flat_map(|&x| (top - x + 1).to_le_bytes())
+        .collect();
+    std::fs::write(&path, wrong).unwrap();
+    let (right, _) = run(false, 64 << 20, false);
+    let (l, swaps) = run(true, rec, true);
+    eprintln!("wrong fill, little RAM: swaps (token, experts) under the sure rule: {swaps:?}");
+    // it swaps, one expert at a time, never twice within 4 written tokens
+    assert!(!swaps.is_empty(), "the rule never corrected the wrong fill");
+    assert!(
+        swaps.iter().all(|&(_, n)| n == 1) && swaps.windows(2).all(|w| w[1].0 - w[0].0 >= 4),
+        "swaps (token, experts) broke the rate cap: {swaps:?}"
+    );
+    let n = toks.len() + more.len();
+    let v = l.len() / n;
+    let same = (0..n)
+        .filter(|&i| argmax(&l[i * v..(i + 1) * v]) == argmax(&right[i * v..(i + 1) * v]))
+        .count();
+    let d = max_rel_diff(&right, &l);
+    assert!(
+        d < 0.08 && same == n,
+        "differ by {d}, top-1 agreed on {same}/{n}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Qwen3.5/3.6-MoE (linear attention in 3 of 4 layers, gated attention, a shared expert) on the
 /// GPU against Hugging Face transformers' logits for the same tiny checkpoint
 /// (`tools/qwen3_5_reference.py`), all experts on the GPU and in split mode with the base on the
