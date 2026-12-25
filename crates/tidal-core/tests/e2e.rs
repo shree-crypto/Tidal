@@ -999,6 +999,88 @@ fn base_planes_on_the_ssd_give_the_same_logits() {
 }
 
 #[test]
+fn an_experts_base_half_leaves_ram_with_its_refinement() {
+    let root = temp_dir("one-cache");
+    let t = Tiny {
+        layers: 4,
+        experts: 8,
+        ..Tiny::new(Family::Olmoe)
+    };
+    let out = packed(&root, &t, DType::Q8);
+    if tidal_core::panel::isa().is_none() {
+        std::fs::remove_dir_all(&root).ok();
+        return;
+    }
+    let ram = Model::load(&out, 64 << 20, 2, true).unwrap();
+    let rec = ram.store.low_rec;
+    let run = |m: &Model| {
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks()[..4], &full(), true);
+        for &t in &toks()[4..] {
+            l.extend(m.forward(&mut s, &[t], &full(), false));
+        }
+        l
+    };
+    // a cache for 3 refinements: most experts come and go, and their base halves with them
+    let ssd = Model::load_base_on_ssd(&out, 3 * rec, 2, true).unwrap();
+    assert_eq!(run(&ssd), run(&ram));
+    let dropped = ssd.store.stats.base_dropped.load(Relaxed);
+    let evicted = ssd.store.stats.evictions.load(Relaxed);
+    assert!(
+        evicted > 0 && dropped == evicted,
+        "{dropped} base halves for {evicted} evictions"
+    );
+    // letting go of an expert (the GPU took it) drops its base half too
+    ssd.store.forget(0, 1);
+    assert_eq!(ssd.store.stats.base_dropped.load(Relaxed), dropped + 1);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_long_prompt_does_not_push_writing_experts_out_of_the_cache() {
+    let root = temp_dir("prompt-keeps");
+    let t = Tiny {
+        layers: 4,
+        experts: 8,
+        ..Tiny::new(Family::Olmoe)
+    };
+    let pack = packed(&root, &t, DType::Q8);
+    let rec = Model::load(&pack, 0, 1, true).unwrap().store.low_rec;
+    let m = Model::load(&pack, 6 * rec, 2, true).unwrap();
+    let mut a = m.new_session(KvMode::F32);
+    m.forward(&mut a, &toks()[..2], &full(), false);
+    for &t in &toks()[2..6] {
+        m.forward(&mut a, &[t], &full(), false);
+    }
+    let held = |m: &Model| {
+        (0..4)
+            .flat_map(|l| (0..8).map(move |e| (l, e)))
+            .filter(|&(l, e)| m.store.state(l, e) == 2)
+            .collect::<Vec<_>>()
+    };
+    let writing = held(&m);
+    assert!(!writing.is_empty());
+    // another session reads a long prompt: every expert, far more than the cache holds
+    let mut b = m.new_session(KvMode::F32);
+    let long: Vec<u32> = (0..64).map(|i| (i * 37 % 200) as u32 + 1).collect();
+    let with = m.forward(&mut b, &long, &full(), true);
+    let after = held(&m);
+    assert!(
+        writing.iter().all(|k| after.contains(k)),
+        "the prompt pushed out {:?}",
+        writing
+            .iter()
+            .filter(|k| !after.contains(k))
+            .collect::<Vec<_>>()
+    );
+    // and reads the same as on a model with room for every expert
+    let big = Model::load(&pack, 64 * rec, 2, true).unwrap();
+    let mut c = big.new_session(KvMode::F32);
+    assert_eq!(with, big.forward(&mut c, &long, &full(), true));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn reading_ahead_in_prefill_changes_no_result() {
     let root = temp_dir("prefill-ahead");
     let t = Tiny {

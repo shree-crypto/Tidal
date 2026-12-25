@@ -1260,6 +1260,7 @@ impl Model {
         pass: &mut Pass<'_>,
     ) -> Vec<f32> {
         let (opts, decode) = (pass.opts, pass.decode);
+        self.store.set_prompt(!decode && pass.blocking());
         pass.observe(l, routes.iter().enumerate());
         let next = (l + 1 < self.layers.end).then_some(l + 1);
         let ahead = next.filter(|_| decode && opts.lookahead);
@@ -1334,9 +1335,14 @@ impl Model {
         }
         #[cfg(feature = "npu")]
         if let Some(npu) = self.npu.as_ref().filter(|npu| !decode && !npu.stopped()) {
-            return self.run_plan_with_npu(npu, l, plan, x, n, pass);
+            let y = self.run_plan_with_npu(npu, l, plan, x, n, pass);
+            self.store.set_prompt(false);
+            return y;
         }
-        self.run_plan(l, plan, x, n, pass)
+        let y = self.run_plan(l, plan, x, n, pass);
+        // reads after the layer (a forecast's, decode) evict as usual
+        self.store.set_prompt(false);
+        y
     }
 
     /// Prefill: the busiest experts on the NPU and the others on the CPU (or GPU) at the same
@@ -1844,6 +1850,8 @@ impl Model {
                 let low = refine.then(|| m.low_in(&lo));
                 g.to_bank(m.base_in(&b), low, m.rows, m.cols, q);
             }
+            // the GPU holds it now: RAM need not
+            self.store.forget(l, e);
             refine
         };
         if let Some(r) = split {

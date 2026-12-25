@@ -43,6 +43,8 @@ pub struct StoreStats {
     pub base_bytes_read: AtomicU64,
     /// Time the base reader threads spent reading, in nanoseconds (summed over threads).
     pub base_read_ns: AtomicU64,
+    /// Experts whose base half was let go with their refinement (see [`ExpertStore::forget`]).
+    pub base_dropped: AtomicU64,
 }
 
 /// Where low-plane reads go: magnitude's read engine (seismic-io: io_uring on Linux, overlapped
@@ -164,6 +166,9 @@ struct Cache {
     rec: usize,
     /// keys protected from eviction until the token clock passes the value (forecast, restore)
     protect: HashMap<u32, u64>,
+    /// called with each evicted key: with the base planes on the SSD, lets the OS drop the
+    /// expert's base half too, so both halves of an expert leave RAM together
+    on_evict: Option<Box<dyn Fn(u32) + Send>>,
 }
 
 impl Cache {
@@ -221,6 +226,9 @@ impl Cache {
             match victim {
                 Some(((m, _), _)) if floor.is_some_and(|f| m >= f) => return false,
                 Some((_, k)) => {
+                    if let Some(f) = &self.on_evict {
+                        f(k);
+                    }
                     if let Some(Entry { buf: Some(buf), .. }) = self.map.remove(&k) {
                         if let Ok(b) = Arc::try_unwrap(buf) {
                             // Only recycle a buffer for a replacement, never for a shrink.
@@ -279,7 +287,7 @@ enum BasePlanes {
     Ram(AlignedBuf),
     /// Mapped read-only from [`BASE_PANELS`], already interleaved: the OS keeps the experts in use
     /// in RAM and drops others when memory runs short.
-    Ssd(memmap2::Mmap),
+    Ssd(Arc<memmap2::Mmap>),
 }
 
 impl BasePlanes {
@@ -391,6 +399,36 @@ fn base_readers(path: &Path, stats: &Arc<StoreStats>) -> Result<Option<Sender<(u
     Ok(Some(tx))
 }
 
+/// Let the OS drop `m[at..at + n]` from RAM: from this map, then from its file cache (the pages
+/// are clean, the file is read only; a later read just reads them again).
+fn drop_pages(m: &memmap2::Mmap, file: &std::fs::File, at: usize, n: usize) {
+    #[cfg(unix)]
+    {
+        let a = at & !4095;
+        let len = at + n - a;
+        // SAFETY: a range inside a live read-only file map; MADV_DONTNEED on a shared file map
+        // only unmaps pages, which fault in again from the file
+        unsafe {
+            libc::madvise(m.as_ptr().add(a) as *mut _, len, libc::MADV_DONTNEED);
+        }
+        // (pages another core touched a moment ago can stay until that core files them)
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: plain syscall on an open file
+            unsafe {
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    a as i64,
+                    len as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+        }
+    }
+    let _ = (m, file, at, n);
+}
+
 /// Whether every page of `m[at..at + n]` is in RAM (always false where that cannot be asked).
 fn in_ram(m: &memmap2::Mmap, at: usize, n: usize) -> bool {
     #[cfg(unix)]
@@ -481,6 +519,11 @@ pub struct ExpertStore {
     file: Arc<Backend>,
     /// refinements pinned in RAM outside the cache (sensitivity floor, technique 9)
     pinned: HashMap<u32, Arc<AlignedBuf>>,
+    /// a prompt in an exact mode is running: its reads fill free room only, evicting nothing
+    /// (see [`ExpertStore::set_prompt`])
+    prompt: AtomicBool,
+    /// `TIDAL_PROMPT_EVICTS=1`: prompts evict as before, to compare
+    prompt_evicts: bool,
 }
 
 impl ExpertStore {
@@ -615,7 +658,7 @@ impl ExpertStore {
         let base_len = held.len() * lb;
         let dims = (cfg.hidden, cfg.inter);
         let base = if base_on_ssd {
-            BasePlanes::Ssd(map_base(dir, meta.base_rec, want, dims)?)
+            BasePlanes::Ssd(Arc::new(map_base(dir, meta.base_rec, want, dims)?))
         } else {
             let mut f = std::fs::File::open(dir.join("base.bin")).context("open base.bin")?;
             let have = f.metadata()?.len() as usize;
@@ -674,6 +717,24 @@ impl ExpertStore {
         let file = Arc::new(backend);
         let bundles = Layout::of(meta);
         let (nb, unit) = bundles.map_or((1, meta.low_rec), |l| (l.nb, l.stride));
+        let stats = Arc::new(StoreStats::default());
+        // one cache for both halves: with the base on the SSD, an expert's base half leaves RAM
+        // when its refinement does (TIDAL_ONE_CACHE=0: the OS keeps base pages by its own rule)
+        let on_evict = match &base {
+            BasePlanes::Ssd(m) if std::env::var("TIDAL_ONE_CACHE").as_deref() != Ok("0") => {
+                // weak: the map goes with the store, not with the reader threads' last
+                // hold on the cache (a live map keeps its pages in the OS's cache)
+                let (m, st, rec) = (Arc::downgrade(m), stats.clone(), meta.base_rec);
+                let f = std::fs::File::open(dir.join(BASE_PANELS))?;
+                // keys are layer * experts + expert, and the map covers the whole file
+                Some(Box::new(move |k: u32| {
+                    let Some(m) = m.upgrade() else { return };
+                    drop_pages(&m, &f, k as usize * rec, rec);
+                    st.base_dropped.fetch_add(1, Relaxed);
+                }) as Box<dyn Fn(u32) + Send>)
+            }
+            _ => None,
+        };
         let cache = Arc::new((
             Mutex::new(Cache {
                 rec: meta.low_rec,
@@ -684,10 +745,10 @@ impl ExpertStore {
                 mass: None,
                 tok: 0,
                 protect: HashMap::new(),
+                on_evict,
             }),
             Condvar::new(),
         ));
-        let stats = Arc::new(StoreStats::default());
         let (tx, rx): (Sender<ReadReq>, Receiver<ReadReq>) = unbounded();
         // reader threads live until the store (and with it `tx`) is dropped
         for _ in 0..readers.max(1) {
@@ -789,6 +850,8 @@ impl ExpertStore {
             stats,
             direct,
             file,
+            prompt: AtomicBool::new(false),
+            prompt_evicts: std::env::var("TIDAL_PROMPT_EVICTS").as_deref() == Ok("1"),
             pinned: HashMap::new(),
         })
     }
@@ -1001,7 +1064,7 @@ impl ExpertStore {
         let to = (from + k).min(self.nb);
         let screened = admission || c.mass.as_ref().is_some_and(|m| m.screen);
         let incoming = if screened { Some(key) } else { None };
-        if c.cap_slots == 0 {
+        if c.cap_slots == 0 || self.keeps(&c, to - from) {
             return false;
         }
         if !c.make_room_keep(to - from, &self.stats, incoming, Some(key)) {
@@ -1056,7 +1119,10 @@ impl ExpertStore {
                     return self.read_private(l, e).map(Arc::new);
                 }
                 self.stats.blocking_fetches.fetch_add(1, Relaxed);
-                if c.cap_slots == 0 || !c.make_room_keep(self.nb - n, &self.stats, None, Some(k)) {
+                if c.cap_slots == 0
+                    || self.keeps(&c, self.nb - n)
+                    || !c.make_room_keep(self.nb - n, &self.stats, None, Some(k))
+                {
                     // no room in the cache: read straight into a private buffer
                     drop(c);
                     return self.read_private(l, e).map(Arc::new);
@@ -1101,6 +1167,38 @@ impl ExpertStore {
             crate::panel::expert_low(buf.as_mut_slice(), self.dims.0, self.dims.1);
         }
         Some(buf)
+    }
+
+    /// Say whether the reads that follow are a prompt's in an exact mode. Those fill the cache's
+    /// free room but evict nothing: a long prompt touches nearly every expert once, and would
+    /// otherwise replace the experts the answer is written with (on an L4, writing after a long
+    /// prompt fell from 21 to 13 tok/s). The prompt then reads the experts that do not fit for
+    /// itself, each once per batch.
+    pub fn set_prompt(&self, on: bool) {
+        self.prompt.store(on && !self.prompt_evicts, Relaxed);
+    }
+
+    /// Whether a read for `need` more units must not evict (a prompt's, the cache being full).
+    fn keeps(&self, c: &Cache, need: usize) -> bool {
+        self.prompt.load(Relaxed) && c.used() + need > c.cap_slots
+    }
+
+    /// Let go of expert `(l, e)` in RAM, the GPU now holding it: its refinement leaves the cache
+    /// (unless a running expert borrows it) and, with the base on the SSD, its base half leaves
+    /// the OS's file cache, so RAM holds no expert the GPU has.
+    pub fn forget(&self, l: usize, e: usize) {
+        let k = self.key(l, e);
+        let mut c = self.cache.0.lock();
+        let gone = match c.map.get(&k) {
+            Some(en) if en.evictable() => c.map.remove(&k).is_some(),
+            Some(_) => false,
+            None => true,
+        };
+        if gone {
+            if let Some(f) = &c.on_evict {
+                f(k);
+            }
+        }
     }
 
     /// Change the cache capacity (bytes). Shrinking evicts LRU ready entries.
@@ -1320,6 +1418,7 @@ mod tests {
             tok: 0,
             rec: 4096,
             protect: HashMap::new(),
+            on_evict: None,
         };
         assert!(cache.make_room(0, &StoreStats::default(), None));
         assert_eq!(cache.used(), 0);
