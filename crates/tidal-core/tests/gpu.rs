@@ -403,6 +403,80 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
     assert!(failed.is_empty(), "GPU + SSD vs CPU: {failed:#?}");
 }
 
+/// Up-front fill: a run counts which experts it used and leaves the counts beside the pack; the
+/// next run starts the GPU on the busiest experts and reads the next busiest into RAM's free
+/// room while it writes. Answers stay those of a run without it.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_split_starts_on_the_experts_earlier_runs_used() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        return;
+    }
+    let root = temp_dir("gpu-fill");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    let t = Tiny::new(Family::Olmoe);
+    write_checkpoint(&src, &t, 7);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    // a short prompt leaves most experts for the writing, and so for the fill
+    let toks: Vec<u32> = vec![3, 140];
+    let more: Vec<u32> = [5u32, 99, 200, 7].repeat(4);
+    let opts = RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let run = |fill: bool, warm: bool| {
+        let mut m = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
+        if fill {
+            m.store.enable_fill();
+        }
+        m.enable_gpu_graph(64, 1, 2, false).unwrap();
+        // before the first prompt (as `serve` does): the fill needs no prompt to start
+        let warmed = if warm {
+            m.warm(opts.decode, usize::MAX)
+        } else {
+            0
+        };
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks, &opts, true);
+        for &t in &more {
+            l.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        let filled = m.store.stats.fill_reads.load(Relaxed);
+        (l, m.gpu_split_stats().0, filled, warmed)
+    };
+    let (plain, plain_gpu, ..) = run(false, false);
+    assert!(
+        !out.join("usage.u32").exists(),
+        "counts kept without the fill"
+    );
+    let (first, _, none, _) = run(true, false);
+    assert_eq!(none, 0, "a first run has no counts to fill from");
+    assert!(
+        out.join("usage.u32").exists(),
+        "no counts left for the next run"
+    );
+    let (next, next_gpu, filled, _) = run(true, false);
+    let (warm, _, _, warmed) = run(true, true);
+    for l in [&first, &next, &warm] {
+        let d = max_rel_diff(&plain, l);
+        assert!(d < 0.08, "answers moved by {d}");
+    }
+    assert!(filled > 0, "nothing read ahead from the counts");
+    assert!(warmed > 0, "nothing read ahead before the first prompt");
+    assert!(
+        next_gpu > plain_gpu,
+        "the GPU ran {next_gpu} expert uses starting from the counts, {plain_gpu} without"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Qwen3.5/3.6-MoE (linear attention in 3 of 4 layers, gated attention, a shared expert) on the
 /// GPU against Hugging Face transformers' logits for the same tiny checkpoint
 /// (`tools/qwen3_5_reference.py`), all experts on the GPU and in split mode with the base on the

@@ -45,6 +45,8 @@ pub struct StoreStats {
     pub base_read_ns: AtomicU64,
     /// Experts whose base half was let go with their refinement (see [`ExpertStore::forget`]).
     pub base_dropped: AtomicU64,
+    /// Experts read into free cache room by the up-front fill ([`ExpertStore::fill_step`]).
+    pub fill_reads: AtomicU64,
 }
 
 /// Where low-plane reads go: magnitude's read engine (seismic-io: io_uring on Linux, overlapped
@@ -524,7 +526,30 @@ pub struct ExpertStore {
     prompt: AtomicBool,
     /// `TIDAL_PROMPT_EVICTS=1`: prompts evict as before, to compare
     prompt_evicts: bool,
+    /// up-front fill (base planes on the SSD; `TIDAL_FILL=1` or [`ExpertStore::enable_fill`]):
+    /// see [`ExpertStore::fill_step`]
+    fill: std::sync::OnceLock<Fill>,
+    /// where the fill keeps its use counts (`usage.u32` in the pack)
+    usage_path: std::path::PathBuf,
 }
+
+/// How often each expert was used (kept in `usage.u32` beside the pack across runs, earlier
+/// runs' counts halved at each save), and the experts still to
+/// read into RAM's free room because those counts rank them high.
+struct Fill {
+    /// counts from earlier runs (layer * experts + expert), as loaded
+    before: Vec<u32>,
+    /// this run's counts
+    uses: Vec<AtomicU64>,
+    /// uses counted since the last save
+    since: AtomicU64,
+    /// keys still to read, the likeliest last
+    todo: Mutex<Vec<u32>>,
+}
+
+/// Uses between two saves of the counts: about 13 tokens of Qwen3.6 (40 layers, 8 experts a
+/// token), so a server stopped by a signal, which skips the save on exit, loses little.
+const SAVE_EVERY: u64 = 1 << 12;
 
 impl ExpertStore {
     /// Open the store, picking the reader from `TIDAL_IO` (`direct`, `3fs`; default magnitude).
@@ -850,6 +875,8 @@ impl ExpertStore {
             stats,
             direct,
             file,
+            fill: std::sync::OnceLock::new(),
+            usage_path: dir.join("usage.u32"),
             prompt: AtomicBool::new(false),
             prompt_evicts: std::env::var("TIDAL_PROMPT_EVICTS").as_deref() == Ok("1"),
             pinned: HashMap::new(),
@@ -1169,6 +1196,125 @@ impl ExpertStore {
         Some(buf)
     }
 
+    /// Count expert uses across runs and fill RAM's free room with the likeliest experts (base
+    /// planes on the SSD only; a no-op otherwise or if already on).
+    pub fn enable_fill(&self) {
+        if !self.base_on_ssd() {
+            return;
+        }
+        self.fill.get_or_init(|| {
+            let n = self.layers * self.experts;
+            let before = std::fs::read(&self.usage_path)
+                .ok()
+                .filter(|b| b.len() == n * 4)
+                .map(|b| {
+                    b.chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![0; n]);
+            Fill {
+                before,
+                uses: (0..n).map(|_| AtomicU64::new(0)).collect(),
+                since: AtomicU64::new(0),
+                todo: Mutex::new(Vec::new()),
+            }
+        });
+    }
+
+    /// Write this run's use counts, with half of the earlier runs', to `usage.u32` for the next
+    /// run's fill.
+    pub fn save_uses(&self) {
+        let Some(f) = self.fill.get() else { return };
+        let counts: Vec<u8> = f
+            .uses
+            .iter()
+            .zip(&f.before)
+            .flat_map(|(u, &b)| {
+                ((u.load(Relaxed) + b as u64 / 2).min(u32::MAX as u64) as u32).to_le_bytes()
+            })
+            .collect();
+        // under another name until complete; a pack on a read-only disk just keeps none
+        let tmp = self
+            .usage_path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, counts).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.usage_path);
+        }
+    }
+
+    /// Earlier runs' use counts of the experts (layer * experts + expert), if the up-front fill
+    /// is on and a run left some.
+    pub fn profile(&self) -> Option<&[u32]> {
+        self.fill
+            .get()
+            .map(|f| &f.before[..])
+            .filter(|b| b.iter().any(|&c| c > 0))
+    }
+
+    /// Count the uses of layer `l`'s experts in `routes`; every so often the counts (with half
+    /// of the earlier runs') go to `usage.u32` in the pack, for the next run's fill.
+    pub fn count_uses(&self, l: usize, used: impl Iterator<Item = usize>) {
+        let Some(f) = self.fill.get() else { return };
+        let mut n = 0;
+        for e in used {
+            f.uses[self.key(l, e) as usize].fetch_add(1, Relaxed);
+            n += 1;
+        }
+        if f.since.fetch_add(n, Relaxed) + n >= SAVE_EVERY {
+            f.since.store(0, Relaxed);
+            self.save_uses();
+        }
+    }
+
+    /// Plan the up-front fill: the experts earlier runs used most, except those `skip` names
+    /// (the GPU's), go into RAM's free room, one at a time, when no read is waiting.
+    pub fn plan_fill(&self, skip: impl Fn(usize, usize) -> bool) {
+        let Some(f) = self.fill.get() else { return };
+        let ne = self.experts;
+        let mut keys: Vec<u32> = (0..f.before.len() as u32)
+            .filter(|&k| f.before[k as usize] > 0 && !skip(k as usize / ne, k as usize % ne))
+            .collect();
+        // the likeliest last, for pop
+        keys.sort_by_key(|&k| f.before[k as usize]);
+        *f.todo.lock() = keys;
+    }
+
+    /// Experts the up-front fill still plans to read.
+    pub fn fill_left(&self) -> usize {
+        self.fill.get().map_or(0, |f| f.todo.lock().len())
+    }
+
+    /// One step of the up-front fill: when no read is in flight and the cache has free room,
+    /// start reading the next likeliest expert, both halves. Builds on Magnitude's seeding of
+    /// its tiers by expected use; the counts here outlast the run.
+    /// Returns whether it started a read.
+    pub fn fill_step(&self) -> bool {
+        let Some(f) = self.fill.get() else {
+            return false;
+        };
+        {
+            let c = self.cache.0.lock();
+            if c.used() + self.nb > c.cap_slots || c.map.values().any(|e| e.loading()) {
+                return false;
+            }
+        }
+        // skip the experts already read (a prompt read them, say)
+        while let Some(k) = f.todo.lock().pop() {
+            let (l, e) = (k as usize / self.experts, k as usize % self.experts);
+            if self.have_to(l, e) >= self.nb {
+                continue;
+            }
+            if self.request(l, e) {
+                self.stats.fill_reads.fetch_add(1, Relaxed);
+                self.base_soon(l, std::iter::once(e));
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
     /// Say whether the reads that follow are a prompt's in an exact mode. Those fill the cache's
     /// free room but evict nothing: a long prompt touches nearly every expert once, and would
     /// otherwise replace the experts the answer is written with (on an L4, writing after a long
@@ -1392,6 +1538,12 @@ impl ExpertStore {
         self.drain();
         let mut c = self.cache.0.lock();
         c.map.clear();
+    }
+}
+
+impl Drop for ExpertStore {
+    fn drop(&mut self) {
+        self.save_uses();
     }
 }
 

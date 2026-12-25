@@ -608,6 +608,9 @@ impl Model {
         let meta = PackMeta::load(dir)?;
         let layers = 0..meta.config.layers;
         let store = ExpertStore::open_base_on_ssd(dir, &meta, cache_bytes, readers, direct)?;
+        if std::env::var("TIDAL_FILL").as_deref() == Ok("1") {
+            store.enable_fill();
+        }
         Self::with_store(dir, meta, layers, store)
     }
 
@@ -1261,6 +1264,11 @@ impl Model {
     ) -> Vec<f32> {
         let (opts, decode) = (pass.opts, pass.decode);
         self.store.set_prompt(!decode && pass.blocking());
+        self.store
+            .count_uses(l, routes.iter().flatten().map(|&(e, _)| e));
+        if decode {
+            self.store.fill_step();
+        }
         pass.observe(l, routes.iter().enumerate());
         let next = (l + 1 < self.layers.end).then_some(l + 1);
         let ahead = next.filter(|_| decode && opts.lookahead);
@@ -1833,35 +1841,10 @@ impl Model {
             }
             low.is_some() && !g.two_bit()
         };
-        // split mode: the GPU's experts come from the pack's row files, refined unless the
-        // policy is base only, so they run as the CPU would run them
-        let (ne, brec, lrec) = (c.experts, self.store.base_rec, self.store.low_rec);
-        let refine = opts.decode != Precision::Base && !g.two_bit();
         let load_split = |l: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
-            let r = split.expect("split mode");
-            let key = l * ne + e;
-            let b = SplitRows::read(&r.base, key * brec, brec);
-            let lo = if refine {
-                SplitRows::read(&r.low, key * lrec, lrec)
-            } else {
-                Vec::new()
-            };
-            for (m, q) in mats.iter().zip(q) {
-                let low = refine.then(|| m.low_in(&lo));
-                g.to_bank(m.base_in(&b), low, m.rows, m.cols, q);
-            }
-            // the GPU holds it now: RAM need not
-            self.store.forget(l, e);
-            refine
+            self.split_load(g, opts.decode, l, e, q)
         };
-        if let Some(r) = split {
-            let mut fill = r.fill.lock();
-            if *fill != Some(opts.decode) {
-                g.refill(&load_split)
-                    .unwrap_or_else(|e| panic!("GPU forward pass failed: {e:#}"));
-                *fill = Some(opts.decode);
-            }
-        }
+        self.split_refill(g, opts.decode);
         let embed = |ts: &[u32]| {
             let mut x = vec![0f32; ts.len() * h];
             for (i, &t) in ts.iter().enumerate() {
@@ -2035,6 +2018,88 @@ impl Model {
     /// step, more as a prompt ([`Model::prefill`]). Whoever knows that it holds a prompt calls
     /// `prefill`, since what is left of one may be a single token.
     /// Returns logits for the last token, or for every token if `all_logits`.
+    /// Split mode: one of the GPU's experts from the pack's row files, refined unless the policy
+    /// is base only, so it runs as the CPU would run it; RAM then lets it go.
+    #[cfg(feature = "ggml-gpu")]
+    fn split_load(
+        &self,
+        g: &crate::gpu_graph::GraphGpu,
+        decode: Precision,
+        l: usize,
+        e: usize,
+        q: &mut [Vec<u8>; 3],
+    ) -> bool {
+        let r = self.split.as_ref().expect("split mode");
+        let c = &self.cfg;
+        let (brec, lrec) = (self.store.base_rec, self.store.low_rec);
+        let refine = decode != Precision::Base && !g.two_bit();
+        let key = l * c.experts + e;
+        let b = SplitRows::read(&r.base, key * brec, brec);
+        let lo = if refine {
+            SplitRows::read(&r.low, key * lrec, lrec)
+        } else {
+            Vec::new()
+        };
+        for (m, q) in expert_mats(c.hidden, c.inter).iter().zip(q) {
+            let low = refine.then(|| m.low_in(&lo));
+            g.to_bank(m.base_in(&b), low, m.rows, m.cols, q);
+        }
+        // the GPU holds it now: RAM need not
+        self.store.forget(l, e);
+        refine
+    }
+
+    /// Split mode: (re)load the GPU's experts for `decode`, once per policy; with earlier runs'
+    /// counts (up-front fill) the GPU starts on the busiest and RAM's free room is planned for
+    /// the next busiest.
+    #[cfg(feature = "ggml-gpu")]
+    fn split_refill(&self, g: &crate::gpu_graph::GraphGpu, decode: Precision) {
+        let Some(r) = self.split.as_ref() else { return };
+        let mut fill = r.fill.lock();
+        if *fill == Some(decode) {
+            return;
+        }
+        if let Some(uses) = self.store.profile() {
+            g.seed(uses)
+                .unwrap_or_else(|e| panic!("GPU forward pass failed: {e:#}"));
+        }
+        g.refill(&|l, e, q| self.split_load(g, decode, l, e, q))
+            .unwrap_or_else(|e| panic!("GPU forward pass failed: {e:#}"));
+        self.store.plan_fill(|l, e| g.holds(l, e));
+        *fill = Some(decode);
+    }
+
+    /// Before the first prompt: load the GPU's experts for `decode` and read the experts earlier
+    /// runs used most into RAM's free room, up to `limit` reads (up-front fill; a no-op without
+    /// it). Returns the experts read; the reads may still be landing.
+    pub fn warm(&self, decode: Precision, limit: usize) -> usize {
+        #[cfg(feature = "ggml-gpu")]
+        let gpu = self
+            .graph
+            .as_ref()
+            .inspect(|g| self.split_refill(g, decode));
+        #[cfg(not(feature = "ggml-gpu"))]
+        let gpu: Option<()> = None;
+        if gpu.is_none() {
+            // no GPU: every expert the counts name may go to RAM
+            self.store.plan_fill(|_, _| false);
+        }
+        let before = self.store.stats.fill_reads.load(Relaxed);
+        let mut idle = 0;
+        while self.store.stats.fill_reads.load(Relaxed) - before < limit as u64
+            && idle < 2000
+            && self.store.fill_left() > 0
+        {
+            if self.store.fill_step() {
+                idle = 0;
+            } else {
+                idle += 1;
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+        }
+        (self.store.stats.fill_reads.load(Relaxed) - before) as usize
+    }
+
     pub fn forward(
         &self,
         sess: &mut Session,

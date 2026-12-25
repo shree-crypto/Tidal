@@ -1253,6 +1253,39 @@ impl GraphGpu {
         Ok(picks.len())
     }
 
+    /// Split mode: start each layer's slots on the experts `uses` (layer * experts + expert)
+    /// ranks highest, earlier runs' counts, instead of the first experts by number; the next
+    /// [`GraphGpu::refill`] loads them.
+    pub fn seed(&self, uses: &[u32]) -> Result<()> {
+        let ne = self.shape.experts;
+        let mut g = self.inner.lock();
+        let c = g.cache.as_mut().expect("seed needs the GPU expert cache");
+        for l in 0..self.shape.layers {
+            let mut by: Vec<usize> = (0..ne).collect();
+            by.sort_by_key(|&e| (std::cmp::Reverse(uses[l * ne + e]), e));
+            c.slot_of[l * ne..(l + 1) * ne]
+                .iter_mut()
+                .for_each(|b| *b = -1);
+            for (b, &e) in by[..c.slots].iter().enumerate() {
+                c.held[l * c.slots + b] = e;
+                c.slot_of[l * ne + e] = b as i32;
+            }
+            let m = gpu_map(&c.slot_of[l * ne..(l + 1) * ne]);
+            let rc = unsafe { tt_set_map(self.ctx, l as i32, m.as_ptr()) };
+            ensure!(rc == 0, "expert map upload failed");
+        }
+        Ok(())
+    }
+
+    /// Whether the GPU holds expert `e` of layer `l` (split mode or an expert cache).
+    pub fn holds(&self, l: usize, e: usize) -> bool {
+        self.inner
+            .lock()
+            .cache
+            .as_ref()
+            .is_none_or(|c| c.slot_of[l * self.shape.experts + e] >= 0)
+    }
+
     /// Load every expert the GPU holds again through `load` (split mode fills its slots at the
     /// precision its policy gives, instead of the base planes `new` starts from).
     pub fn refill(&self, load: &LoadExpert<'_>) -> Result<()> {

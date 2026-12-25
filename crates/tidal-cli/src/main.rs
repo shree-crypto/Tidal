@@ -428,6 +428,18 @@ fn load_model(a: &Args) -> Result<Model> {
         m.store.direct,
         quant::simd_name()
     );
+    // up-front fill (TIDAL_FILL=1, --base ssd): before the first prompt, the GPU's experts and
+    // RAM's free room follow earlier runs' counts
+    if m.store.profile().is_some() {
+        if let Ok(o) = run_opts(a) {
+            let t = std::time::Instant::now();
+            let n = m.warm(o.decode, usize::MAX);
+            eprintln!(
+                "fill: {n} experts read ahead from earlier runs' counts in {:.1?}",
+                t.elapsed()
+            );
+        }
+    }
     Ok(m)
 }
 
