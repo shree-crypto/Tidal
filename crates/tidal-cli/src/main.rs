@@ -113,12 +113,14 @@
 //!                              on the GPU at 4 bits, refined in place as Tidal reads refinement
 //!                              planes; needs GPU memory for the dense weights, all experts at
 //!                              4 bits and the KV cache. KV lives on the GPU: prefix sharing and
-//!                              KV spill/restore are off.
+//!                              KV spill/restore are off. On by itself for models that run only
+//!                              on the GPU
 //!   --gpu-ctx 4096             KV positions per session on the GPU (--gpu-graph)
 //!   --gpu-sessions 1           sessions whose KV the GPU keeps at once; others are replayed
 //!   --gpu-experts 0            experts per layer the GPU holds (0: all), for models that do not fit:
 //!                              the GPU runs attention and the experts it holds, the CPU the others
-//!                              (from RAM, or the SSD with --base ssd); the most used move to the GPU
+//!                              (from RAM, or the SSD with --base ssd); the most used move to the GPU.
+//!                              A model that runs only on the GPU gets a quarter with --base ssd
 //!   --npu on|off|emulate       read prompts with the NPU: the busiest experts of each layer run
 //!                              there, the others on the CPU at the same time (AMD Ryzen AI chips
 //!                              with an XDNA 2 NPU, Windows, builds with --features npu). emulate:
@@ -329,7 +331,19 @@ fn load_model(a: &Args) -> Result<Model> {
             "--gpu on: this build has no GPU support (build with --features vulkan, cuda or gpu)"
         );
     }
-    if a.on("gpu-graph", false) {
+    // a model that runs only on the GPU goes there without being asked; with its experts on the
+    // SSD the GPU then holds a quarter of them unless --gpu-experts says otherwise
+    let gpu_graph = a.on("gpu-graph", m.cfg.gpu_only());
+    let gpu_experts = a.n(
+        "gpu-experts",
+        if m.cfg.gpu_only() && m.store.base_on_ssd() {
+            // the GPU's cache needs room for every expert one row picks
+            (m.cfg.experts / 4).max(m.cfg.top_k)
+        } else {
+            0
+        },
+    )?;
+    if gpu_graph {
         anyhow::ensure!(
             a.n("max-experts", 0usize)? == 0,
             "--max-experts does not work with --gpu-graph, whose graph runs every chosen expert"
@@ -340,7 +354,7 @@ fn load_model(a: &Args) -> Result<Model> {
             match m.enable_gpu_graph(
                 ctx,
                 a.n("gpu-sessions", 1usize)?,
-                a.n("gpu-experts", 0usize)?,
+                gpu_experts,
                 // base-only throughout: the GPU holds experts at 2 bits (Q2_K), as fast as 2 bits
                 // and with twice the experts in the same memory
                 run_opts(a).is_ok_and(|o| o.decode == Precision::Base && !o.prefill_full),
@@ -354,7 +368,7 @@ fn load_model(a: &Args) -> Result<Model> {
                 }
                 // asked for a split with the CPU: running on the CPU alone instead is not what
                 // was asked for (and a benchmark would measure the wrong thing), so stop
-                Err(e) if a.n("gpu-experts", 0usize)? > 0 || m.cfg.gpu_only() => {
+                Err(e) if gpu_experts > 0 || m.cfg.gpu_only() => {
                     bail!("--gpu-graph could not start: {e:#}")
                 }
                 Err(e) => eprintln!("warning: --gpu-graph unavailable ({e:#}); not using it"),
@@ -364,9 +378,9 @@ fn load_model(a: &Args) -> Result<Model> {
         bail!("--gpu-graph on: this build has no ggml GPU code (build with --features vulkan or cuda)");
     }
     anyhow::ensure!(
-        !m.cfg.gpu_only() || a.on("gpu-graph", false),
-        "{} runs only on the GPU for now: add --gpu-graph on (with --gpu-experts N when its experts \
-         do not all fit)",
+        !m.cfg.gpu_only() || gpu_graph,
+        "{} runs only on the GPU for now: leave out --gpu-graph off (and add --gpu-experts N when \
+         its experts do not all fit)",
         m.cfg.family
     );
     // a guess that is taken back would make linear attention read the whole session again
