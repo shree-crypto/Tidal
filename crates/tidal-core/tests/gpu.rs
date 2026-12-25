@@ -330,7 +330,13 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
         pack(&src, &out, DType::GgQ8_0).unwrap();
         let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
         let more: Vec<u32> = [5u32, 99, 200, 7].repeat(4);
-        for decode in [Precision::Full, Precision::Base] {
+        // the prompt's missing experts on the CPU, then on the GPU (loaded in rounds)
+        for (decode, prompt_rows) in [
+            (Precision::Full, 64),
+            (Precision::Base, 64),
+            (Precision::Full, 2),
+            (Precision::Base, 2),
+        ] {
             let opts = RunOpts {
                 decode,
                 prefill_full: decode == Precision::Full,
@@ -339,6 +345,8 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
             let cpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
             let mut gpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
             let info = gpu.enable_gpu_graph(64, 1, 2, false).unwrap();
+            gpu.set_gpu_prompt_rows(prompt_rows);
+            let decode = (decode, prompt_rows);
             eprintln!("{fam:?} {decode:?} on {info}");
             // the CPU keeps only the dense tensors it still uses (embedding, norms, routers):
             // the GPU holds the attention and the output head
@@ -375,6 +383,12 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
             if loads == 0 {
                 failed.push(format!(
                     "{fam:?} {decode:?}: no expert was moved to the GPU"
+                ));
+            }
+            let on_gpu = gpu.gpu_prompt_uses();
+            if (prompt_rows <= toks.len()) != (on_gpu > 0) {
+                failed.push(format!(
+                    "{fam:?} {decode:?}: {on_gpu} prompt expert uses ran on the GPU after a load"
                 ));
             }
             if gpu_uses == 0 || cpu_uses == 0 {
@@ -438,9 +452,10 @@ fn gpu_graph_runs_qwen3_5_as_transformers_does() {
     };
     let prompt = 12;
     let mut failed = Vec::new();
-    for (name, ssd, slots) in [
-        ("every expert on the GPU", false, 0),
-        ("split, base on the SSD", true, 2),
+    for (name, ssd, slots, prompt_rows) in [
+        ("every expert on the GPU", false, 0, 64),
+        ("split, base on the SSD", true, 2, 64),
+        ("split, prompt's experts loaded into the GPU", true, 2, 2),
     ] {
         let mut m = if ssd {
             Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap()
@@ -448,9 +463,16 @@ fn gpu_graph_runs_qwen3_5_as_transformers_does() {
             Model::load(&out, 64 << 20, 1, false).unwrap()
         };
         let info = m.enable_gpu_graph(64, 1, slots, false).unwrap();
+        m.set_gpu_prompt_rows(prompt_rows);
         eprintln!("{name}: {info}");
         let mut s = m.new_session(KvMode::F32);
         let mut got = m.forward(&mut s, &toks[..prompt], &opts, true);
+        if slots > 0 && (prompt_rows <= prompt) != (m.gpu_prompt_uses() > 0) {
+            failed.push(format!(
+                "{name}: {} prompt expert uses on the GPU",
+                m.gpu_prompt_uses()
+            ));
+        }
         for &t in &toks[prompt..] {
             got.extend(m.forward(&mut s, &[t], &opts, false));
         }

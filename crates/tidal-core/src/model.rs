@@ -900,6 +900,25 @@ impl Model {
         Ok(info)
     }
 
+    /// Split mode: expert uses the GPU ran for prompts after loading the expert (see
+    /// `TIDAL_GPU_PROMPT_ROWS`).
+    pub fn gpu_prompt_uses(&self) -> u64 {
+        #[cfg(feature = "ggml-gpu")]
+        return self.graph.as_ref().map_or(0, |g| g.prompt_uses());
+        #[cfg(not(feature = "ggml-gpu"))]
+        0
+    }
+
+    /// Set how many rows a batch needs to run the experts the GPU lacks on the GPU (split mode).
+    pub fn set_gpu_prompt_rows(&self, rows: usize) {
+        #[cfg(feature = "ggml-gpu")]
+        if let Some(g) = &self.graph {
+            g.prompt_rows.store(rows, Relaxed);
+        }
+        #[cfg(not(feature = "ggml-gpu"))]
+        let _ = rows;
+    }
+
     /// Split mode (the GPU holds only some experts): expert uses the GPU ran and the CPU ran.
     pub fn gpu_split_stats(&self) -> (u64, u64) {
         #[cfg(feature = "ggml-gpu")]
@@ -1847,7 +1866,7 @@ impl Model {
                     // history the GPU no longer holds: redone with no SSD budget and outside
                     // this pass's counters
                     let mut quiet = Pass::quiet(self, opts, sessions_n);
-                    self.split_eval(g, slot, have, &x, 0, s, &mut quiet)
+                    self.split_eval(g, slot, have, &x, 0, s, &mut quiet, &load_split)
                         .unwrap_or_else(|e| fail(e));
                 } else if cached {
                     g.eval_cached(slot, have, &x, 0, &load)
@@ -1870,7 +1889,7 @@ impl Model {
                     0
                 };
                 let r = if split.is_some() {
-                    self.split_eval(g, slot, len + done, &embed(&ts), lr, s, pass)
+                    self.split_eval(g, slot, len + done, &embed(&ts), lr, s, pass, &load_split)
                 } else if cached {
                     g.eval_cached(slot, len + done, &embed(&ts), lr, &load)
                 } else {
@@ -1909,6 +1928,7 @@ impl Model {
         logits_rows: usize,
         s: usize,
         pass: &mut Pass<'_>,
+        load: &crate::gpu_graph::LoadExpert<'_>,
     ) -> Result<crate::gpu_graph::EvalOut> {
         let c = &self.cfg;
         let (h, k) = (c.hidden, c.top_k);
@@ -1928,7 +1948,7 @@ impl Model {
             pass.gpu_holds(&[]);
             y
         };
-        g.eval_split(slot, start, x, logits_rows, &mut cpu)
+        g.eval_split(slot, start, x, logits_rows, &mut cpu, load)
     }
 
     /// Tidal's bookkeeping for a batch the GPU ran, from the experts it chose: what `moe` does on

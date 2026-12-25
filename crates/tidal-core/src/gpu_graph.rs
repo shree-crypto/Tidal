@@ -74,6 +74,17 @@ extern "C" {
         n: usize,
     ) -> i32;
     fn tt_set_map(c: *mut c_void, layer: i32, map: *const i32) -> i32;
+    fn tt_experts(
+        c: *mut c_void,
+        l: i32,
+        n: i32,
+        x: *const f32,
+        sel: *const i32,
+        wts: *const f32,
+        y: *mut f32,
+        err: *mut c_char,
+        n_err: usize,
+    ) -> i32;
     fn tt_close(c: *mut c_void);
 }
 
@@ -199,6 +210,8 @@ struct Cache {
     /// split mode: expert uses run on the GPU and handed to the CPU
     on_gpu: u64,
     on_cpu: u64,
+    /// of `on_gpu`, uses the GPU ran after loading the expert for a prompt
+    prompt_uses: u64,
 }
 
 /// Tokens over which an expert's use count halves, for admission in split mode.
@@ -246,6 +259,9 @@ pub struct GraphGpu {
     expert_bytes: [usize; 3],
     /// experts are held as Q2_K from their base planes alone (base-only runs), not Q4_1
     two_bit: bool,
+    /// split mode: batches of at least this many rows run the experts the GPU lacks on the GPU,
+    /// loading them in rounds, not on the CPU (`TIDAL_GPU_PROMPT_ROWS`, default 64)
+    pub prompt_rows: std::sync::atomic::AtomicUsize,
 }
 
 unsafe impl Send for GraphGpu {}
@@ -368,6 +384,7 @@ impl GraphGpu {
                     freq: vec![0.0; s.layers * s.experts],
                     on_gpu: 0,
                     on_cpu: 0,
+                    prompt_uses: 0,
                 }),
                 slots: (0..sessions.max(1)).map(|_| None).collect(),
                 clock: 0,
@@ -377,6 +394,11 @@ impl GraphGpu {
             ctx_len,
             expert_bytes: [s.inter * s.hidden / 32 * Q4_1_BLOCK; 3],
             two_bit: two_bit && s.hidden.is_multiple_of(256) && s.inter.is_multiple_of(256),
+            prompt_rows: std::env::var("TIDAL_GPU_PROMPT_ROWS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64)
+                .into(),
             shape: s,
         };
         if g.two_bit {
@@ -1013,6 +1035,7 @@ impl GraphGpu {
         x: &[f32],
         logits_rows: usize,
         cpu: &mut CpuExperts<'_>,
+        load: &LoadExpert<'_>,
     ) -> Result<EvalOut> {
         let s = &self.shape;
         let (h, ne, k, nl) = (s.hidden, s.experts, s.top_k, s.layers);
@@ -1050,7 +1073,17 @@ impl GraphGpu {
             )?;
             let r = l * n * k..(l + 1) * n * k;
             let (mid, end) = st.split_at(n * h);
-            let y = cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], held);
+            let prompt = n >= self.prompt_rows.load(std::sync::atomic::Ordering::Relaxed);
+            let y = if prompt {
+                // a prompt: the experts the GPU lacks run there too, loaded in rounds; the CPU
+                // keeps Tidal's bookkeeping (it is told the GPU ran them all)
+                let mut all_held = held.to_vec();
+                all_held[..ne].iter_mut().for_each(|b| *b = true);
+                cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], &all_held);
+                self.missing_on_gpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], held, load)?
+            } else {
+                cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], held)
+            };
             for i in 0..n * h {
                 x[i] = end[i] + y[i];
             }
@@ -1070,6 +1103,7 @@ impl GraphGpu {
                         c.used[l * c.slots + b] = now;
                         c.on_gpu += 1;
                     }
+                    Err(_) if prompt => c.on_gpu += 1,
                     Err(_) => c.on_cpu += 1,
                 }
             }
@@ -1089,6 +1123,72 @@ impl GraphGpu {
             )?;
         }
         Ok(out)
+    }
+
+    /// Split mode, a prompt: the output of layer `l`'s chosen experts that `held` (the bank at
+    /// the batch's start) lacks, run on the GPU in rounds of at most `slots` experts loaded
+    /// through `load`, each round with the other experts weighted 0.
+    fn missing_on_gpu(
+        &self,
+        l: usize,
+        mid: &[f32],
+        sel: &[i32],
+        wts: &[f32],
+        held: &[bool],
+        load: &LoadExpert<'_>,
+    ) -> Result<Vec<f32>> {
+        let h = self.shape.hidden;
+        let n = mid.len() / h;
+        let mut need: Vec<usize> = sel
+            .iter()
+            .map(|&e| e as usize)
+            .filter(|&e| !held[e])
+            .collect();
+        need.sort_unstable();
+        need.dedup();
+        let slots = self.inner.lock().cache.as_ref().unwrap().slots;
+        let mut q: [Vec<u8>; 3] = std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
+        let mut acc = vec![0f32; n * h];
+        let mut y = vec![0f32; n * h];
+        let mut err = vec![0u8; 512];
+        for chunk in need.chunks(slots) {
+            self.load_into(l, chunk, &mut q, load, true)?;
+            let w: Vec<f32> = sel
+                .iter()
+                .zip(wts)
+                .map(|(&e, &w)| {
+                    if chunk.binary_search(&(e as usize)).is_ok() {
+                        w
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            // SAFETY: buffers sized as tt_experts reads and writes them ([n, hidden], [n, top_k])
+            let rc = unsafe {
+                tt_experts(
+                    self.ctx,
+                    l as i32,
+                    n as i32,
+                    mid.as_ptr(),
+                    sel.as_ptr(),
+                    w.as_ptr(),
+                    y.as_mut_ptr(),
+                    err.as_mut_ptr() as *mut c_char,
+                    err.len(),
+                )
+            };
+            ensure!(rc == 0, "{}", cstr(&err));
+            acc.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
+            let mut g = self.inner.lock();
+            let c = g.cache.as_mut().unwrap();
+            c.passes += 1;
+            c.prompt_uses += sel
+                .iter()
+                .filter(|&&e| chunk.binary_search(&(e as usize)).is_ok())
+                .count() as u64;
+        }
+        Ok(acc)
     }
 
     /// Split mode: load into the GPU, over the least recently used one, each layer's most used
@@ -1144,6 +1244,15 @@ impl GraphGpu {
             }
         }
         Ok(())
+    }
+
+    /// Split mode: expert uses the GPU ran for prompts after loading the expert.
+    pub fn prompt_uses(&self) -> u64 {
+        self.inner
+            .lock()
+            .cache
+            .as_ref()
+            .map_or(0, |c| c.prompt_uses)
     }
 
     /// Split mode: expert uses run on the GPU and handed to the CPU so far.

@@ -522,6 +522,57 @@ done:
     return rc;
 }
 
+// Layer l's experts alone, for the rows of a batch: y = sum over j of wts[i,j] * expert
+// sel[i,j](norm(x_i)), where x is the hidden state entering the layer's experts (the `mid` of a
+// stop pass). With an expert cache an expert must be in the bank: one it lacks needs weight 0.
+// No shared expert (the stop pass adds it). The kept graph of tt_eval is dropped, since this
+// graph takes over the allocator.
+int tt_experts(tt_ctx * c, int32_t l, int32_t n, const float * x, const int32_t * sel,
+               const float * wts, float * y_out, char * err, size_t errlen) {
+    const tt_cfg * f = &c->cfg;
+    const int64_t H = f->hidden, K = f->top_k;
+    if (l < 0 || l >= f->layers || n <= 0) { tt_err(err, errlen, "bad layer or batch"); return -1; }
+    if (c->last.g) {
+        ggml_free(c->last.g); c->last.g = NULL;
+        free(c->last.osel); free(c->last.ow); free(c->last.ohs);
+        c->last.osel = c->last.ow = c->last.ohs = NULL;
+    }
+    const size_t meta = ggml_tensor_overhead() * 64 + ggml_graph_overhead_custom(64, false);
+    void * mb = malloc(meta);
+    if (!mb) { tt_err(err, errlen, "out of memory"); return -1; }
+    struct ggml_init_params p = { meta, mb, true };
+    struct ggml_context * g = ggml_init(p);
+    struct ggml_cgraph * gf = ggml_new_graph_custom(g, 64, false);
+    struct ggml_tensor * tx = ggml_new_tensor_2d(g, GGML_TYPE_F32, H, n);
+    struct ggml_tensor * ts = ggml_new_tensor_1d(g, GGML_TYPE_I32, K * n);
+    struct ggml_tensor * tw = ggml_new_tensor_3d(g, GGML_TYPE_F32, 1, K, n);
+    ggml_set_input(tx); ggml_set_input(ts); ggml_set_input(tw);
+    struct ggml_tensor * cur = ggml_mul(g, ggml_rms_norm(g, tx, f->eps), W(c, l, K_FFN_NORM));
+    struct ggml_tensor * c3 = ggml_reshape_3d(g, cur, H, 1, n);
+    struct ggml_tensor * ids = ggml_reshape_2d(g, ts, K, n);
+    if (c->map) ids = ggml_reshape_2d(g, ggml_get_rows(g, c->map[l], ts), K, n);
+    struct ggml_tensor * gt = ggml_mul_mat_id(g, W(c, l, K_GATE), c3, ids);
+    struct ggml_tensor * ut = ggml_mul_mat_id(g, W(c, l, K_UP), c3, ids);
+    struct ggml_tensor * yy = ggml_mul_mat_id(g, W(c, l, K_DOWN), ggml_swiglu_split(g, gt, ut), ids);
+    yy = ggml_mul(g, yy, tw);
+    struct ggml_tensor * moe = ggml_view_2d(g, yy, H, n, yy->nb[2], 0);
+    for (int64_t j = 1; j < K; j++) moe = ggml_add(g, moe, ggml_view_2d(g, yy, H, n, yy->nb[2], j * yy->nb[1]));
+    moe = ggml_cont(g, moe);
+    ggml_set_output(moe);
+    ggml_build_forward_expand(gf, moe);
+    int rc = 0;
+    if (!ggml_gallocr_alloc_graph(c->alloc, gf)) { tt_err(err, errlen, "GPU memory for activations is too small"); rc = -2; goto done; }
+    ggml_backend_tensor_set(tx, x, 0, ggml_nbytes(tx));
+    ggml_backend_tensor_set(ts, sel, 0, ggml_nbytes(ts));
+    ggml_backend_tensor_set(tw, wts, 0, ggml_nbytes(tw));
+    if (ggml_backend_graph_compute(c->backend, gf) != GGML_STATUS_SUCCESS) { tt_err(err, errlen, "GPU compute failed"); rc = -3; goto done; }
+    ggml_backend_tensor_get(moe, y_out, 0, ggml_nbytes(moe));
+done:
+    ggml_free(g);
+    free(mb);
+    return rc;
+}
+
 void tt_close(tt_ctx * c) {
     if (!c) return;
     if (c->alloc) ggml_gallocr_free(c->alloc);
