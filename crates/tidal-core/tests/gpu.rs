@@ -486,3 +486,43 @@ fn gpu_graph_runs_qwen3_5_as_transformers_does() {
         "Qwen3.5 GPU vs transformers: {failed:#?}"
     );
 }
+
+/// A model as deep as the real Qwen3.6-35B-A3B (40 layers) builds its GPU graphs: each pass's
+/// tensors fit the room the graph code reserves for them (a too-small reservation aborts the
+/// process inside ggml).
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_has_room_for_40_layers_of_qwen3_5() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    }
+    let root = temp_dir("qwen3_5_deep");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    common::write_qwen3_5_layers(&src, 11, 40);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let opts = RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    };
+    // all experts on the GPU (whole-model passes), then split mode (per-layer passes with the
+    // expert map and the routing read back)
+    for (ssd, slots) in [(false, 0), (true, 2)] {
+        let mut m = if ssd {
+            Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap()
+        } else {
+            Model::load(&out, 64 << 20, 1, false).unwrap()
+        };
+        m.enable_gpu_graph(64, 1, slots, false).unwrap();
+        let mut s = m.new_session(KvMode::F32);
+        let mut got = m.forward(&mut s, &[1, 2, 3, 4, 5], &opts, true);
+        got.extend(m.forward(&mut s, &[6], &opts, false));
+        assert!(got.iter().all(|v| v.is_finite()), "non-finite logits");
+    }
+}

@@ -234,7 +234,15 @@ pub const QWEN3_5_TINY: Tiny = Tiny {
 /// `model.language_model.`, all experts of a layer in two tensors, the zero-centred norms near
 /// 0. `tools/qwen3_5_reference.py` runs it through Hugging Face transformers.
 pub fn write_qwen3_5(dir: &Path, seed: u64) {
-    let t = QWEN3_5_TINY;
+    write_qwen3_5_layers(dir, seed, QWEN3_5_TINY.layers)
+}
+
+/// [`write_qwen3_5`] with `layers` layers (every 4th with attention).
+pub fn write_qwen3_5_layers(dir: &Path, seed: u64, layers: usize) {
+    let t = Tiny {
+        layers,
+        ..QWEN3_5_TINY
+    };
     let (v, h, hd, i) = (t.vocab, t.hidden, t.head_dim, t.inter);
     let (kh, vh, sd, conv) = (2usize, 4usize, 32usize, 4usize);
     let mut seed = seed;

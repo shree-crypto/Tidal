@@ -191,7 +191,9 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     if (prof < 0) prof = getenv("TIDAL_GPU_PROF") != NULL;
     if (reuse_on < 0) { const char * r = getenv("TIDAL_GPU_REUSE"); reuse_on = !(r && r[0] == '0'); }
     const int64_t t0 = prof ? ggml_time_us() : 0;
-    size_t meta = ggml_tensor_overhead() * (size_t)(64 * f->layers + 64) + ggml_graph_overhead_custom(8192, false);
+    // tensors per layer, counted Dec 25: at most 82 (a linear-attention layer with the routing
+    // read back, the expert map and a stop), 63-75 for attention layers; 128 leaves room
+    size_t meta = ggml_tensor_overhead() * (size_t)(128 * f->layers + 128) + ggml_graph_overhead_custom(8192, false);
     // the kind of batch: same kind, same node addresses (see tt_ctx.meta)
     const uint64_t kind = (uint64_t)n | (uint64_t)(logits_rows == 0 ? 0 : logits_rows == 1 ? 1 : 2) << 32 |
                           (uint64_t)(sel != NULL) << 34 | (uint64_t)(hs_out != NULL) << 35 |
