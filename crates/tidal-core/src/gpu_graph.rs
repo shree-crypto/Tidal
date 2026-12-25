@@ -260,7 +260,8 @@ pub struct GraphGpu {
     /// experts are held as Q2_K from their base planes alone (base-only runs), not Q4_1
     two_bit: bool,
     /// split mode: batches of at least this many rows run the experts the GPU lacks on the GPU,
-    /// loading them in rounds, not on the CPU (`TIDAL_GPU_PROMPT_ROWS`, default 64)
+    /// loading them in rounds, not on the CPU (`TIDAL_GPU_PROMPT_ROWS`; off by default: on an
+    /// L4 it read Qwen3.6's longest prompt at 10 tok/s against 22 without, Dec 25)
     pub prompt_rows: std::sync::atomic::AtomicUsize,
 }
 
@@ -397,7 +398,7 @@ impl GraphGpu {
             prompt_rows: std::env::var("TIDAL_GPU_PROMPT_ROWS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(64)
+                .unwrap_or(usize::MAX)
                 .into(),
             shape: s,
         };
