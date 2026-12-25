@@ -409,3 +409,153 @@ pub fn next_logits_untimed(
     let rows = m.decode_batch(&mut [s], &batch, opts).pop().unwrap();
     g.ran(&toks, rows, None)
 }
+
+/// FP8 E4M3 code to f32 (the test's own copy of the format's rule).
+fn e4m3(b: u8) -> f32 {
+    let (e, m) = (((b >> 3) & 0xf) as i32, (b & 7) as f32);
+    let v = if e == 0 {
+        m / 8.0 * 2f32.powi(-6)
+    } else {
+        (1.0 + m / 8.0) * 2f32.powi(e - 7)
+    };
+    if b & 0x80 != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// From the BF16 Qwen3.5 checkpoint in `src`, two twins: `fp8` laid out as Qwen's -FP8 releases
+/// are (each expert's matrices apart, matrices in FP8 E4M3 with a scale per 128 x 128 block
+/// beside them as `NAME_scale_inv`, the small and sensitive tensors left as they are), and `f32`
+/// with the same values the FP8 codes stand for, in f32. Both pack to the same model.
+pub fn write_qwen3_5_fp8_twins(src: &Path, fp8: &Path, f32_dir: &Path) {
+    use safetensors::SafeTensors;
+    let bytes = std::fs::read(src.join("model.safetensors")).unwrap();
+    let st = SafeTensors::deserialize(&bytes).unwrap();
+    let widen = |d: &[u8]| -> Vec<f32> {
+        d.chunks_exact(2)
+            .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect()
+    };
+    // positive codes in order, for the nearest search
+    let codes: Vec<(u8, f32)> = (0u8..0x7f).map(|b| (b, e4m3(b))).collect();
+    let encode = |x: f32| -> u8 {
+        let a = x.abs();
+        let (b, _) = codes
+            .iter()
+            .min_by(|p, q| (p.1 - a).abs().total_cmp(&(q.1 - a).abs()))
+            .unwrap();
+        if x < 0.0 {
+            b | 0x80
+        } else {
+            *b
+        }
+    };
+    let mut q: Vec<(String, Vec<usize>, Dtype, Vec<u8>)> = Vec::new();
+    let mut f: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut put = |name: String, shape: Vec<usize>, v: Vec<f32>, quantize: bool| {
+        if quantize && shape.len() == 2 {
+            let (rows, cols) = (shape[0], shape[1]);
+            let (br, bc) = (rows.div_ceil(128), cols.div_ceil(128));
+            let mut scale = vec![0f32; br * bc];
+            for (i, x) in v.iter().enumerate() {
+                let k = (i / cols / 128) * bc + (i % cols) / 128;
+                scale[k] = scale[k].max(x.abs() / 448.0);
+            }
+            scale.iter_mut().for_each(|s| *s = s.max(1e-12));
+            let mut deq = Vec::with_capacity(v.len());
+            let data: Vec<u8> = v
+                .iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let s = scale[(i / cols / 128) * bc + (i % cols) / 128];
+                    let c = encode(x / s);
+                    deq.push(e4m3(c) * s);
+                    c
+                })
+                .collect();
+            let sb = scale.iter().flat_map(|x| x.to_le_bytes()).collect();
+            q.push((format!("{name}_scale_inv"), vec![br, bc], Dtype::F32, sb));
+            q.push((name.clone(), shape.clone(), Dtype::F8_E4M3, data));
+            f.push((
+                name,
+                shape,
+                deq.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            ));
+        } else {
+            let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            q.push((name.clone(), shape.clone(), Dtype::F32, b.clone()));
+            f.push((name, shape, b));
+        }
+    };
+    let keep = |n: &str| {
+        n.contains("norm")
+            || n.contains("embed_tokens")
+            || n.starts_with("lm_head")
+            || n.contains("conv1d")
+            || n.contains("in_proj_a")
+            || n.contains("in_proj_b")
+            || n.ends_with("mlp.gate.weight")
+            || n.contains("shared_expert_gate")
+    };
+    for (name, t) in st.tensors() {
+        let (shape, v) = (t.shape().to_vec(), widen(t.data()));
+        if let Some(m) = name.strip_suffix("experts.gate_up_proj") {
+            let (e, two_i, h) = (shape[0], shape[1], shape[2]);
+            let i = two_i / 2;
+            for x in 0..e {
+                let w = &v[x * two_i * h..(x + 1) * two_i * h];
+                put(
+                    format!("{m}experts.{x}.gate_proj.weight"),
+                    vec![i, h],
+                    w[..i * h].to_vec(),
+                    true,
+                );
+                put(
+                    format!("{m}experts.{x}.up_proj.weight"),
+                    vec![i, h],
+                    w[i * h..].to_vec(),
+                    true,
+                );
+            }
+        } else if let Some(m) = name.strip_suffix("experts.down_proj") {
+            let (e, h, i) = (shape[0], shape[1], shape[2]);
+            for x in 0..e {
+                let w = v[x * h * i..(x + 1) * h * i].to_vec();
+                put(
+                    format!("{m}experts.{x}.down_proj.weight"),
+                    vec![h, i],
+                    w,
+                    true,
+                );
+            }
+        } else {
+            let quantize = name.ends_with(".weight") && !keep(&name);
+            put(name, shape, v, quantize);
+        }
+    }
+    for (dir, views) in [
+        (
+            fp8,
+            q.iter()
+                .map(|(n, s, d, b)| (n.clone(), TensorView::new(*d, s.clone(), b).unwrap()))
+                .collect::<HashMap<_, _>>(),
+        ),
+        (
+            f32_dir,
+            f.iter()
+                .map(|(n, s, b)| {
+                    (
+                        n.clone(),
+                        TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+        ),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        safetensors::serialize_to_file(&views, &None, &dir.join("model.safetensors")).unwrap();
+        std::fs::copy(src.join("config.json"), dir.join("config.json")).unwrap();
+    }
+}

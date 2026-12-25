@@ -282,6 +282,28 @@ fn expected_bytes(dt: DType, rows: usize, cols: usize) -> Option<usize> {
     }
 }
 
+/// An FP8 E4M3 ("fn": no infinities) code as f32: 4 exponent bits with bias 7, 3 mantissa bits.
+fn e4m3(b: u8) -> f32 {
+    let (e, m) = (((b >> 3) & 0xf) as i32, (b & 7) as f32);
+    if e == 15 && b & 7 == 7 {
+        return f32::NAN;
+    }
+    let v = if e == 0 {
+        m / 8.0 * 2f32.powi(-6)
+    } else {
+        (1.0 + m / 8.0) * 2f32.powi(e - 7)
+    };
+    if b & 0x80 != 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// FP8 checkpoints (Qwen's "-FP8" releases) scale each 128 x 128 block of a matrix by one
+/// factor, kept beside it as `NAME_scale_inv`.
+const FP8_BLOCK: usize = 128;
+
 /// All shards of a safetensors checkpoint, memory-mapped.
 pub struct Checkpoint {
     maps: Vec<Mmap>,
@@ -335,10 +357,32 @@ impl Checkpoint {
         Ok((dt, shape, t.data()))
     }
 
-    /// A tensor widened to f32 (from f32, bf16 or f16), with its shape.
+    /// A tensor widened to f32 (from f32, bf16, f16, or FP8 E4M3 with block scales), with its
+    /// shape.
     pub fn f32(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         let (dt, shape, d) = self.view(name)?;
         let v: Vec<f32> = match dt {
+            Dtype::F8_E4M3 => {
+                let [rows, cols] = shape[..] else {
+                    bail!("{name}: an FP8 tensor of shape {shape:?}, expected a matrix");
+                };
+                let sn = format!("{name}_scale_inv");
+                let (scale, ss) = self
+                    .f32(&sn)
+                    .with_context(|| format!("{name}: FP8 without its block scales"))?;
+                let sc = cols.div_ceil(FP8_BLOCK);
+                ensure!(
+                    ss == [rows.div_ceil(FP8_BLOCK), sc],
+                    "{sn}: shape {ss:?} for a {rows} x {cols} matrix in {FP8_BLOCK}-wide blocks"
+                );
+                d.iter()
+                    .enumerate()
+                    .map(|(i, &b)| {
+                        let (r, c) = (i / cols, i % cols);
+                        e4m3(b) * scale[(r / FP8_BLOCK) * sc + c / FP8_BLOCK]
+                    })
+                    .collect()
+            }
             Dtype::F32 => d
                 .chunks_exact(4)
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -940,4 +984,64 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
         t0.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod fp8_tests {
+    use super::{e4m3, Checkpoint};
+    use safetensors::{tensor::TensorView, Dtype};
+    use std::collections::HashMap;
+
+    #[test]
+    fn e4m3_codes_decode_as_the_format_defines_them() {
+        assert_eq!(e4m3(0x00), 0.0);
+        assert_eq!(e4m3(0x38), 1.0); // exponent 7 = bias
+        assert_eq!(e4m3(0xb8), -1.0);
+        assert_eq!(e4m3(0x7e), 448.0); // the largest finite value
+        assert_eq!(e4m3(0x08), 2f32.powi(-6)); // the smallest normal
+        assert_eq!(e4m3(0x01), 2f32.powi(-9)); // the smallest subnormal
+        assert_eq!(e4m3(0x3c), 1.5);
+        assert!(e4m3(0x7f).is_nan() && e4m3(0xff).is_nan());
+        // positive codes increase with their bits
+        assert!((1..0x7f).all(|b: u8| e4m3(b) > e4m3(b - 1)));
+    }
+
+    #[test]
+    fn an_fp8_matrix_is_scaled_block_by_block() {
+        // 200 x 300: blocks of 128 x 128, 2 x 3 of them, the last ones partial
+        let (rows, cols) = (200usize, 300usize);
+        let codes: Vec<u8> = (0..rows * cols).map(|i| (i % 0x7e) as u8).collect();
+        let scale: Vec<f32> = (0..6).map(|b| 0.5 + b as f32).collect();
+        let sb: Vec<u8> = scale.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let dir = std::env::temp_dir().join(format!("tidal-fp8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let views: HashMap<String, TensorView> = [
+            (
+                "w.weight".to_string(),
+                TensorView::new(Dtype::F8_E4M3, vec![rows, cols], &codes).unwrap(),
+            ),
+            (
+                "w.weight_scale_inv".to_string(),
+                TensorView::new(Dtype::F32, vec![2, 3], &sb).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        safetensors::serialize_to_file(&views, &None, &dir.join("m.safetensors")).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let (v, shape) = ck.f32("w.weight").unwrap();
+        assert_eq!(shape, [rows, cols]);
+        for (r, c) in [
+            (0, 0),
+            (127, 127),
+            (128, 0),
+            (0, 128),
+            (199, 299),
+            (150, 260),
+        ] {
+            let want = e4m3(codes[r * cols + c]) * scale[(r / 128) * 3 + c / 128];
+            assert_eq!(v[r * cols + c], want, "row {r}, column {c}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

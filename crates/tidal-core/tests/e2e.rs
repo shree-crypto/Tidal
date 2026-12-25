@@ -1080,6 +1080,63 @@ fn a_long_prompt_does_not_push_writing_experts_out_of_the_cache() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A checkpoint in Qwen's FP8 layout (Qwen3.5-122B-A10B-FP8: each expert's matrices apart, in
+/// FP8 E4M3 with a scale per 128 x 128 block) packs to the same model as the f32 values its codes
+/// stand for: the packer reads FP8 as those values.
+#[test]
+fn an_fp8_checkpoint_packs_as_the_values_it_stands_for() {
+    let root = temp_dir("fp8");
+    let (src, q, f) = (root.join("src"), root.join("fp8"), root.join("f32"));
+    std::fs::create_dir_all(&src).unwrap();
+    common::write_qwen3_5_heads(&src, 11, 4, 8);
+    common::write_qwen3_5_fp8_twins(&src, &q, &f);
+    let (pq, pf) = (root.join("pack-fp8"), root.join("pack-f32"));
+    tidal_core::pack::pack(&q, &pq, DType::GgQ8_0).unwrap();
+    tidal_core::pack::pack(&f, &pf, DType::GgQ8_0).unwrap();
+    for file in ["base.bin", "low.bin", "dense.bin"] {
+        let (a, b) = (
+            std::fs::read(pq.join(file)).unwrap(),
+            std::fs::read(pf.join(file)).unwrap(),
+        );
+        assert!(a == b, "{file} differs ({} and {} bytes)", a.len(), b.len());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Real tensors of Qwen3.5-122B-A10B-FP8 (BF16 block scales), fetched by `tools/fp8_real.py`:
+/// the packer's FP8 reading gives exactly torch's float8_e4m3fn dequantization. Ignored unless
+/// `TIDAL_FP8_REAL_DIR` names the script's output.
+#[test]
+#[ignore]
+fn real_fp8_tensors_read_as_torch_dequantizes_them() {
+    let Some(dir) = std::env::var_os("TIDAL_FP8_REAL_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let ck = tidal_core::pack::Checkpoint::open(&dir.join("fp8")).unwrap();
+    let bytes = std::fs::read(dir.join("ref.safetensors")).unwrap();
+    let refs = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let mut n = 0;
+    for (name, t) in refs.tensors() {
+        let want: Vec<f32> = t
+            .data()
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let (got, shape) = ck.f32(&name).unwrap();
+        assert_eq!(shape, t.shape(), "{name}");
+        let bad = got
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(bad, 0, "{name}: {bad} of {} values differ", want.len());
+        n += 1;
+    }
+    eprintln!("{n} real FP8 tensors read exactly as torch dequantizes them");
+    assert!(n > 0);
+}
+
 #[test]
 fn reading_ahead_in_prefill_changes_no_result() {
     let root = temp_dir("prefill-ahead");

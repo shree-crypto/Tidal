@@ -377,7 +377,7 @@ impl ModelConfig {
                 format!("{p}.w2.weight"),
             ]
         } else {
-            let p = format!("model.layers.{l}.mlp.experts.{e}");
+            let p = format!("{}layers.{l}.mlp.experts.{e}", self.prefix());
             [
                 format!("{p}.gate_proj.weight"),
                 format!("{p}.up_proj.weight"),
