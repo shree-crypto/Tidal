@@ -289,13 +289,51 @@ impl Session {
     }
 }
 
-/// The GPU's split mode, for experts on the SSD: the pack's row-layout files its slots are
-/// filled from (the CPU's copy of the base is interleaved), and the precision they hold.
+/// The GPU's split mode: the pack's row-layout files its slots are filled from (the CPU's copy
+/// of the base is interleaved), and the precision they hold.
 #[cfg(feature = "ggml-gpu")]
 struct SplitRows {
-    base: memmap2::Mmap,
-    low: memmap2::Mmap,
+    base: std::fs::File,
+    low: std::fs::File,
     fill: parking_lot::Mutex<Option<Precision>>,
+}
+
+#[cfg(feature = "ggml-gpu")]
+impl SplitRows {
+    /// `len` bytes at `off`, read past the file cache's keeping: the GPU holds them now, so they
+    /// would only push the CPU's experts out of RAM.
+    fn read(f: &std::fs::File, off: usize, len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            use std::os::unix::io::AsRawFd;
+            f.read_exact_at(&mut b, off as u64)
+                .unwrap_or_else(|e| panic!("read an expert for the GPU: {e}"));
+            // SAFETY: a hint about this file's cached pages; no memory is touched
+            unsafe {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    off as i64,
+                    len as i64,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut got = 0;
+            while got < len {
+                let n = f
+                    .seek_read(&mut b[got..], (off + got) as u64)
+                    .unwrap_or_else(|e| panic!("read an expert for the GPU: {e}"));
+                assert!(n > 0, "read an expert for the GPU: file too short");
+                got += n;
+            }
+        }
+        b
+    }
 }
 
 /// Per-pass bookkeeping that `moe` fills for `forward_batch`.
@@ -592,6 +630,17 @@ fn rmsnorm(x: &mut [f32], w: &[f32], eps: f32) {
 
 /// RMSNorm of each `dim`-long row; in parallel only for several rows, since a parallel region
 /// costs more than normalising one row.
+/// Return freed heap memory to the system: glibc keeps freed blocks under 32 MB in its arenas,
+/// so the GPU's start-up copies would otherwise stay counted against a memory limit.
+#[cfg(feature = "ggml-gpu")]
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only releases free heap pages
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn norm_rows(x: &mut [f32], dim: usize, w: &[f32], eps: f32) {
     if x.len() > dim {
         for_chunks(x, dim, |_, r| rmsnorm(r, w, eps));
@@ -832,15 +881,12 @@ impl Model {
             );
         }
         let rows = if split {
-            let map = |f: &str| -> Result<memmap2::Mmap> {
-                let file =
-                    std::fs::File::open(self.dir.join(f)).with_context(|| format!("open {f}"))?;
-                // SAFETY: the pack's files are not changed while the engine runs
-                Ok(unsafe { memmap2::Mmap::map(&file)? })
+            let open = |f: &str| {
+                std::fs::File::open(self.dir.join(f)).with_context(|| format!("open {f}"))
             };
             Some(SplitRows {
-                base: map("base.bin")?,
-                low: map("low.bin")?,
+                base: open("base.bin")?,
+                low: open("low.bin")?,
                 fill: Default::default(),
             })
         } else {
@@ -932,9 +978,11 @@ impl Model {
             })
         };
         let store = &self.store;
-        let (ne, brec) = (self.cfg.experts, store.base_rec);
+        // split mode fills its slots once the run's precision is known (`graph_pass`): start
+        // them empty rather than read every one twice
+        let zeros = vec![0u8; if rows.is_some() { nb[0].max(nb[2]) } else { 0 }];
         let base = |l: usize, e: usize, k: usize| match &rows {
-            Some(r) => &r.base[(l * ne + e) * brec + eoff[k]..][..nb[k]],
+            Some(_) => &zeros[..nb[k]],
             None => &store.base(l, e)[eoff[k]..eoff[k] + nb[k]],
         };
         let g = GraphGpu::new(shape, ctx_len, sessions, expert_slots, two_bit, dense, base)?;
@@ -948,6 +996,15 @@ impl Model {
         g.eval(slot, 0, &x, 0, false)?;
         let info = g.info.clone();
         self.graph = Some(g);
+        if rows.is_some() {
+            // the CPU now runs only experts: it needs the embedding, the norms before them and
+            // the routers (it reads ahead by them); the GPU holds attention and the output head
+            self.keep_dense(|n| {
+                n == "embed" || n == "norm" || n.ends_with(".ffn_norm") || n.ends_with(".router")
+            });
+        } else {
+            give_back_memory();
+        }
         self.split = rows;
         Ok(info)
     }
@@ -1022,6 +1079,26 @@ impl Model {
     /// Bytes of dense weights held in RAM.
     pub fn dense_bytes(&self) -> usize {
         self.dense_bytes
+    }
+
+    /// Keep only the dense tensors `keep` names, in a buffer of their size (the GPU holds the
+    /// others), and give the freed memory back to the system.
+    #[cfg(feature = "ggml-gpu")]
+    fn keep_dense(&mut self, keep: impl Fn(&str) -> bool) {
+        let mut names = BTreeMap::new();
+        let mut end = 0usize;
+        for (k, r) in self.names.iter().filter(|(k, _)| keep(k)) {
+            names.insert(k.clone(), DenseRec { off: end, ..*r });
+            end = (end + r.bytes).next_multiple_of(64);
+        }
+        let mut dense = AlignedBuf::new(end);
+        for (k, r) in &names {
+            let old = self.names[k];
+            dense.as_mut_slice()[r.off..r.off + r.bytes]
+                .copy_from_slice(&self.dense.as_slice()[old.off..old.off + old.bytes]);
+        }
+        (self.dense, self.names, self.dense_bytes) = (dense, names, end);
+        give_back_memory();
     }
 
     fn rec(&self, name: &str) -> DenseRec {
@@ -1250,7 +1327,8 @@ impl Model {
 
     /// [`Model::moe`] with the routing given: `routes[t]` is row t's (expert, gate weight),
     /// highest weight first. `skip[e]`: expert `e` runs elsewhere (the GPU's split mode), so it
-    /// is neither run, read nor voted for here, while the others keep their ranks.
+    /// is neither run, read nor voted for here, while the others keep their ranks;
+    /// `skip[experts + e]`, where given, says the same of the next layer's.
     #[allow(clippy::too_many_arguments)]
     fn moe_routes(
         &self,
@@ -1331,6 +1409,8 @@ impl Model {
             (w * w * s) as f64
         };
 
+        // the next layer's experts that run here, not on the GPU
+        let next = |e: usize| !skip.is_some_and(|s| s.get(cfg.experts + e) == Some(&true));
         // base planes on the SSD: start reading this layer's, and those the next layer probably
         // needs
         if self.store.base_on_ssd() {
@@ -1340,7 +1420,8 @@ impl Model {
             }
             if decode && opts.lookahead && l + 1 < self.layers.end {
                 for r in &self.route(l + 1, x, n) {
-                    self.store.base_soon(l + 1, r.iter().map(|&(e, _)| e));
+                    self.store
+                        .base_soon(l + 1, r.iter().map(|&(e, _)| e).filter(|&e| next(e)));
                 }
             }
         }
@@ -1350,7 +1431,11 @@ impl Model {
             let pred = self.route(l + 1, x, n);
             for (t, p) in pred.iter().enumerate() {
                 let b = pc.bucket[t];
-                for &(e, w) in order(l + 1, p).iter().take(opts.refine_top) {
+                for &(e, w) in order(l + 1, p)
+                    .iter()
+                    .filter(|&&(e, _)| next(e))
+                    .take(opts.refine_top)
+                {
                     if value(l + 1, e, w) >= pc.price
                         && self.store.state(l + 1, e) == 0
                         && queue(l + 1, e, b, &mut pc.budget)
@@ -2039,8 +2124,12 @@ impl Model {
         let load_split = |l: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
             let r = split.expect("split mode");
             let key = l * ne + e;
-            let b = &r.base[key * brec..(key + 1) * brec];
-            let lo = &r.low[key * lrec..(key + 1) * lrec];
+            let b = SplitRows::read(&r.base, key * brec, brec);
+            let lo = if refine {
+                SplitRows::read(&r.low, key * lrec, lrec)
+            } else {
+                Vec::new()
+            };
             for (k, &(rows, cols)) in dims.iter().enumerate() {
                 let base = &b[eb[k]..eb[k] + quant::base_bytes(rows, cols)];
                 let low = refine.then(|| &lo[el[k]..el[k] + quant::low_bytes(rows, cols)]);

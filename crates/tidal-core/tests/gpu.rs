@@ -225,6 +225,15 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
             let mut gpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
             let info = gpu.enable_gpu_graph(64, 1, 2, false).unwrap();
             eprintln!("{fam:?} {decode:?} on {info}");
+            // the CPU keeps only the dense tensors it still uses (embedding, norms, routers):
+            // the GPU holds the attention and the output head
+            let (held, all) = (gpu.dense_bytes(), cpu.dense_bytes());
+            eprintln!("  dense in RAM: {held} bytes against {all} for the CPU path");
+            if held * 2 > all {
+                failed.push(format!(
+                    "{fam:?} {decode:?}: RAM still holds {held} of {all} dense bytes"
+                ));
+            }
             let mut a = cpu.new_session(KvMode::F32);
             let mut b = gpu.new_session(KvMode::F32);
             let mut la = cpu.forward(&mut a, &toks, &opts, true);

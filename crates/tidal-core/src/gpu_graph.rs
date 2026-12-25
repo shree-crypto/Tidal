@@ -172,7 +172,7 @@ const FREQ_HALF_LIFE: f32 = 64.0;
 /// What the CPU adds for the experts the GPU lacks in one layer of a split pass:
 /// `(layer, mid, sel, wts, held)` with `mid` the rows' hidden state after attention
 /// (`[n, hidden]`), `sel`/`wts` the rows' routing (`[n, top_k]`) and `held[e]` whether the GPU
-/// ran expert `e`; returns `[n, hidden]`, the weighted output of the other selected experts.
+/// ran expert `e` (then `held[experts + e]` whether it holds the next layer's); returns `[n, hidden]`, the weighted output of the other selected experts.
 pub type CpuExperts<'a> = dyn FnMut(usize, &[f32], &[i32], &[f32], &[bool]) -> Vec<f32> + 'a;
 
 struct Inner {
@@ -947,17 +947,19 @@ impl GraphGpu {
         };
         let mut x = x.to_vec();
         let mut st = vec![0f32; 2 * n * h];
+        // the slots change only between batches (`promote`)
+        let all = {
+            let mut g = self.inner.lock();
+            let c = g
+                .cache
+                .as_mut()
+                .expect("split mode needs the GPU expert cache");
+            c.passes += nl as u64;
+            c.slot_of.iter().map(|&b| b >= 0).collect::<Vec<_>>()
+        };
         for l in 0..nl {
-            let held: Vec<bool> = {
-                let mut g = self.inner.lock();
-                let c = g
-                    .cache
-                    .as_mut()
-                    .expect("split mode needs the GPU expert cache");
-                c.passes += 1;
-                (0..ne).map(|e| c.slot_of[l * ne + e] >= 0).collect()
-            };
-            let mask: Vec<f32> = held.iter().map(|&b| b as u8 as f32).collect();
+            let held = &all[l * ne..(l + 2).min(nl) * ne];
+            let mask: Vec<f32> = held[..ne].iter().map(|&b| b as u8 as f32).collect();
             self.raw_eval(
                 slot,
                 start,
@@ -971,7 +973,7 @@ impl GraphGpu {
             )?;
             let r = l * n * k..(l + 1) * n * k;
             let (mid, end) = st.split_at(n * h);
-            let y = cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], &held);
+            let y = cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], held);
             for i in 0..n * h {
                 x[i] = end[i] + y[i];
             }
