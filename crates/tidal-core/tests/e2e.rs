@@ -965,6 +965,29 @@ fn base_planes_on_the_ssd_give_the_same_logits() {
             assert_eq!(run(&ssd, p), run(&ram, p), "{p:?}");
         }
         drop(ssd);
+        // the base reader threads fetch the planes not in RAM ahead of the kernels (a fresh
+        // store, after the OS dropped the file from its cache: nothing maps it meanwhile)
+        #[cfg(unix)]
+        {
+            let f = std::fs::File::open(out.join(tidal_core::store::BASE_PANELS)).unwrap();
+            // SAFETY: plain syscall on an open file
+            let _ = unsafe {
+                libc::posix_fadvise(
+                    std::os::fd::AsRawFd::as_raw_fd(&f),
+                    0,
+                    0,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+            let ssd = Model::load_base_on_ssd(&out, 64 << 20, 2, true).unwrap();
+            assert_eq!(run(&ssd, Precision::Base), run(&ram, Precision::Base));
+            let read = &ssd.store.stats.base_bytes_read;
+            let sec = std::time::Instant::now();
+            while read.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                assert!(sec.elapsed().as_secs() < 5, "no base planes read ahead");
+                std::thread::yield_now();
+            }
+        }
         if !again {
             std::fs::remove_file(out.join("base.bin")).unwrap();
         }

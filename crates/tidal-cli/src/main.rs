@@ -656,6 +656,16 @@ fn cmd_run(a: &Args) -> Result<()> {
         100.0 * st.cand_refined.load(Relaxed) as f64 / st.cand_uses.load(Relaxed).max(1) as f64,
         (m.store.stats.bytes_read.load(Relaxed) - b0) as f64 / 1e6 / (out.len().max(1)) as f64
     );
+    let base = m.store.stats.base_bytes_read.load(Relaxed);
+    if base > 0 {
+        // what the base reader threads fetched over the whole run, prompt included
+        eprintln!(
+            "base planes from the SSD: {:.2} GB in {:.2}s ({:.2} GB/s over the run)",
+            base as f64 / 1e9,
+            tp + td,
+            base as f64 / 1e9 / (tp + td)
+        );
+    }
     if guess.guessed > 0 {
         let (one, more) = guess.cost();
         eprintln!(

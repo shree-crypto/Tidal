@@ -38,6 +38,11 @@ pub struct StoreStats {
     /// Refinement reads not issued because the expert scored no higher than the weakest cached
     /// one (frequency policy's admission screen).
     pub refused: AtomicU64,
+    /// Bytes of base planes the base reader threads fetched from the SSD (see
+    /// [`ExpertStore::base_soon`]).
+    pub base_bytes_read: AtomicU64,
+    /// Time the base reader threads spent reading, in nanoseconds (summed over threads).
+    pub base_read_ns: AtomicU64,
 }
 
 /// Where low-plane reads go: magnitude's read engine (seismic-io: io_uring on Linux, overlapped
@@ -331,6 +336,80 @@ fn map_base(dir: &Path, rec: usize, len: usize, dims: (usize, usize)) -> Result<
     Ok(unsafe { memmap2::Mmap::map(&file)? })
 }
 
+/// Threads that read ranges of the base planes file into the page cache, where the kernels then
+/// find them through the map: with several reads in flight, as llama.cpp's expert reader does
+/// (8 threads, 2 MB a read), where a page fault reads one small piece at a time. None with
+/// `TIDAL_BASE_READERS=0`. The threads end with the store, when the sender is dropped.
+fn base_readers(path: &Path, stats: &Arc<StoreStats>) -> Result<Option<Sender<(usize, usize)>>> {
+    const PIECE: usize = 2 << 20;
+    let n = match std::env::var("TIDAL_BASE_READERS") {
+        Ok(v) => v.parse().context("TIDAL_BASE_READERS")?,
+        Err(_) => 8,
+    };
+    // Windows' prefetch already reads in large pieces with several in flight, skipping pages
+    // in RAM
+    if n == 0 || cfg!(not(unix)) {
+        return Ok(None);
+    }
+    let file =
+        Arc::new(std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?);
+    let (tx, rx) = unbounded::<(usize, usize)>();
+    for _ in 0..n {
+        let (rx, file, stats) = (rx.clone(), file.clone(), stats.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; PIECE];
+            while let Ok((at, len)) = rx.recv() {
+                let t = std::time::Instant::now();
+                let mut done = 0;
+                while done < len {
+                    let n = PIECE.min(len - done);
+                    #[cfg(unix)]
+                    let r = std::os::unix::fs::FileExt::read_at(
+                        &*file,
+                        &mut buf[..n],
+                        (at + done) as u64,
+                    );
+                    #[cfg(windows)]
+                    let r = std::os::windows::fs::FileExt::seek_read(
+                        &*file,
+                        &mut buf[..n],
+                        (at + done) as u64,
+                    );
+                    match r {
+                        Ok(k) if k > 0 => done += k,
+                        // only a hint: the kernels read the planes through the map anyway
+                        _ => break,
+                    }
+                }
+                stats.base_bytes_read.fetch_add(done as u64, Relaxed);
+                stats
+                    .base_read_ns
+                    .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        });
+    }
+    Ok(Some(tx))
+}
+
+/// Whether every page of `m[at..at + n]` is in RAM (always false where that cannot be asked).
+fn in_ram(m: &memmap2::Mmap, at: usize, n: usize) -> bool {
+    #[cfg(unix)]
+    {
+        let a = at & !4095;
+        let len = at + n - a;
+        let mut v = vec![0u8; len.div_ceil(4096)];
+        // SAFETY: a range inside a live map, one byte of `v` per page of it.
+        let r =
+            unsafe { libc::mincore(m.as_ptr().add(a) as *mut _, len, v.as_mut_ptr() as *mut _) };
+        r == 0 && v.iter().all(|&b| b & 1 == 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (m, at, n);
+        false
+    }
+}
+
 /// Ask the OS to start reading `m[at..at + n]`. Only a hint: whoever needs a page waits for it.
 fn read_soon(m: &memmap2::Mmap, at: usize, n: usize) {
     #[cfg(unix)]
@@ -385,6 +464,8 @@ pub struct ExpertStore {
     /// Bytes of one cache unit: a bundle, or a whole record for a pack without bundles.
     pub unit: usize,
     base: BasePlanes,
+    /// Ranges of [`BASE_PANELS`] for the base reader threads, when the base planes are on the SSD.
+    base_tx: Option<Sender<(usize, usize)>>,
     base_len: usize,
     /// (hidden, inter) of the experts
     dims: (usize, usize),
@@ -684,6 +765,10 @@ impl ExpertStore {
                 }
             });
         }
+        let base_tx = match base_on_ssd {
+            true => base_readers(&dir.join(BASE_PANELS), &stats)?,
+            false => None,
+        };
         Ok(Self {
             layers: cfg.layers,
             experts: cfg.experts,
@@ -695,6 +780,7 @@ impl ExpertStore {
             nb,
             unit,
             base,
+            base_tx,
             base_len,
             dims,
             panels,
@@ -795,11 +881,20 @@ impl ExpertStore {
         matches!(self.base, BasePlanes::Ssd(_))
     }
 
-    /// Start reading these experts' base planes, if they are on the SSD.
+    /// Start reading these experts' base planes, if they are on the SSD: on the base reader
+    /// threads, or as hints to the OS with `TIDAL_BASE_READERS=0`.
     pub fn base_soon(&self, l: usize, experts: impl Iterator<Item = usize>) {
         if let BasePlanes::Ssd(m) = &self.base {
             for e in experts {
-                read_soon(m, (l * self.experts + e) * self.base_rec, self.base_rec);
+                let at = (l * self.experts + e) * self.base_rec;
+                match &self.base_tx {
+                    // planes already in RAM would only be copied
+                    Some(tx) if !in_ram(m, at, self.base_rec) => {
+                        let _ = tx.send((at, self.base_rec));
+                    }
+                    Some(_) => {}
+                    None => read_soon(m, at, self.base_rec),
+                }
             }
         }
     }

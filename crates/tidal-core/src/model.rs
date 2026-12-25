@@ -1239,17 +1239,19 @@ impl Model {
         let ahead = next.filter(|_| decode && opts.lookahead);
 
         // base planes on the SSD: start reading this layer's, and those the next layer probably
-        // needs
+        // needs; each expert once, however many rows of a prompt pick it
         if self.store.base_on_ssd() {
-            for r in &routes {
-                let here = r.iter().map(|&(e, _)| e).filter(|&e| pass.here(e));
-                self.store.base_soon(l, here);
-            }
+            let used = |routes: &[Vec<(usize, f32)>]| {
+                let mut on = vec![false; self.cfg.experts];
+                routes.iter().flatten().for_each(|&(e, _)| on[e] = true);
+                (0..on.len()).filter(move |&e| on[e])
+            };
+            self.store
+                .base_soon(l, used(&routes).filter(|&e| pass.here(e)));
             if let Some(next) = ahead {
-                for r in &self.route(next, x, n) {
-                    let here = r.iter().map(|&(e, _)| e).filter(|&e| pass.here_next(e));
-                    self.store.base_soon(next, here);
-                }
+                let r = self.route(next, x, n);
+                self.store
+                    .base_soon(next, used(&r).filter(|&e| pass.here_next(e)));
             }
         }
         if let Some(next) = ahead.filter(|_| opts.decode == Precision::Tidal) {
