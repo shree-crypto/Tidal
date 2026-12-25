@@ -10,6 +10,7 @@ Keeps the embedding, the output head, the final norm and every tensor of layers 
 vision tower and the multi-token-prediction head are left out), and writes config.json with
 LAYERS layers, plus the tokenizer files. Standard library only; uses curl."""
 import json, os, struct, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
 
 repo, out, layers = sys.argv[1], sys.argv[2], int(sys.argv[3])
 os.makedirs(out, exist_ok=True)
@@ -48,13 +49,30 @@ for n in names:
     pos += b - a
 hdr = json.dumps(meta).encode()
 hdr += b" " * (-len(hdr) % 8)
-with open(f"{out}/model.safetensors", "wb") as o:
+path, start = f"{out}/model.safetensors", 8 + len(hdr)
+# Resume a cut-off run: tensors are written in order, so every one that ends before the file's
+# end is whole. Only when the header is the same one.
+done = 0
+if os.path.exists(path):
+    with open(path, "rb") as o:
+        if o.read(8 + len(hdr)) == struct.pack("<Q", len(hdr)) + hdr:
+            done = os.path.getsize(path) - start
+todo = [n for n in names if meta[n]["data_offsets"][1] > done]
+with open(path, "r+b" if done else "wb") as o:
     o.write(struct.pack("<Q", len(hdr)) + hdr)
-    for i, n in enumerate(names):
+    o.truncate(start + (meta[todo[0]]["data_offsets"][0] if todo else pos))
+
+    def fetch(n):
         base, h = heads[wmap[n]]
         a, b = h[n]["data_offsets"]
-        o.write(get(wmap[n], base + a, base + b))
-        print(f"\r{i + 1}/{len(names)} tensors, {o.tell() / 1e9:.1f} GB", end="", flush=True)
+        return n, get(wmap[n], base + a, base + b)
+
+    # Thousands of small tensors: fetch 16 at a time, write in order.
+    with ThreadPoolExecutor(16) as ex:
+        for i, (n, data) in enumerate(ex.map(fetch, todo)):
+            o.seek(start + meta[n]["data_offsets"][0])
+            o.write(data)
+            print(f"\r{i + 1}/{len(todo)} tensors fetched", end="", flush=True)
 print()
 t["num_hidden_layers"] = layers
 if "layer_types" in t:
