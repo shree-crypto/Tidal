@@ -753,12 +753,109 @@ fn gpu_graph_runs_qwen3_5_as_transformers_does() {
     );
 }
 
-/// A model as deep as the real Qwen3.6-35B-A3B (40 layers) builds its GPU graphs: each pass's
-/// tensors fit the room the graph code reserves for them (a too-small reservation aborts the
-/// process inside ggml).
+/// Qwen3.5-122B's linear attention has 4 value heads a key head (Qwen3.6-35B 2): a tiny
+/// checkpoint shaped that way, against Hugging Face transformers' logits
+/// (`tools/qwen3_5_reference.py`; regenerate with `TIDAL_QWEN3_5_V4_DUMP=DIR cargo test ...`,
+/// then the script on DIR to tests/data/qwen3_5_tiny_v4.json), all on the GPU and in split
+/// mode (the family runs only on the GPU's forward pass).
 #[cfg(feature = "ggml-gpu")]
 #[test]
-fn gpu_graph_has_room_for_40_layers_of_qwen3_5() {
+fn qwen3_5_with_4_value_heads_a_key_head_runs_as_transformers_does() {
+    // Qwen3.5-122B: 64 value heads for 16 key heads
+    const V4_HEADS: usize = 8;
+    if let Some(d) = std::env::var_os("TIDAL_QWEN3_5_V4_DUMP") {
+        common::write_qwen3_5_heads(std::path::Path::new(&d), 11, 4, V4_HEADS);
+        return;
+    }
+    let reference: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/qwen3_5_tiny_v4.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let toks: Vec<u32> = reference["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_u64().unwrap() as u32)
+        .collect();
+    let want: Vec<f32> = reference["logits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| {
+            r.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let root = temp_dir("qwen3_5_v4");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    common::write_qwen3_5_heads(&src, 11, 4, V4_HEADS);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let opts = RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let gpu = !tidal_core::ggml_gpu::devices().is_empty();
+    let mut failed = Vec::new();
+    for (name, ssd, slots) in [
+        ("every expert on the GPU", false, Some(0)),
+        ("split, base on the SSD", true, Some(2)),
+    ] {
+        if slots.is_some() && !gpu {
+            continue;
+        }
+        let mut m = if ssd {
+            Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap()
+        } else {
+            Model::load(&out, 64 << 20, 1, false).unwrap()
+        };
+        if let Some(n) = slots {
+            m.enable_gpu_graph(64, 1, n, false).unwrap();
+        }
+        let mut s = m.new_session(KvMode::F32);
+        let mut got = m.forward(&mut s, &toks[..12], &opts, true);
+        for &t in &toks[12..] {
+            got.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        // per token, the cosine of Tidal's logits and transformers': 4-bit experts leave a gap
+        // (Dec 25: at least 0.978, 0.994 on average; 2 value heads a key head 0.992 and 0.998),
+        // and pairing value heads with the wrong key heads falls far below (0.38 on average)
+        let n = toks.len();
+        let v = want.len() / n;
+        let cos: Vec<f32> = (0..n)
+            .map(|t| {
+                let (a, b) = (&want[t * v..(t + 1) * v], &got[t * v..(t + 1) * v]);
+                let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+                let norm = |x: &[f32]| x.iter().map(|y| y * y).sum::<f32>().sqrt();
+                dot / (norm(a) * norm(b))
+            })
+            .collect();
+        let (lo, mean) = (
+            cos.iter().cloned().fold(f32::MAX, f32::min),
+            cos.iter().sum::<f32>() / n as f32,
+        );
+        eprintln!("{name}: logits' cosine with transformers' at least {lo}, {mean} on average");
+        if lo < 0.95 || mean < 0.985 {
+            failed.push(format!("{name}: cosine at least {lo}, {mean} on average"));
+        }
+    }
+    assert!(failed.is_empty(), "4 value heads a key head: {failed:#?}");
+}
+
+/// A model as deep as the real Qwen3.5-122B-A10B (48 layers; Qwen3.6-35B has 40) builds its
+/// GPU graphs: each pass's tensors fit the room the graph code reserves for them (a too-small
+/// reservation aborts the process inside ggml).
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_has_room_for_48_layers_of_qwen3_5() {
     if tidal_core::ggml_gpu::devices().is_empty() {
         assert!(
             std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
@@ -770,7 +867,8 @@ fn gpu_graph_has_room_for_40_layers_of_qwen3_5() {
     let root = temp_dir("qwen3_5_deep");
     let (src, out) = (root.join("src"), root.join("pack"));
     std::fs::create_dir_all(&src).unwrap();
-    common::write_qwen3_5_layers(&src, 11, 40);
+    // Qwen3.6-35B has 40 layers, Qwen3.5-122B 48, both with 4 value heads a key head here
+    common::write_qwen3_5_heads(&src, 11, 48, 8);
     pack(&src, &out, DType::GgQ8_0).unwrap();
     let opts = RunOpts {
         decode: Precision::Full,

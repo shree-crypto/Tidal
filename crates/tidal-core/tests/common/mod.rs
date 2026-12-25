@@ -239,12 +239,18 @@ pub fn write_qwen3_5(dir: &Path, seed: u64) {
 
 /// [`write_qwen3_5`] with `layers` layers (every 4th with attention).
 pub fn write_qwen3_5_layers(dir: &Path, seed: u64, layers: usize) {
+    write_qwen3_5_heads(dir, seed, layers, 4)
+}
+
+/// [`write_qwen3_5_layers`] with `vh` linear-attention value heads for its 2 key heads
+/// (Qwen3.6-35B has 2 value heads a key head, Qwen3.5-122B 4).
+pub fn write_qwen3_5_heads(dir: &Path, seed: u64, layers: usize, vh: usize) {
     let t = Tiny {
         layers,
         ..QWEN3_5_TINY
     };
     let (v, h, hd, i) = (t.vocab, t.hidden, t.head_dim, t.inter);
-    let (kh, vh, sd, conv) = (2usize, 4usize, 32usize, 4usize);
+    let (kh, sd, conv) = (2usize, 32usize, 4usize);
     let mut seed = seed;
     let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
     // values c + scale * uniform(-1, 1)
