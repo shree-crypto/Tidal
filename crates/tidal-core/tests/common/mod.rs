@@ -214,6 +214,143 @@ pub fn config_json(t: &Tiny) -> serde_json::Value {
     c
 }
 
+/// The tiny Qwen3.5/3.6-MoE checkpoint [`write_qwen3_5`] writes: 4 layers (3 with linear
+/// attention, the 4th with gated attention), a shared expert, 4 routed experts of which 2 run.
+pub const QWEN3_5_TINY: Tiny = Tiny {
+    family: Family::Qwen3Moe,
+    vocab: 256,
+    hidden: 128,
+    heads: 2,
+    kv_heads: 1,
+    head_dim: 64,
+    inter: 64,
+    experts: 4,
+    top_k: 2,
+    layers: 4,
+    tie: false,
+};
+
+/// Write a tiny random Qwen3.5/3.6-MoE checkpoint the way the real ones are stored: under
+/// `model.language_model.`, all experts of a layer in two tensors, the zero-centred norms near
+/// 0. `tools/qwen3_5_reference.py` runs it through Hugging Face transformers.
+pub fn write_qwen3_5(dir: &Path, seed: u64) {
+    let t = QWEN3_5_TINY;
+    let (v, h, hd, i) = (t.vocab, t.hidden, t.head_dim, t.inter);
+    let (kh, vh, sd, conv) = (2usize, 4usize, 32usize, 4usize);
+    let mut seed = seed;
+    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    // values c + scale * uniform(-1, 1)
+    let mut add = |name: String, shape: Vec<usize>, c: f32, scale: f32| {
+        let n: usize = shape.iter().product();
+        let data: Vec<u8> = (0..n)
+            .flat_map(|_| half::bf16::from_f32(c + scale * rng(&mut seed)).to_le_bytes())
+            .collect();
+        tensors.push((name, shape, data));
+    };
+    let pf = "model.language_model";
+    add(format!("{pf}.embed_tokens.weight"), vec![v, h], 0.0, 0.5);
+    add("lm_head.weight".into(), vec![v, h], 0.0, 0.2);
+    add(format!("{pf}.norm.weight"), vec![h], 0.0, 0.1);
+    for l in 0..t.layers {
+        let p = format!("{pf}.layers.{l}");
+        add(format!("{p}.input_layernorm.weight"), vec![h], 0.0, 0.1);
+        add(
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![h],
+            0.0,
+            0.1,
+        );
+        if (l + 1) % 4 != 0 {
+            let a = format!("{p}.linear_attn");
+            let cd = (2 * kh + vh) * sd;
+            add(format!("{a}.in_proj_qkv.weight"), vec![cd, h], 0.0, 0.1);
+            add(format!("{a}.in_proj_z.weight"), vec![vh * sd, h], 0.0, 0.1);
+            add(format!("{a}.in_proj_b.weight"), vec![vh, h], 0.0, 0.1);
+            add(format!("{a}.in_proj_a.weight"), vec![vh, h], 0.0, 0.1);
+            add(format!("{a}.conv1d.weight"), vec![cd, 1, conv], 0.0, 0.3);
+            add(format!("{a}.dt_bias"), vec![vh], 0.0, 1.0);
+            add(format!("{a}.A_log"), vec![vh], 1.0, 1.0);
+            add(format!("{a}.norm.weight"), vec![sd], 1.0, 0.1);
+            add(format!("{a}.out_proj.weight"), vec![h, vh * sd], 0.0, 0.1);
+        } else {
+            let a = format!("{p}.self_attn");
+            let (qd, kd) = (t.heads * hd, t.kv_heads * hd);
+            add(format!("{a}.q_proj.weight"), vec![2 * qd, h], 0.0, 0.1);
+            add(format!("{a}.k_proj.weight"), vec![kd, h], 0.0, 0.1);
+            add(format!("{a}.v_proj.weight"), vec![kd, h], 0.0, 0.1);
+            add(format!("{a}.o_proj.weight"), vec![h, qd], 0.0, 0.1);
+            add(format!("{a}.q_norm.weight"), vec![hd], 0.0, 0.1);
+            add(format!("{a}.k_norm.weight"), vec![hd], 0.0, 0.1);
+        }
+        let m = format!("{p}.mlp");
+        add(format!("{m}.gate.weight"), vec![t.experts, h], 0.0, 0.3);
+        add(
+            format!("{m}.experts.gate_up_proj"),
+            vec![t.experts, 2 * i, h],
+            0.0,
+            0.1,
+        );
+        add(
+            format!("{m}.experts.down_proj"),
+            vec![t.experts, h, i],
+            0.0,
+            0.1,
+        );
+        add(
+            format!("{m}.shared_expert.gate_proj.weight"),
+            vec![i, h],
+            0.0,
+            0.1,
+        );
+        add(
+            format!("{m}.shared_expert.up_proj.weight"),
+            vec![i, h],
+            0.0,
+            0.1,
+        );
+        add(
+            format!("{m}.shared_expert.down_proj.weight"),
+            vec![h, i],
+            0.0,
+            0.1,
+        );
+        add(
+            format!("{m}.shared_expert_gate.weight"),
+            vec![1, h],
+            0.0,
+            0.3,
+        );
+    }
+    let views: HashMap<String, TensorView> = tensors
+        .iter()
+        .map(|(n, s, d)| {
+            (
+                n.clone(),
+                TensorView::new(Dtype::BF16, s.clone(), d).unwrap(),
+            )
+        })
+        .collect();
+    safetensors::serialize_to_file(&views, &None, &dir.join("model.safetensors")).unwrap();
+    let c = serde_json::json!({
+        "model_type": "qwen3_5_moe", "tie_word_embeddings": false,
+        "text_config": {
+            "model_type": "qwen3_5_moe_text", "vocab_size": v, "hidden_size": h,
+            "num_hidden_layers": t.layers, "num_attention_heads": t.heads,
+            "num_key_value_heads": t.kv_heads, "head_dim": hd, "attn_output_gate": true,
+            "full_attention_interval": 4, "linear_conv_kernel_dim": conv,
+            "linear_key_head_dim": sd, "linear_value_head_dim": sd,
+            "linear_num_key_heads": kh, "linear_num_value_heads": vh,
+            "moe_intermediate_size": i, "shared_expert_intermediate_size": i,
+            "num_experts": t.experts, "num_experts_per_tok": t.top_k, "rms_norm_eps": 1e-6,
+            "eos_token_id": 255, "max_position_embeddings": 512, "tie_word_embeddings": false,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10],
+                "mrope_interleaved": true}
+        }
+    });
+    std::fs::write(dir.join("config.json"), c.to_string()).unwrap();
+}
+
 /// A word-level `tokenizer.json` over the words `w0 .. w{vocab-2}` plus `[UNK]`, enough for the
 /// CLI commands that tokenize text.
 pub fn write_tokenizer(dir: &Path, vocab: usize) {

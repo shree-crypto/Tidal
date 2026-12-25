@@ -11,9 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { TT_KINDS = 12 };
+enum { TT_KINDS = 25 };
 // per-layer weight kinds; the "layer" index n_layer holds the globals
-enum { K_ATTN_NORM, K_WQ, K_WK, K_WV, K_WO, K_QNORM, K_KNORM, K_FFN_NORM, K_ROUTER, K_GATE, K_UP, K_DOWN };
+enum { K_ATTN_NORM, K_WQ, K_WK, K_WV, K_WO, K_QNORM, K_KNORM, K_FFN_NORM, K_ROUTER, K_GATE, K_UP, K_DOWN,
+       // linear attention (a gated delta net): projections, short convolution, gates, norm, output
+       K_LIN_QKV, K_LIN_Z, K_LIN_B, K_LIN_A, K_LIN_CONV, K_LIN_DT, K_LIN_SSMA, K_LIN_NORM, K_LIN_OUT,
+       // the shared expert and its sigmoid gate
+       K_SH_GATE, K_SH_UP, K_SH_DOWN, K_SH_W };
 enum { G_OUT_NORM, G_LM_HEAD };
 
 typedef struct tt_cfg {
@@ -25,6 +29,12 @@ typedef struct tt_cfg {
     int32_t renorm;         // softmax-then-top-k: renormalise the chosen weights
     int32_t flash_attn;     // 1: ggml_flash_attn_ext; 0: q.k, softmax, v as separate ops
     int64_t slots;          // expert slots per layer bank; 0 or >= experts: every expert, no lookup
+    int64_t full_every;     // every full_every-th layer (from 1) has attention, the others linear
+                            // attention; 0: attention everywhere
+    int64_t rot_dim;        // leading dims of a head RoPE rotates; 0: all
+    int32_t attn_gate;      // attention output gated per head by the q projection's second half
+    int64_t shared_inter;   // intermediate size of the shared expert; 0: none
+    int64_t lin_kh, lin_vh, lin_hd, lin_conv; // linear attention: q/k heads, v heads, head size, conv width
 } tt_cfg;
 
 typedef struct tt_ctx {
@@ -35,6 +45,10 @@ typedef struct tt_ctx {
     struct ggml_tensor ** w;         // [(layers + 1) * TT_KINDS]
     struct ggml_tensor ** kc, ** vc; // per layer [kv_dim, ctx * sessions] F16
     struct ggml_tensor ** map;       // per layer [1, experts] I32: expert -> bank slot (NULL: none)
+    // linear attention layers: per session, the convolution's last inputs and the delta net's
+    // state, and the position they have reached (-1: none yet)
+    struct ggml_tensor ** conv_st, ** ssm_st; // per layer [(conv - 1) * conv channels, sessions], [hd * hd * v heads, sessions] F32
+    int64_t * spos;                  // [layers * sessions]
     ggml_gallocr_t alloc;
     ggml_backend_buffer_t pin;       // pinned host staging for inputs and outputs (may be NULL)
     int checked;                     // graph ops checked against the backend
@@ -60,6 +74,8 @@ typedef struct tt_ctx {
 
 static void tt_err(char * err, size_t n, const char * m) { if (err && n) snprintf(err, n, "%s", m); }
 
+static int is_linear(const tt_cfg * f, int64_t l) { return f->full_every > 0 && (l + 1) % f->full_every != 0; }
+
 tt_ctx * tt_open(const tt_cfg * cfg, char * err, size_t errlen) {
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
@@ -69,12 +85,16 @@ tt_ctx * tt_open(const tt_cfg * cfg, char * err, size_t errlen) {
     c->backend = ggml_backend_dev_init(dev, NULL);
     if (!c->backend) { tt_err(err, errlen, "could not open the GPU"); free(c); return NULL; }
     snprintf(c->name, sizeof c->name, "%s: %s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
-    size_t nt = (size_t)(cfg->layers + 1) * TT_KINDS + 3 * cfg->layers;
+    size_t nt = (size_t)(cfg->layers + 1) * TT_KINDS + 5 * cfg->layers;
     struct ggml_init_params p = { nt * ggml_tensor_overhead(), NULL, true };
     c->wctx = ggml_init(p);
     c->w = calloc((size_t)(cfg->layers + 1) * TT_KINDS, sizeof *c->w);
     c->kc = calloc((size_t)cfg->layers, sizeof *c->kc);
     c->vc = calloc((size_t)cfg->layers, sizeof *c->vc);
+    c->conv_st = calloc((size_t)cfg->layers, sizeof *c->conv_st);
+    c->ssm_st = calloc((size_t)cfg->layers, sizeof *c->ssm_st);
+    c->spos = malloc((size_t)(cfg->layers * cfg->sessions) * sizeof *c->spos);
+    for (int64_t i = 0; i < cfg->layers * cfg->sessions; i++) c->spos[i] = -1;
     return c;
 }
 
@@ -105,7 +125,14 @@ int tt_def(tt_ctx * c, int32_t layer, int32_t kind, int32_t type, int64_t ne0, i
 // allocate every declared weight and the KV cache on the GPU in one buffer
 int tt_alloc(tt_ctx * c, char * err, size_t errlen) {
     int64_t kvd = c->cfg.kv_heads * c->cfg.head_dim;
-    for (int64_t l = 0; l < c->cfg.layers; l++) {
+    const tt_cfg * f = &c->cfg;
+    for (int64_t l = 0; l < f->layers; l++) {
+        if (is_linear(f, l)) {
+            const int64_t cd = (2 * f->lin_kh + f->lin_vh) * f->lin_hd;
+            c->conv_st[l] = ggml_new_tensor_2d(c->wctx, GGML_TYPE_F32, (f->lin_conv - 1) * cd, f->sessions);
+            c->ssm_st[l] = ggml_new_tensor_2d(c->wctx, GGML_TYPE_F32, f->lin_hd * f->lin_hd * f->lin_vh, f->sessions);
+            continue;
+        }
         c->kc[l] = ggml_new_tensor_2d(c->wctx, GGML_TYPE_F16, kvd, c->cfg.ctx * c->cfg.sessions);
         c->vc[l] = ggml_new_tensor_2d(c->wctx, GGML_TYPE_F16, kvd, c->cfg.ctx * c->cfg.sessions);
     }
@@ -177,6 +204,21 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     struct ggml_tensor ** osel, ** ow, ** ohs;
     const int64_t l_end = stop >= 0 ? stop + 1 : f->layers;
     int rc = 0;
+    // linear attention carries its state from token to token: this batch has to start where
+    // the session's state is (a new session starts at 0 from a cleared state)
+    const int64_t slot = f->ctx > 0 ? kv_off / f->ctx : 0, start = n > 0 ? rows[0] - kv_off : 0;
+    for (int64_t l = l0; l < l_end && n > 0; l++) {
+        if (!is_linear(f, l)) continue;
+        int64_t * sp = &c->spos[l * f->sessions + slot];
+        if (start == 0) {
+            ggml_backend_tensor_memset(c->conv_st[l], 0, slot * c->conv_st[l]->nb[1], c->conv_st[l]->nb[1]);
+            ggml_backend_tensor_memset(c->ssm_st[l], 0, slot * c->ssm_st[l]->nb[1], c->ssm_st[l]->nb[1]);
+            *sp = 0;
+        } else if (*sp != start) {
+            if (err && errlen) snprintf(err, errlen, "linear attention of layer %d is at position %lld, not %lld: the session has to be read again from its start", (int)l, (long long)*sp, (long long)start);
+            return -5;
+        }
+    }
     if (reuse) {
         g = c->last.g; gf = c->last.gf; tx = c->last.tx; trow = c->last.trow; tpos = c->last.tpos;
         tmask = c->last.tmask; tem = c->last.tem; out = c->last.out; omid = c->last.omid; oend = c->last.oend;
@@ -218,22 +260,68 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
     for (int64_t l = l0; l < l_end; l++) {
         if (hs_out && l > l0) { ohs[l] = hs; ggml_set_output(hs); }
         struct ggml_tensor * cur = ggml_mul(g, ggml_rms_norm(g, hs, f->eps), W(c, l, K_ATTN_NORM));
-        struct ggml_tensor * q = ggml_mul_mat(g, W(c, l, K_WQ), cur); // [qd, n]
+        if (is_linear(f, l)) {
+            // a gated delta net, as llama.cpp builds Qwen3.5/3.6's (models/qwen35moe.cpp,
+            // delta-net-base.cpp); the value heads were stored tiled, as ggml broadcasts
+            const int64_t kh = f->lin_kh, vh = f->lin_vh, sd = f->lin_hd, kw = f->lin_conv;
+            const int64_t cd = (2 * kh + vh) * sd, vd = vh * sd;
+            struct ggml_tensor * qkv = ggml_mul_mat(g, W(c, l, K_LIN_QKV), cur); // [cd, n]
+            struct ggml_tensor * z = ggml_mul_mat(g, W(c, l, K_LIN_Z), cur);     // [vd, n]
+            struct ggml_tensor * beta = ggml_sigmoid(g, ggml_mul_mat(g, W(c, l, K_LIN_B), cur));
+            struct ggml_tensor * alpha = ggml_mul_mat(g, W(c, l, K_LIN_A), cur);  // [vh, n]
+            struct ggml_tensor * gate = ggml_mul(g, ggml_softplus(g, ggml_add(g, alpha, W(c, l, K_LIN_DT))), W(c, l, K_LIN_SSMA));
+            gate = ggml_reshape_4d(g, gate, 1, vh, n, 1);
+            beta = ggml_reshape_4d(g, beta, 1, vh, n, 1);
+            // the convolution reads the session's last kw - 1 inputs, then keeps this batch's
+            struct ggml_tensor * cst = ggml_view_2d(g, c->conv_st[l], kw - 1, cd, (kw - 1) * sizeof(float), slot * c->conv_st[l]->nb[1]);
+            struct ggml_tensor * cin = ggml_concat(g, cst, ggml_transpose(g, qkv), 0); // [kw - 1 + n, cd]
+            struct ggml_tensor * tail = ggml_view_2d(g, cin, kw - 1, cd, cin->nb[1], n * ggml_element_size(cin));
+            ggml_build_forward_expand(gf, ggml_cpy(g, tail, ggml_view_2d(g, c->conv_st[l], kw - 1, cd, (kw - 1) * sizeof(float), slot * c->conv_st[l]->nb[1])));
+            struct ggml_tensor * co = ggml_silu(g, ggml_ssm_conv(g, ggml_reshape_3d(g, cin, kw - 1 + n, cd, 1), W(c, l, K_LIN_CONV))); // [cd, n, 1]
+            const size_t fs = sizeof(float);
+            struct ggml_tensor * q = ggml_view_4d(g, co, sd, kh, n, 1, sd * fs, cd * fs, cd * n * fs, 0);
+            struct ggml_tensor * k = ggml_view_4d(g, co, sd, kh, n, 1, sd * fs, cd * fs, cd * n * fs, kh * sd * fs);
+            struct ggml_tensor * v = ggml_view_4d(g, co, sd, vh, n, 1, sd * fs, cd * fs, cd * n * fs, 2 * kh * sd * fs);
+            // L2 norms of q and k (ggml's op scales q by 1/sqrt(sd) itself)
+            q = ggml_scale(g, ggml_rms_norm(g, q, f->eps / (float)sd), 1.0f / sqrtf((float)sd));
+            k = ggml_scale(g, ggml_rms_norm(g, k, f->eps / (float)sd), 1.0f / sqrtf((float)sd));
+            const size_t sb = c->ssm_st[l]->nb[1];
+            struct ggml_tensor * st = ggml_view_4d(g, c->ssm_st[l], sd, sd, vh, 1, sd * fs, sd * sd * fs, sb, slot * sb);
+            struct ggml_tensor * r = ggml_gated_delta_net_ext(g, q, k, v, gate, beta, st, NULL, NULL, NULL, NULL, false);
+            struct ggml_tensor * o = ggml_view_4d(g, r, sd, vh, n, 1, sd * fs, vd * fs, vd * n * fs, 0);
+            ggml_build_forward_expand(gf, ggml_cpy(g, ggml_view_1d(g, r, sd * sd * vh, vd * n * fs), ggml_view_1d(g, c->ssm_st[l], sd * sd * vh, slot * sb)));
+            // RMS norm of each head, gated by silu(z)
+            o = ggml_mul(g, ggml_rms_norm(g, o, f->eps), W(c, l, K_LIN_NORM));
+            o = ggml_mul(g, o, ggml_silu(g, ggml_reshape_4d(g, z, sd, vh, n, 1)));
+            hs = ggml_add(g, hs, ggml_mul_mat(g, W(c, l, K_LIN_OUT), ggml_reshape_2d(g, o, vd, n)));
+            goto ffn;
+        }
+        struct ggml_tensor * q = ggml_mul_mat(g, W(c, l, K_WQ), cur); // [qd, n], or [2 qd, n] with the gate
         struct ggml_tensor * k = ggml_mul_mat(g, W(c, l, K_WK), cur); // [kvd, n]
         struct ggml_tensor * v = ggml_mul_mat(g, W(c, l, K_WV), cur);
         if (f->qk_norm == 1) {
             q = ggml_mul(g, ggml_rms_norm(g, q, f->eps), W(c, l, K_QNORM));
             k = ggml_mul(g, ggml_rms_norm(g, k, f->eps), W(c, l, K_KNORM));
         }
-        q = ggml_reshape_3d(g, q, hd, nh, n);
+        struct ggml_tensor * agate = NULL;
+        if (f->attn_gate) {
+            // per head: hd of q, then hd of gate
+            const size_t es = ggml_element_size(q);
+            agate = ggml_view_3d(g, q, hd, nh, n, 2 * hd * es, 2 * qd * es, hd * es);
+            q = ggml_view_3d(g, q, hd, nh, n, 2 * hd * es, 2 * qd * es, 0);
+        } else {
+            q = ggml_reshape_3d(g, q, hd, nh, n);
+        }
         k = ggml_reshape_3d(g, k, hd, nkh, n);
         if (f->qk_norm == 2) {
             q = ggml_mul(g, ggml_rms_norm(g, q, f->eps), W(c, l, K_QNORM));
             k = ggml_mul(g, ggml_rms_norm(g, k, f->eps), W(c, l, K_KNORM));
         }
         // "rotate half" pairs (i, i + hd/2) = ggml's NEOX mode
-        q = ggml_rope_ext(g, q, tpos, NULL, (int)hd, GGML_ROPE_TYPE_NEOX, 0, f->rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        k = ggml_rope_ext(g, k, tpos, NULL, (int)hd, GGML_ROPE_TYPE_NEOX, 0, f->rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        // (a partial RoPE turns only the first rot_dim of each head)
+        const int rd = f->rot_dim > 0 ? (int)f->rot_dim : (int)hd;
+        q = ggml_rope_ext(g, q, tpos, NULL, rd, GGML_ROPE_TYPE_NEOX, 0, f->rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        k = ggml_rope_ext(g, k, tpos, NULL, rd, GGML_ROPE_TYPE_NEOX, 0, f->rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
         // attention reads views of the set_rows results, not of the caches, so the graph itself
         // says the writes come first (a backend may reorder nodes that look independent)
         struct ggml_tensor * ks = ggml_set_rows(g, c->kc[l], ggml_reshape_2d(g, k, kvd, n), trow);
@@ -257,7 +345,10 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
             struct ggml_tensor * kqv = ggml_mul_mat(g, vt, kq);   // [hd, n, nh]
             att = ggml_reshape_2d(g, ggml_cont(g, ggml_permute(g, kqv, 0, 2, 1, 3)), qd, n);
         }
+        if (agate)
+            att = ggml_reshape_2d(g, ggml_mul(g, ggml_reshape_3d(g, att, hd, nh, n), ggml_sigmoid(g, agate)), qd, n);
         hs = ggml_add(g, hs, ggml_mul_mat(g, W(c, l, K_WO), att));
+    ffn:
         if (l == stop) { omid = hs; ggml_set_output(omid); }
 
         cur = ggml_mul(g, ggml_rms_norm(g, hs, f->eps), W(c, l, K_FFN_NORM));
@@ -304,6 +395,14 @@ int tt_eval(tt_ctx * c, int32_t n, const float * x, const int32_t * rows, const 
         for (int64_t j = 1; j < K; j++)
             moe = ggml_add(g, moe, ggml_view_2d(g, y, H, n, y->nb[2], j * y->nb[1]));
         if (K == 1) moe = ggml_cont(g, moe);
+        if (f->shared_inter > 0) {
+            // the shared expert, weighted by sigmoid(w . x)
+            struct ggml_tensor * sg = ggml_mul_mat(g, W(c, l, K_SH_GATE), cur);
+            struct ggml_tensor * su = ggml_mul_mat(g, W(c, l, K_SH_UP), cur);
+            struct ggml_tensor * sh = ggml_mul_mat(g, W(c, l, K_SH_DOWN), ggml_swiglu_split(g, sg, su)); // [H, n]
+            sh = ggml_mul(g, sh, ggml_sigmoid(g, ggml_mul_mat(g, W(c, l, K_SH_W), cur)));             // x [1, n]
+            moe = ggml_add(g, moe, sh);
+        }
         hs = ggml_add(g, hs, moe);
         if (l == stop) { oend = hs; ggml_set_output(oend); ggml_build_forward_expand(gf, oend); }
         if (sel) {
@@ -408,6 +507,8 @@ run:;
     }
 done:
     if (rc == 0) {
+        for (int64_t l = l0; l < l_end && n > 0; l++)
+            if (is_linear(f, l)) c->spos[l * f->sessions + slot] = start + n;
         memcpy(c->last.key, key, sizeof key);
         c->last.g = g; c->last.gf = gf; c->last.tx = tx; c->last.trow = trow; c->last.tpos = tpos;
         c->last.tmask = tmask; c->last.tem = tem; c->last.out = out; c->last.omid = omid; c->last.oend = oend;
@@ -429,6 +530,6 @@ void tt_close(tt_ctx * c) {
     if (c->last.g) ggml_free(c->last.g);
     free(c->last.osel); free(c->last.ow); free(c->last.ohs);
     for (int i = 0; i < 6; i++) free(c->meta[i]);
-    free(c->w); free(c->kc); free(c->vc); free(c->map);
+    free(c->w); free(c->kc); free(c->vc); free(c->map); free(c->conv_st); free(c->ssm_st); free(c->spos);
     free(c);
 }

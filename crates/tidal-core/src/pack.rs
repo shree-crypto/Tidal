@@ -14,7 +14,7 @@
 use crate::config::ModelConfig;
 use crate::dio::align_up;
 use crate::quant;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
@@ -356,6 +356,38 @@ impl Checkpoint {
         Ok((v, shape))
     }
 
+    /// Slice `i` along the first dimension of a tensor, widened to f32, with the slice's shape
+    /// (for experts stored together in one tensor, `[experts, ..]`).
+    pub fn f32_slice(&self, name: &str, i: usize) -> Result<(Vec<f32>, Vec<usize>)> {
+        let (dt, shape, d) = self.view(name)?;
+        let (&n, rest) = shape
+            .split_first()
+            .with_context(|| format!("{name}: a scalar"))?;
+        ensure!(i < n, "{name}: slice {i} of {n}");
+        let len: usize = rest.iter().product();
+        let es = match dt {
+            Dtype::F32 => 4,
+            Dtype::BF16 | Dtype::F16 => 2,
+            other => bail!("tensor {name}: unsupported dtype {other:?}"),
+        };
+        let d = &d[i * len * es..(i + 1) * len * es];
+        let v = match dt {
+            Dtype::F32 => d
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            Dtype::BF16 => d
+                .chunks_exact(2)
+                .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect(),
+            _ => d
+                .chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect(),
+        };
+        Ok((v, rest.to_vec()))
+    }
+
     /// A tensor as raw bf16 bits (converted if stored in another float type), with its shape.
     pub fn bf16_bits(&self, name: &str) -> Result<(Vec<u16>, Vec<usize>)> {
         let (dt, shape, d) = self.view(name)?;
@@ -436,16 +468,33 @@ fn put_matrix(
     dst: &str,
     dtype: DType,
 ) -> Result<()> {
+    let (v, shape) = ck.f32(src)?;
+    let (rows, cols) = match shape[..] {
+        [c] => (1, c),
+        _ if dtype == DType::F32 => (shape[0], shape[1..].iter().product()),
+        _ => dims2(src, &shape)?,
+    };
+    put_values(dw, &v, rows, cols, dst, dtype)
+}
+
+/// Write `[rows, cols]` values into `dense.bin` as `dst`, converted to `dtype`.
+fn put_values(
+    dw: &mut DenseWriter,
+    v: &[f32],
+    rows: usize,
+    cols: usize,
+    dst: &str,
+    dtype: DType,
+) -> Result<()> {
     match dtype {
         DType::Bf16 => {
-            let (b, shape) = ck.bf16_bits(src)?;
-            let (rows, cols) = dims2(src, &shape)?;
-            let bytes: Vec<u8> = b.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let bytes: Vec<u8> = v
+                .iter()
+                .flat_map(|x| half::bf16::from_f32(*x).to_le_bytes())
+                .collect();
             dw.put(dst, &bytes, rows, cols, DType::Bf16)
         }
         DType::Q8 => {
-            let (v, shape) = ck.f32(src)?;
-            let (rows, cols) = dims2(src, &shape)?;
             let mut out = vec![0u8; quant::q8_bytes(rows, cols)];
             let bpr = (cols / quant::G) * quant::Q8_GROUP;
             out.par_chunks_mut(bpr)
@@ -454,32 +503,173 @@ fn put_matrix(
             dw.put(dst, &out, rows, cols, DType::Q8)
         }
         DType::Q4 => {
-            let (v, shape) = ck.f32(src)?;
-            let (rows, cols) = dims2(src, &shape)?;
-            let (mut b, l) = quant::quantize_matrix_nested(&v, rows, cols);
+            let (mut b, l) = quant::quantize_matrix_nested(v, rows, cols);
             b.extend_from_slice(&l);
             dw.put(dst, &b, rows, cols, DType::Q4)
         }
         DType::GgQ8_0 | DType::GgQ4K | DType::GgQ6K => {
-            let (v, shape) = ck.f32(src)?;
-            let (rows, cols) = dims2(src, &shape)?;
             let gt = dtype.ggml().expect("Gg* dtypes map to a ggml type");
-            if cols % gt.block() != 0 {
+            if !cols.is_multiple_of(gt.block()) {
                 bail!(
-                    "tensor {src}: {cols} columns is not a multiple of {} (the ggml {gt:?} block size)",
+                    "tensor {dst}: {cols} columns is not a multiple of {} (the ggml {gt:?} block size)",
                     gt.block()
                 );
             }
-            let q = crate::ggml::quantize(gt, &v, rows, cols);
+            let q = crate::ggml::quantize(gt, v, rows, cols);
             dw.put(dst, &q, rows, cols, dtype)
         }
-        DType::F32 => {
-            let (v, shape) = ck.f32(src)?;
-            let cols = if shape.len() > 1 { shape[1] } else { shape[0] };
-            let rows = if shape.len() > 1 { shape[0] } else { 1 };
-            dw.put(dst, &f32_bytes(&v), rows, cols, DType::F32)
+        DType::F32 => dw.put(dst, &f32_bytes(v), rows, cols, DType::F32),
+    }
+}
+
+/// Qwen3.5/3.6-MoE's dense tensors. The norms other than linear attention's store `1 + w`, as
+/// the model applies them; linear attention's value heads are reordered from grouped by key
+/// head to tiled (head `j` uses key head `j % k_heads`), as ggml's delta-net op broadcasts, and
+/// `A_log` becomes `-exp(A_log)` (llama.cpp's converter does the same).
+fn pack_dense_qwen3_5(
+    dw: &mut DenseWriter,
+    ck: &Checkpoint,
+    cfg: &ModelConfig,
+    dt: DType,
+) -> Result<()> {
+    let pf = cfg.prefix();
+    let lin = cfg.linear.context("linear attention sizes")?;
+    let (kh, vh, hd) = (lin.k_heads, lin.v_heads, lin.head_dim);
+    // new index of grouped value head g: (g % per_k) * kh + g / per_k
+    let per_k = vh / kh;
+    let tiled = |g: usize| (g % per_k) * kh + g / per_k;
+    // rows [first, first + vh * unit) of an [n, cols] matrix, value head by value head
+    let reorder_rows = |v: &mut [f32], cols: usize, first: usize, unit: usize| {
+        let old = v[first * cols..(first + vh * unit) * cols].to_vec();
+        for g in 0..vh {
+            let (src, dst) = (g * unit * cols, tiled(g) * unit * cols);
+            v[first * cols + dst..first * cols + dst + unit * cols]
+                .copy_from_slice(&old[src..src + unit * cols]);
+        }
+    };
+    let plus_one = |dw: &mut DenseWriter, src: &str, dst: &str| -> Result<()> {
+        let (mut v, _) = ck.f32(src)?;
+        v.iter_mut().for_each(|x| *x += 1.0);
+        let n = v.len();
+        put_values(dw, &v, 1, n, dst, DType::F32)
+    };
+    put_matrix(
+        dw,
+        ck,
+        &format!("{pf}embed_tokens.weight"),
+        "embed",
+        dt.edge(),
+    )?;
+    for l in 0..cfg.layers {
+        let p = format!("{pf}layers.{l}");
+        plus_one(
+            dw,
+            &format!("{p}.input_layernorm.weight"),
+            &format!("l{l}.attn_norm"),
+        )?;
+        plus_one(
+            dw,
+            &format!("{p}.post_attention_layernorm.weight"),
+            &format!("l{l}.ffn_norm"),
+        )?;
+        put_matrix(
+            dw,
+            ck,
+            &cfg.router_name(l),
+            &format!("l{l}.router"),
+            DType::F32,
+        )?;
+        if cfg.is_linear(l) {
+            let a = format!("{p}.linear_attn");
+            let h = cfg.hidden;
+            let qk = 2 * kh * hd;
+            let (mut v, _) = ck.f32(&format!("{a}.in_proj_qkv.weight"))?;
+            reorder_rows(&mut v, h, qk, hd);
+            put_values(dw, &v, lin.conv_dim(), h, &format!("l{l}.lin_qkv"), dt)?;
+            let (mut v, _) = ck.f32(&format!("{a}.in_proj_z.weight"))?;
+            reorder_rows(&mut v, h, 0, hd);
+            put_values(dw, &v, lin.v_dim(), h, &format!("l{l}.lin_z"), dt)?;
+            for (src, dst) in [("in_proj_b", "lin_b"), ("in_proj_a", "lin_a")] {
+                let (mut v, _) = ck.f32(&format!("{a}.{src}.weight"))?;
+                reorder_rows(&mut v, h, 0, 1);
+                put_values(dw, &v, vh, h, &format!("l{l}.{dst}"), dt)?;
+            }
+            let (mut v, shape) = ck.f32(&format!("{a}.conv1d.weight"))?;
+            ensure!(
+                shape.iter().product::<usize>() == lin.conv_dim() * lin.conv,
+                "{a}.conv1d: shape {shape:?}"
+            );
+            reorder_rows(&mut v, lin.conv, qk, hd);
+            put_values(
+                dw,
+                &v,
+                lin.conv_dim(),
+                lin.conv,
+                &format!("l{l}.lin_conv"),
+                DType::F32,
+            )?;
+            let (mut v, _) = ck.f32(&format!("{a}.dt_bias"))?;
+            reorder_rows(&mut v, 1, 0, 1);
+            put_values(dw, &v, 1, vh, &format!("l{l}.lin_dt"), DType::F32)?;
+            let (mut v, _) = ck.f32(&format!("{a}.A_log"))?;
+            reorder_rows(&mut v, 1, 0, 1);
+            v.iter_mut().for_each(|x| *x = -x.exp());
+            put_values(dw, &v, 1, vh, &format!("l{l}.lin_ssm_a"), DType::F32)?;
+            put_matrix(
+                dw,
+                ck,
+                &format!("{a}.norm.weight"),
+                &format!("l{l}.lin_norm"),
+                DType::F32,
+            )?;
+            // the output projection's columns are the value heads
+            let (v, _) = ck.f32(&format!("{a}.out_proj.weight"))?;
+            let vd = lin.v_dim();
+            let mut t = vec![0f32; v.len()];
+            for r in 0..h {
+                for g in 0..vh {
+                    let (src, dst) = (r * vd + g * hd, r * vd + tiled(g) * hd);
+                    t[dst..dst + hd].copy_from_slice(&v[src..src + hd]);
+                }
+            }
+            put_values(dw, &t, h, vd, &format!("l{l}.lin_out"), dt)?;
+        } else {
+            let a = format!("{p}.self_attn");
+            for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                put_matrix(dw, ck, &format!("{a}.{n}.weight"), &format!("l{l}.{n}"), dt)?;
+            }
+            plus_one(dw, &format!("{a}.q_norm.weight"), &format!("l{l}.q_norm"))?;
+            plus_one(dw, &format!("{a}.k_norm.weight"), &format!("l{l}.k_norm"))?;
+        }
+        if cfg.shared_inter > 0 {
+            let m = format!("{p}.mlp.shared_expert");
+            for (src, dst) in [
+                ("gate_proj", "sh_gate"),
+                ("up_proj", "sh_up"),
+                ("down_proj", "sh_down"),
+            ] {
+                put_matrix(
+                    dw,
+                    ck,
+                    &format!("{m}.{src}.weight"),
+                    &format!("l{l}.{dst}"),
+                    dt,
+                )?;
+            }
+            put_matrix(
+                dw,
+                ck,
+                &format!("{p}.mlp.shared_expert_gate.weight"),
+                &format!("l{l}.sh_weight"),
+                DType::F32,
+            )?;
         }
     }
+    plus_one(dw, &format!("{pf}norm.weight"), "norm")?;
+    if !cfg.tie_embeddings && ck.has("lm_head.weight") {
+        put_matrix(dw, ck, "lm_head.weight", "lm_head", dt.edge())?;
+    }
+    Ok(())
 }
 
 /// Pack the Hugging Face checkpoint in `src` into `out` with default options (RTN experts).
@@ -532,71 +722,75 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
         pos: 0,
         recs: BTreeMap::new(),
     };
-    put_matrix(
-        &mut dw,
-        &ck,
-        "model.embed_tokens.weight",
-        "embed",
-        dense_dtype.edge(),
-    )?;
-    for l in 0..cfg.layers {
-        let p = format!("model.layers.{l}.self_attn");
-        for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-            put_matrix(
-                &mut dw,
-                &ck,
-                &format!("{p}.{n}.weight"),
-                &format!("l{l}.{n}"),
-                dense_dtype,
-            )?;
-        }
-        if cfg.qk_norm != crate::config::QkNorm::None {
-            put_matrix(
-                &mut dw,
-                &ck,
-                &format!("{p}.q_norm.weight"),
-                &format!("l{l}.q_norm"),
-                DType::F32,
-            )?;
-            put_matrix(
-                &mut dw,
-                &ck,
-                &format!("{p}.k_norm.weight"),
-                &format!("l{l}.k_norm"),
-                DType::F32,
-            )?;
-        }
+    if cfg.family == "qwen3_5_moe" {
+        pack_dense_qwen3_5(&mut dw, &ck, &cfg, dense_dtype)?;
+    } else {
         put_matrix(
             &mut dw,
             &ck,
-            &format!("model.layers.{l}.input_layernorm.weight"),
-            &format!("l{l}.attn_norm"),
-            DType::F32,
-        )?;
-        put_matrix(
-            &mut dw,
-            &ck,
-            &format!("model.layers.{l}.post_attention_layernorm.weight"),
-            &format!("l{l}.ffn_norm"),
-            DType::F32,
-        )?;
-        put_matrix(
-            &mut dw,
-            &ck,
-            &cfg.router_name(l),
-            &format!("l{l}.router"),
-            DType::F32,
-        )?;
-    }
-    put_matrix(&mut dw, &ck, "model.norm.weight", "norm", DType::F32)?;
-    if !cfg.tie_embeddings && ck.has("lm_head.weight") {
-        put_matrix(
-            &mut dw,
-            &ck,
-            "lm_head.weight",
-            "lm_head",
+            "model.embed_tokens.weight",
+            "embed",
             dense_dtype.edge(),
         )?;
+        for l in 0..cfg.layers {
+            let p = format!("model.layers.{l}.self_attn");
+            for n in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                put_matrix(
+                    &mut dw,
+                    &ck,
+                    &format!("{p}.{n}.weight"),
+                    &format!("l{l}.{n}"),
+                    dense_dtype,
+                )?;
+            }
+            if cfg.qk_norm != crate::config::QkNorm::None {
+                put_matrix(
+                    &mut dw,
+                    &ck,
+                    &format!("{p}.q_norm.weight"),
+                    &format!("l{l}.q_norm"),
+                    DType::F32,
+                )?;
+                put_matrix(
+                    &mut dw,
+                    &ck,
+                    &format!("{p}.k_norm.weight"),
+                    &format!("l{l}.k_norm"),
+                    DType::F32,
+                )?;
+            }
+            put_matrix(
+                &mut dw,
+                &ck,
+                &format!("model.layers.{l}.input_layernorm.weight"),
+                &format!("l{l}.attn_norm"),
+                DType::F32,
+            )?;
+            put_matrix(
+                &mut dw,
+                &ck,
+                &format!("model.layers.{l}.post_attention_layernorm.weight"),
+                &format!("l{l}.ffn_norm"),
+                DType::F32,
+            )?;
+            put_matrix(
+                &mut dw,
+                &ck,
+                &cfg.router_name(l),
+                &format!("l{l}.router"),
+                DType::F32,
+            )?;
+        }
+        put_matrix(&mut dw, &ck, "model.norm.weight", "norm", DType::F32)?;
+        if !cfg.tie_embeddings && ck.has("lm_head.weight") {
+            put_matrix(
+                &mut dw,
+                &ck,
+                "lm_head.weight",
+                "lm_head",
+                dense_dtype.edge(),
+            )?;
+        }
     }
     dw.w.flush()?;
     let dense_bytes = dw.pos;
@@ -635,7 +829,30 @@ pub fn pack_with(src: &Path, out: &Path, opts: &PackOpts) -> Result<()> {
                 let mut base = Vec::with_capacity(base_rec);
                 let mut low = Vec::with_capacity(low_rec);
                 let mut ws = Vec::with_capacity(3);
-                for (k, n) in names.iter().enumerate() {
+                let fused = format!("{}layers.{l}.mlp.experts.", cfg.prefix());
+                if ck.has(&format!("{fused}gate_up_proj")) {
+                    // all experts in two tensors: [experts, 2 inter, hidden] and [experts, hidden, inter]
+                    let n = format!("{fused}gate_up_proj");
+                    let (mut gu, shape) = ck.f32_slice(&n, e)?;
+                    ensure!(
+                        shape == [2 * i, h],
+                        "{n}: expert shape {shape:?}, expected {:?}",
+                        [2 * i, h]
+                    );
+                    let up = gu.split_off(i * h);
+                    ws.push((gu, i, h));
+                    ws.push((up, i, h));
+                    let n = format!("{fused}down_proj");
+                    let (down, shape) = ck.f32_slice(&n, e)?;
+                    ensure!(
+                        shape == [h, i],
+                        "{n}: expert shape {shape:?}, expected {:?}",
+                        [h, i]
+                    );
+                    ws.push((down, h, i));
+                }
+                let stacked = !ws.is_empty();
+                for (k, n) in names.iter().enumerate().filter(|_| !stacked) {
                     let (w, shape) = ck.f32(n)?;
                     let (rows, cols) = dims2(n, &shape)?;
                     let want = if k < 2 { (i, h) } else { (h, i) };

@@ -386,3 +386,103 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
     }
     assert!(failed.is_empty(), "GPU + SSD vs CPU: {failed:#?}");
 }
+
+/// Qwen3.5/3.6-MoE (linear attention in 3 of 4 layers, gated attention, a shared expert) on the
+/// GPU against Hugging Face transformers' logits for the same tiny checkpoint
+/// (`tools/qwen3_5_reference.py`), all experts on the GPU and in split mode with the base on the
+/// SSD; prefill, then decode one token at a time. Regenerate the reference after changing
+/// `write_qwen3_5`: `TIDAL_QWEN3_5_DUMP=DIR cargo test ...`, then the script on DIR.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_runs_qwen3_5_as_transformers_does() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    }
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("data/qwen3_5_tiny.json")).unwrap();
+    let toks: Vec<u32> = reference["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_u64().unwrap() as u32)
+        .collect();
+    let want: Vec<f32> = reference["logits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| {
+            r.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let root = temp_dir("qwen3_5");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    common::write_qwen3_5(&src, 11);
+    if let Some(d) = std::env::var_os("TIDAL_QWEN3_5_DUMP") {
+        common::write_qwen3_5(std::path::Path::new(&d), 11);
+    }
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let opts = RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let prompt = 12;
+    let mut failed = Vec::new();
+    for (name, ssd, slots) in [
+        ("every expert on the GPU", false, 0),
+        ("split, base on the SSD", true, 2),
+    ] {
+        let mut m = if ssd {
+            Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap()
+        } else {
+            Model::load(&out, 64 << 20, 1, false).unwrap()
+        };
+        let info = m.enable_gpu_graph(64, 1, slots, false).unwrap();
+        eprintln!("{name}: {info}");
+        let mut s = m.new_session(KvMode::F32);
+        let mut got = m.forward(&mut s, &toks[..prompt], &opts, true);
+        for &t in &toks[prompt..] {
+            got.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        let v = 256;
+        let n = toks.len();
+        let d = max_rel_diff(&want, &got);
+        let same = (0..n)
+            .filter(|&i| argmax(&want[i * v..(i + 1) * v]) == argmax(&got[i * v..(i + 1) * v]))
+            .count();
+        eprintln!("{name}: differ by {d}, top-1 agreed on {same}/{n}");
+        // tokens taken back (a guess that missed): linear attention's state cannot go back, so
+        // the session is read again from its start, and gives the same logits (up to the
+        // rounding of reading history as one batch, and of experts that moved to the GPU)
+        let back = prompt + 4;
+        s.rollback(back);
+        let mut again = Vec::new();
+        for &t in &toks[back..] {
+            again.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        let d2 = max_rel_diff(&got[back * v..], &again);
+        eprintln!("{name}: after taking back tokens, differ by {d2}");
+        if d2 >= 0.05 {
+            failed.push(format!("{name}: after taking back tokens, differ by {d2}"));
+        }
+        // 4-bit experts against transformers' f32: the same check on the tiny Qwen3-MoE, a
+        // model Tidal already ran right, gave 0.32 and 25 of 28 on Dec 25
+        if d >= 0.45 || same + n / 8 < n {
+            failed.push(format!("{name}: differ by {d}, top-1 agreed on {same}/{n}"));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "Qwen3.5 GPU vs transformers: {failed:#?}"
+    );
+}

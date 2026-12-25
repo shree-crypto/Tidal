@@ -33,6 +33,14 @@ struct TtCfg {
     renorm: i32,
     flash_attn: i32,
     slots: i64,
+    full_every: i64,
+    rot_dim: i64,
+    attn_gate: i32,
+    shared_inter: i64,
+    lin_kh: i64,
+    lin_vh: i64,
+    lin_hd: i64,
+    lin_conv: i64,
 }
 
 extern "C" {
@@ -110,6 +118,19 @@ pub mod kind {
     pub const GATE: i32 = 9;
     pub const UP: i32 = 10;
     pub const DOWN: i32 = 11;
+    pub const LIN_QKV: i32 = 12;
+    pub const LIN_Z: i32 = 13;
+    pub const LIN_B: i32 = 14;
+    pub const LIN_A: i32 = 15;
+    pub const LIN_CONV: i32 = 16;
+    pub const LIN_DT: i32 = 17;
+    pub const LIN_SSMA: i32 = 18;
+    pub const LIN_NORM: i32 = 19;
+    pub const LIN_OUT: i32 = 20;
+    pub const SH_GATE: i32 = 21;
+    pub const SH_UP: i32 = 22;
+    pub const SH_DOWN: i32 = 23;
+    pub const SH_W: i32 = 24;
     /// globals, at layer index `layers`
     pub const OUT_NORM: i32 = 0;
     pub const LM_HEAD: i32 = 1;
@@ -138,6 +159,20 @@ pub struct GraphShape {
     pub eps: f32,
     pub qk_norm: QkNorm,
     pub routing: Routing,
+    /// see [`crate::config::ModelConfig`]: attention every `full_every`-th layer, linear
+    /// attention in the others (0: attention everywhere)
+    pub full_every: usize,
+    pub linear: Option<crate::config::LinearAttn>,
+    pub rot_dim: usize,
+    pub attn_gate: bool,
+    pub shared_inter: usize,
+}
+
+impl GraphShape {
+    /// Whether layer `l` has linear attention.
+    pub fn is_linear(&self, l: usize) -> bool {
+        self.linear.is_some() && self.full_every > 0 && !(l + 1).is_multiple_of(self.full_every)
+    }
 }
 
 struct Slot {
@@ -289,6 +324,18 @@ impl GraphGpu {
             // TIDAL_GPU_FLASH_ATTN=0 runs attention as separate ops, as llama.cpp does without -fa
             flash_attn: (std::env::var("TIDAL_GPU_FLASH_ATTN").as_deref() != Ok("0")) as i32,
             slots: slots as i64,
+            full_every: if s.linear.is_some() {
+                s.full_every as i64
+            } else {
+                0
+            },
+            rot_dim: s.rot_dim as i64,
+            attn_gate: s.attn_gate as i32,
+            shared_inter: s.shared_inter as i64,
+            lin_kh: s.linear.map_or(0, |x| x.k_heads as i64),
+            lin_vh: s.linear.map_or(0, |x| x.v_heads as i64),
+            lin_hd: s.linear.map_or(0, |x| x.head_dim as i64),
+            lin_conv: s.linear.map_or(0, |x| x.conv as i64),
         };
         let mut err = vec![0u8; 512];
         let ctx = unsafe { tt_open(&cfg, err.as_mut_ptr() as *mut c_char, err.len()) };
@@ -364,13 +411,35 @@ impl GraphGpu {
         };
         for l in 0..s.layers {
             need(format!("l{l}.attn_norm"), l, kind::ATTN_NORM, &mut ws)?;
-            need(format!("l{l}.q_proj"), l, kind::WQ, &mut ws)?;
-            need(format!("l{l}.k_proj"), l, kind::WK, &mut ws)?;
-            need(format!("l{l}.v_proj"), l, kind::WV, &mut ws)?;
-            need(format!("l{l}.o_proj"), l, kind::WO, &mut ws)?;
-            if s.qk_norm != QkNorm::None {
-                need(format!("l{l}.q_norm"), l, kind::QNORM, &mut ws)?;
-                need(format!("l{l}.k_norm"), l, kind::KNORM, &mut ws)?;
+            if s.is_linear(l) {
+                for (n, k) in [
+                    ("lin_qkv", kind::LIN_QKV),
+                    ("lin_z", kind::LIN_Z),
+                    ("lin_b", kind::LIN_B),
+                    ("lin_a", kind::LIN_A),
+                    ("lin_conv", kind::LIN_CONV),
+                    ("lin_dt", kind::LIN_DT),
+                    ("lin_ssm_a", kind::LIN_SSMA),
+                    ("lin_norm", kind::LIN_NORM),
+                    ("lin_out", kind::LIN_OUT),
+                ] {
+                    need(format!("l{l}.{n}"), l, k, &mut ws)?;
+                }
+            } else {
+                need(format!("l{l}.q_proj"), l, kind::WQ, &mut ws)?;
+                need(format!("l{l}.k_proj"), l, kind::WK, &mut ws)?;
+                need(format!("l{l}.v_proj"), l, kind::WV, &mut ws)?;
+                need(format!("l{l}.o_proj"), l, kind::WO, &mut ws)?;
+                if s.qk_norm != QkNorm::None {
+                    need(format!("l{l}.q_norm"), l, kind::QNORM, &mut ws)?;
+                    need(format!("l{l}.k_norm"), l, kind::KNORM, &mut ws)?;
+                }
+            }
+            if s.shared_inter > 0 {
+                need(format!("l{l}.sh_gate"), l, kind::SH_GATE, &mut ws)?;
+                need(format!("l{l}.sh_up"), l, kind::SH_UP, &mut ws)?;
+                need(format!("l{l}.sh_down"), l, kind::SH_DOWN, &mut ws)?;
+                need(format!("l{l}.sh_weight"), l, kind::SH_W, &mut ws)?;
             }
             need(format!("l{l}.ffn_norm"), l, kind::FFN_NORM, &mut ws)?;
             need(format!("l{l}.router"), l, kind::ROUTER, &mut ws)?;
@@ -403,7 +472,15 @@ impl GraphGpu {
         let expert_b: usize = self.expert_bytes.iter().sum();
         let banks_b = s.layers * nslots * expert_b;
         let sessions = self.inner.lock().slots.len();
-        let kv_b = 2 * s.layers * s.kv_heads * s.head_dim * 2 * self.ctx_len * sessions;
+        let attn_layers = (0..s.layers).filter(|&l| !s.is_linear(l)).count();
+        let state_b = s.linear.map_or(0, |x| {
+            (s.layers - attn_layers)
+                * ((x.conv - 1) * x.conv_dim() + x.head_dim * x.v_dim())
+                * 4
+                * sessions
+        });
+        let kv_b =
+            2 * attn_layers * s.kv_heads * s.head_dim * 2 * self.ctx_len * sessions + state_b;
         let free = unsafe { tt_free_mem(c) };
         // activations for a prompt pass, the backend's own buffers, and room to spare
         let room = (512usize << 20).max(free / 25);

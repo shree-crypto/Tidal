@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Model configuration, read from a Hugging Face `config.json`.
-//! Supported families: OLMoE (`olmoe`), Qwen3-MoE (`qwen3_moe`), Mixtral (`mixtral`).
+//! Supported families: OLMoE (`olmoe`), Qwen3-MoE (`qwen3_moe`), Mixtral (`mixtral`), and on the
+//! GPU Qwen3.5/3.6-MoE (`qwen3_5_moe`).
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,30 @@ pub enum Routing {
     },
     /// take top-k logits, softmax over the chosen ones (Mixtral).
     TopKSoftmax,
+}
+
+/// Linear attention (a gated delta net, as in Qwen3.5/3.6): its sizes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinearAttn {
+    /// query and key heads
+    pub k_heads: usize,
+    /// value heads (a multiple of `k_heads`)
+    pub v_heads: usize,
+    /// size of each query/key head, and of each value head (equal)
+    pub head_dim: usize,
+    /// width of the short convolution over the projected q, k and v
+    pub conv: usize,
+}
+
+impl LinearAttn {
+    /// Channels of the convolution: q, k and v side by side.
+    pub fn conv_dim(&self) -> usize {
+        (2 * self.k_heads + self.v_heads) * self.head_dim
+    }
+    /// Width of the value (and output gate) projection.
+    pub fn v_dim(&self) -> usize {
+        self.v_heads * self.head_dim
+    }
 }
 
 /// The parts of a model's architecture Tidal needs.
@@ -66,6 +91,22 @@ pub struct ModelConfig {
     pub eos: Vec<u32>,
     /// `max_position_embeddings`
     pub max_ctx: usize,
+    /// Every `full_every`-th layer (counting from 1) has attention; the others linear attention
+    /// (`linear`). 0: attention in every layer.
+    #[serde(default)]
+    pub full_every: usize,
+    /// Linear attention's sizes, for models that have it.
+    #[serde(default)]
+    pub linear: Option<LinearAttn>,
+    /// Leading dimensions of each head that RoPE rotates; 0: all of them.
+    #[serde(default)]
+    pub rot_dim: usize,
+    /// Attention's output is gated per head by a sigmoid of a second half of the q projection.
+    #[serde(default)]
+    pub attn_gate: bool,
+    /// Intermediate size of an expert every token uses, beside the routed ones (0: none).
+    #[serde(default)]
+    pub shared_inter: usize,
 }
 
 fn experts_of(v: &Value) -> Result<usize> {
@@ -87,6 +128,21 @@ impl ModelConfig {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
+        if family == "qwen3_5_moe" {
+            // the text model's settings sit under text_config; the rest is the vision tower
+            let mut t = v
+                .get("text_config")
+                .context("config.json: missing text_config")?
+                .clone();
+            let o = t.as_object_mut().context("config.json: text_config")?;
+            o.insert("model_type".into(), "qwen3_5_moe_text".into());
+            if let Some(tie) = v.get("tie_word_embeddings") {
+                o.entry("tie_word_embeddings").or_insert(tie.clone());
+            }
+            let mut c = Self::from_hf(&t)?;
+            c.family = family;
+            return Ok(c);
+        }
         let hidden = get_usize(v, "hidden_size")?;
         let heads = get_usize(v, "num_attention_heads")?;
         let kv_heads = v
@@ -161,6 +217,16 @@ impl ModelConfig {
                     .and_then(|x| x.as_f64())
                     .unwrap_or(1e-6) as f32,
             ),
+            "qwen3_5_moe_text" => (
+                experts_of(v)?,
+                get_usize(v, "num_experts_per_tok")?,
+                get_usize(v, "moe_intermediate_size")?,
+                QkNorm::PerHead,
+                Routing::SoftmaxTopK { renorm: true },
+                v.get("rms_norm_eps")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(1e-6) as f32,
+            ),
             "mixtral" => (
                 experts_of(v)?,
                 get_usize(v, "num_experts_per_tok")?,
@@ -190,6 +256,68 @@ impl ModelConfig {
                 bail!("qwen3_moe with dense layers (decoder_sparse_step != 1 or mlp_only_layers) is not supported");
             }
         }
+        let hybrid = family == "qwen3_5_moe_text";
+        let (full_every, linear, rot_dim, attn_gate, shared_inter) = if hybrid {
+            let full_every = match v.get("layer_types").and_then(|x| x.as_array()) {
+                Some(t) => {
+                    let full: Vec<bool> = t
+                        .iter()
+                        .map(|x| x.as_str() == Some("full_attention"))
+                        .collect();
+                    // the layouts Qwen3.5/3.6 ship: attention every n-th layer
+                    let n = full.iter().position(|&f| f).map_or(0, |i| i + 1);
+                    if n == 0
+                        || full
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &f)| f != (i + 1).is_multiple_of(n))
+                    {
+                        bail!("layer_types other than attention in every n-th layer are not supported");
+                    }
+                    n
+                }
+                None => v
+                    .get("full_attention_interval")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(4) as usize,
+            };
+            let lin = LinearAttn {
+                k_heads: get_usize(v, "linear_num_key_heads")?,
+                v_heads: get_usize(v, "linear_num_value_heads")?,
+                head_dim: get_usize(v, "linear_key_head_dim")?,
+                conv: get_usize(v, "linear_conv_kernel_dim")?,
+            };
+            if get_usize(v, "linear_value_head_dim")? != lin.head_dim
+                || !lin.v_heads.is_multiple_of(lin.k_heads)
+            {
+                bail!("linear attention needs equal key and value head sizes, and value heads a multiple of key heads");
+            }
+            let partial = v
+                .get("partial_rotary_factor")
+                .or_else(|| {
+                    v.get("rope_parameters")
+                        .and_then(|r| r.get("partial_rotary_factor"))
+                })
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.25);
+            let gate = v
+                .get("attn_output_gate")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            let shared = v
+                .get("shared_expert_intermediate_size")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize;
+            (
+                full_every,
+                Some(lin),
+                (head_dim as f64 * partial) as usize,
+                gate,
+                shared,
+            )
+        } else {
+            (0, None, 0, false, 0)
+        };
         Ok(Self {
             family,
             vocab: get_usize(v, "vocab_size")?,
@@ -208,7 +336,26 @@ impl ModelConfig {
             tie_embeddings: tie,
             eos,
             max_ctx,
+            full_every,
+            linear,
+            rot_dim,
+            attn_gate,
+            shared_inter,
         })
+    }
+
+    /// Whether layer `l` has linear attention (else attention).
+    pub fn is_linear(&self, l: usize) -> bool {
+        self.linear.is_some() && self.full_every > 0 && !(l + 1).is_multiple_of(self.full_every)
+    }
+
+    /// The model has layers or parts only the GPU's forward pass runs (linear attention, gated
+    /// attention, partial RoPE, a shared expert).
+    pub fn gpu_only(&self) -> bool {
+        self.linear.is_some()
+            || self.attn_gate
+            || self.shared_inter > 0
+            || (self.rot_dim != 0 && self.rot_dim != self.head_dim)
     }
 
     /// Width of the projected queries (heads x head_dim).
@@ -243,7 +390,16 @@ impl ModelConfig {
         if self.family == "mixtral" {
             format!("model.layers.{l}.block_sparse_moe.gate.weight")
         } else {
-            format!("model.layers.{l}.mlp.gate.weight")
+            format!("{}layers.{l}.mlp.gate.weight", self.prefix())
+        }
+    }
+
+    /// Where the text model's tensors are in the HF checkpoint.
+    pub fn prefix(&self) -> &'static str {
+        if self.family == "qwen3_5_moe" {
+            "model.language_model."
+        } else {
+            "model."
         }
     }
 }
@@ -361,5 +517,42 @@ mod tests {
         let back: ModelConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.routing, c.routing);
         assert_eq!(back.eos, c.eos);
+    }
+
+    #[test]
+    fn reads_qwen3_6_moe() {
+        // the text part of Qwen3.6-35B-A3B's config.json
+        let v = json!({
+            "model_type": "qwen3_5_moe", "tie_word_embeddings": false,
+            "text_config": {
+                "model_type": "qwen3_5_moe_text", "vocab_size": 248320, "hidden_size": 2048,
+                "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
+                "head_dim": 256, "attn_output_gate": true, "full_attention_interval": 4,
+                "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128, "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512, "num_experts": 256,
+                "num_experts_per_tok": 8, "rms_norm_eps": 1e-6, "eos_token_id": 248044,
+                "max_position_embeddings": 262144,
+                "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"}
+            }
+        });
+        let c = ModelConfig::from_hf(&v).unwrap();
+        assert_eq!(c.family, "qwen3_5_moe");
+        assert_eq!(
+            (c.hidden, c.layers, c.experts, c.top_k, c.inter),
+            (2048, 40, 256, 8, 512)
+        );
+        assert_eq!((c.rot_dim, c.shared_inter, c.full_every), (64, 512, 4));
+        assert!(c.attn_gate && c.gpu_only());
+        assert_eq!(c.rope_theta, 1e7);
+        let lin = c.linear.unwrap();
+        assert_eq!((lin.conv_dim(), lin.v_dim()), (8192, 4096));
+        assert!(c.is_linear(0) && c.is_linear(2) && !c.is_linear(3) && !c.is_linear(39));
+        assert_eq!(
+            c.router_name(5),
+            "model.language_model.layers.5.mlp.gate.weight"
+        );
     }
 }

@@ -436,6 +436,11 @@ mod tests {
             tie_embeddings: false,
             eos: Vec::new(),
             max_ctx: 64,
+            full_every: 0,
+            linear: None,
+            rot_dim: 0,
+            attn_gate: false,
+            shared_inter: 0,
         }
     }
 

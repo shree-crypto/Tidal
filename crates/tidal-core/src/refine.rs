@@ -141,6 +141,7 @@ impl<'a> Pass<'a> {
         }
     }
 
+    #[cfg(feature = "ggml-gpu")]
     /// A pass that reads nothing from the SSD, for history the GPU redoes; dropped without
     /// [`Pass::finish`], it counts nothing.
     pub fn quiet(m: &'a Model, opts: &'a RunOpts, ns: usize) -> Self {
@@ -150,6 +151,7 @@ impl<'a> Pass<'a> {
         p
     }
 
+    #[cfg(feature = "ggml-gpu")]
     /// Run `f` with the pass's rows taken to be `n` rows of session `s` (the GPU's split mode
     /// runs one session's rows at a time).
     pub fn for_session<R>(&mut self, s: usize, n: usize, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -161,6 +163,7 @@ impl<'a> Pass<'a> {
         r
     }
 
+    #[cfg(feature = "ggml-gpu")]
     /// Set which experts the GPU holds (see `gpu_held`); empty: none.
     pub fn gpu_holds(&mut self, held: &[bool]) {
         self.gpu_held.clear();

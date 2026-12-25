@@ -354,8 +354,8 @@ fn load_model(a: &Args) -> Result<Model> {
                 }
                 // asked for a split with the CPU: running on the CPU alone instead is not what
                 // was asked for (and a benchmark would measure the wrong thing), so stop
-                Err(e) if a.n("gpu-experts", 0usize)? > 0 => {
-                    bail!("--gpu-graph with --gpu-experts could not start: {e:#}")
+                Err(e) if a.n("gpu-experts", 0usize)? > 0 || m.cfg.gpu_only() => {
+                    bail!("--gpu-graph could not start: {e:#}")
                 }
                 Err(e) => eprintln!("warning: --gpu-graph unavailable ({e:#}); not using it"),
             }
@@ -363,6 +363,18 @@ fn load_model(a: &Args) -> Result<Model> {
         #[cfg(not(feature = "ggml-gpu"))]
         bail!("--gpu-graph on: this build has no ggml GPU code (build with --features vulkan or cuda)");
     }
+    anyhow::ensure!(
+        !m.cfg.gpu_only() || a.on("gpu-graph", false),
+        "{} runs only on the GPU for now: add --gpu-graph on (with --gpu-experts N when its experts \
+         do not all fit)",
+        m.cfg.family
+    );
+    // a guess that is taken back would make linear attention read the whole session again
+    anyhow::ensure!(
+        m.cfg.linear.is_none() || a.n("draft", 0usize)? == 0,
+        "--draft does not work with {}'s linear attention yet",
+        m.cfg.family
+    );
     match a.s("npu", "off").as_str() {
         "off" => {}
         #[cfg(feature = "npu")]

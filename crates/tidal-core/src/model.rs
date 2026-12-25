@@ -324,10 +324,12 @@ impl SplitRows {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
+            #[cfg(target_os = "linux")]
             use std::os::unix::io::AsRawFd;
             f.read_exact_at(&mut b, off as u64)
                 .unwrap_or_else(|e| panic!("read an expert for the GPU: {e}"));
             // SAFETY: a hint about this file's cached pages; no memory is touched
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(
                     f.as_raw_fd(),
@@ -745,6 +747,14 @@ impl Model {
                 && expert_slots < self.cfg.experts
                 && self.store.bundles.is_none()
                 && std::env::var("TIDAL_GPU_SPLIT").as_deref() != Ok("0"));
+        // linear attention carries state from token to token, so a pass is never redone: the
+        // older expert cache mode, which redoes passes that miss an expert, cannot run it
+        anyhow::ensure!(
+            !self.cfg.gpu_only() || split || expert_slots == 0 || expert_slots >= self.cfg.experts,
+            "{} needs the GPU's split mode with --gpu-experts (not TIDAL_GPU_SPLIT=0 or a pack \
+             with channel bundles)",
+            self.cfg.family
+        );
         if self.store.base_on_ssd() {
             anyhow::ensure!(
                 expert_slots > 0 && expert_slots < self.cfg.experts,
@@ -785,6 +795,11 @@ impl Model {
             eps: c.rms_eps,
             qk_norm: c.qk_norm,
             routing: c.routing,
+            full_every: c.full_every,
+            linear: c.linear,
+            rot_dim: c.rot_dim,
+            attn_gate: c.attn_gate,
+            shared_inter: c.shared_inter,
         };
         let mats = expert_mats(c.hidden, c.inter);
         let gg_ty = |gt: crate::ggml::GgType| match gt {
@@ -797,10 +812,13 @@ impl Model {
                 return None;
             }
             let (d, rows, cols) = self.mat(name);
+            // vectors, and matrices with short rows (a convolution's taps), stay f32: ggml's
+            // kernels for them take f32 only, and they are small
             let vector = rows == 1 || cols == 1;
+            let small = vector || !cols.is_multiple_of(32);
             let (ty, data) = match d {
                 // norm vectors stay f32
-                Dense::F32(w) if vector => (
+                Dense::F32(w) if small => (
                     ty::F32,
                     Cow::Borrowed(unsafe {
                         // SAFETY: plain f32 data reinterpreted as bytes
@@ -1812,7 +1830,13 @@ impl Model {
             }
             let (slot, held) = g.slot(sess.gpu_id);
             let len = sess.kv.len;
-            let mut have = held.min(len);
+            // linear attention's state is only at its end: a session that went back (tokens
+            // taken back after a guess) is read again from its start
+            let mut have = if held > len && g.shape.linear.is_some() {
+                0
+            } else {
+                held.min(len)
+            };
             while have < len {
                 let m = (len - have).min(chunk);
                 let x = embed(&sess.tokens[have..have + m]);
@@ -2158,6 +2182,11 @@ impl Model {
         if let (Some(g), None) = (&self.graph, input) {
             gpu_logits = Some(self.graph_pass(g, sessions, toks, &mut pass, all_logits));
         }
+        assert!(
+            gpu_logits.is_some() || !self.cfg.gpu_only(),
+            "{} runs only on the GPU's forward pass (--gpu-graph on)",
+            self.cfg.family
+        );
         let mut hs = match input {
             Some(x) => {
                 assert_eq!(x.len(), n * hdim, "stage input must be [tokens, hidden]");
