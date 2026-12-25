@@ -484,18 +484,43 @@ fn gpu_graph_runs_qwen3_5_as_transformers_does() {
             .count();
         eprintln!("{name}: differ by {d}, top-1 agreed on {same}/{n}");
         // tokens taken back (a guess that missed): linear attention's state cannot go back, so
-        // the session is read again from its start, and gives the same logits (up to the
-        // rounding of reading history as one batch, and of experts that moved to the GPU)
+        // the session is read again from its start as one batch. `again` must equal a new
+        // session that reads the same tokens as one batch (`fresh`): that checks the replay.
+        // Against the first run's logits it differs only by how batches round: a pass over 16
+        // rows and passes of one row add in other orders (CUDA's kernels also round the
+        // activations to 8 bits per batch shape), so that gap gets a looser limit.
         let back = prompt + 4;
         s.rollback(back);
         let mut again = Vec::new();
         for &t in &toks[back..] {
             again.extend(m.forward(&mut s, &[t], &opts, false));
         }
-        let d2 = max_rel_diff(&got[back * v..], &again);
-        eprintln!("{name}: after taking back tokens, differ by {d2}");
-        if d2 >= 0.05 {
-            failed.push(format!("{name}: after taking back tokens, differ by {d2}"));
+        let mut f = m.new_session(KvMode::F32);
+        m.forward(&mut f, &toks[..back], &opts, false);
+        let mut fresh = Vec::new();
+        for &t in &toks[back..] {
+            fresh.extend(m.forward(&mut f, &[t], &opts, false));
+        }
+        let (d2, d3) = (
+            max_rel_diff(&fresh, &again),
+            max_rel_diff(&got[back * v..], &again),
+        );
+        eprintln!(
+            "{name}: after taking back tokens, differ by {d2} from a new session, by {d3} \
+             from the first run"
+        );
+        // Dec 25: 0 on Vulkan with every expert on the GPU and in split mode, 0.014 with the
+        // prompt's experts loaded into the GPU (which experts the GPU holds changed between the
+        // two runs, and a GPU expert rounds unlike the CPU's, more so on CUDA); a replay that
+        // lost state differs by far more (one token dropped from the history: 0.35)
+        let tol = if slots > 0 { 0.1 } else { 1e-3 };
+        if d2 >= tol {
+            failed.push(format!("{name}: replay differs by {d2} from a new session"));
+        }
+        // Dec 25: 0.018-0.024 on Vulkan, 0.0505 (all on the GPU) and 0.079 (split) on an
+        // NVIDIA L4
+        if d3 >= 0.15 {
+            failed.push(format!("{name}: after taking back tokens, differ by {d3}"));
         }
         // 4-bit experts against transformers' f32: the same check on the tiny Qwen3-MoE, a
         // model Tidal already ran right, gave 0.32 and 25 of 28 on Dec 25
