@@ -28,8 +28,8 @@ for i in range(120):
 print("counts from", sum(ask(x, 250) for x in asks), "written tokens")
 P
   kill $p; wait $p; cp $U counts.u32 && ls -l counts.u32; }
-row_() { # RAM ENGINE: every start gets the same counts; none starts too late to finish
-  [ ${LEFT_OK:-$(left)} -ge 4 ] || { echo "SKIP $1 GB $2: no time left" >> $R/live.txt; return 0; }
+row_() { # RAM ENGINE: every start gets the same counts; none starts after 16:10 UTC, as the machine powers off at 16:25
+  [ $(date -u +%H%M) -lt ${LAST:-1611} ] || { echo "SKIP $1 GB $2: no time left" >> $R/live.txt; return 0; }
   cp counts.u32 $U
   three_ $R/ram.jsonl 48 $1 "$([ $1 = 8 ] && echo "$T8" || echo "$T16")" $2; grep -h "^fill:" $R/ram.jsonl.$2.log | tail -n 1 >> $R/live.txt; }
 [ -s counts.u32 ] || counts_ >> $R/live.txt 2>&1 || { echo "no counts, no round" >> $R/live.txt; return 1; }
