@@ -1277,6 +1277,21 @@ impl Model {
         if let Some(next) = ahead.filter(|_| opts.decode == Precision::Tidal) {
             pass.look_ahead(next, &self.route(next, x, n));
         }
+        // exact decode waits for every refinement it uses, one SSD round trip per layer: start
+        // the next layer's likely ones now (never pushing out a heavier one), so that wait
+        // overlaps this layer's work (TIDAL_FULL_AHEAD=0: not, to compare)
+        static FULL_AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let full_ahead =
+            *FULL_AHEAD.get_or_init(|| std::env::var("TIDAL_FULL_AHEAD").as_deref() != Ok("0"));
+        if let Some(next) = ahead.filter(|_| opts.decode == Precision::Full && full_ahead) {
+            for r in self.route(next, x, n) {
+                for (e, _) in r {
+                    if pass.here_next(e) && self.store.request_if_heavier(next, e) {
+                        self.stats.lookahead_issued.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
 
         let by_e = pass.by_expert(l, &routes);
         // Blocking modes fetch inside the parallel loop of `run_plan`, so experts whose planes

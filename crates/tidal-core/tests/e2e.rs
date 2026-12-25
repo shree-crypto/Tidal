@@ -1025,6 +1025,43 @@ fn reading_ahead_in_prefill_changes_no_result() {
 }
 
 #[test]
+fn full_mode_reads_the_next_layers_refinements_ahead_with_no_change() {
+    let root = temp_dir("full-ahead");
+    let t = Tiny {
+        layers: 4,
+        experts: 8,
+        ..Tiny::new(Family::Olmoe)
+    };
+    let pack = packed(&root, &t, DType::Q8);
+    let run = |slots: usize, lookahead: bool| {
+        let rec = Model::load(&pack, 0, 1, true).unwrap().store.low_rec;
+        let m = Model::load(&pack, slots * rec, 2, true).unwrap();
+        let opts = RunOpts {
+            lookahead,
+            ..full()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks()[..4], &opts, true);
+        m.stats.reset();
+        for &t in &toks()[4..] {
+            l.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        (l, m.stats.lookahead_issued.load(Relaxed))
+    };
+    // room for everything, for part of a layer, and for nothing
+    for slots in [32, 3, 0] {
+        let (on, issued) = run(slots, true);
+        let (off, none) = run(slots, false);
+        assert_eq!(on, off, "{slots} slots");
+        assert_eq!(none, 0);
+        if slots == 32 {
+            assert!(issued > 0, "exact decode read nothing ahead");
+        }
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn fewer_experts_apply_to_decode_only() {
     let root = temp_dir("max-experts");
     let m = Model::load(
