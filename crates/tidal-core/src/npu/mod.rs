@@ -354,16 +354,7 @@ mod tests {
 
     #[test]
     fn split_balances_measured_speeds() {
-        let shape = Shape {
-            layers: 1,
-            experts: 64,
-            hidden: 512,
-            inter: 512,
-            base_rec: 0,
-            low_payload: 0,
-            eoff_base: [0; 3],
-            eoff_low: [0; 3],
-        };
+        let shape = Shape::new(1, 64, 512, 512);
         let x = Experts::new(Arc::new(soft::Soft), shape, 1 << 30).unwrap();
         assert!(x.holds_all());
         // one token each: the NPU's 512 rows are wasted
@@ -405,16 +396,7 @@ mod tests {
             low.extend(l);
             mats.push(w);
         }
-        let shape = Shape {
-            layers: 2,
-            experts: 2,
-            hidden: h,
-            inter,
-            base_rec: base.len(),
-            low_payload: low.len(),
-            eoff_base: [0, base_bytes(inter, h), 2 * base_bytes(inter, h)],
-            eoff_low: [0, low_bytes(inter, h), 2 * low_bytes(inter, h)],
-        };
+        let shape = Shape::new(2, 2, h, inter);
         let npu = Experts::new(Arc::new(soft::Soft), shape, 1 << 30).unwrap();
         npu.load(1, 0, &base, Some(&low)).unwrap();
         assert_eq!((npu.room(0), npu.room(1)), (2, 1));

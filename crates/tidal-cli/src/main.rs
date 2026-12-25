@@ -1020,9 +1020,9 @@ fn cmd_bench(a: &Args) -> Result<()> {
                 "agent {i} needs {context} context tokens, exceeding --ctx {ctx}"
             );
             anyhow::ensure!(
-                context <= m.cfg.max_ctx,
-                "agent {i} needs {context} context tokens, exceeding model limit {}",
-                m.cfg.max_ctx
+                context <= m.max_ctx(),
+                "agent {i} needs {context} context tokens, exceeding the limit of {} (the model's, or --gpu-ctx)",
+                m.max_ctx()
             );
             Ok(ids)
         })

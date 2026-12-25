@@ -6,11 +6,13 @@
 use crate::config::{ModelConfig, QkNorm, Routing};
 use crate::dio::AlignedBuf;
 use crate::kv::{KvCache, KvMode, RUN};
-use crate::pack::{DType, PackMeta};
+use crate::pack::{expert_mats, DType, ExpertMat, PackMeta};
 use crate::panel;
 use crate::pool::{for_chunks, pool, SendPtr};
 use crate::profile::Profile;
 use crate::quant::{self, Dense, Xq};
+pub use crate::refine::{split_shares, RateState};
+use crate::refine::{ExpertUse, Pass, Planes};
 use crate::store::ExpertStore;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -289,6 +291,21 @@ impl Session {
     }
 }
 
+/// An expert to run in a layer, its uses, and its refinement planes if they are in RAM.
+type Planned = (usize, Vec<ExpertUse>, Option<Planes>);
+
+/// Where a dense tensor sits in [`Model::dense`].
+#[derive(Clone, Copy)]
+struct DenseRec {
+    off: usize,
+    bytes: usize,
+    rows: usize,
+    cols: usize,
+    dt: DType,
+    /// interleaved for the panel kernels (see [`crate::panel`])
+    panel: bool,
+}
+
 /// The GPU's split mode: the pack's row-layout files its slots are filled from (the CPU's copy
 /// of the base is interleaved), and the precision they hold.
 #[cfg(feature = "ggml-gpu")]
@@ -336,48 +353,6 @@ impl SplitRows {
     }
 }
 
-/// Per-pass bookkeeping that `moe` fills for `forward_batch`.
-struct PassCtx {
-    /// session of each token in the batch
-    sess: Vec<usize>,
-    /// budget bucket of each token (all 0 when the budget is pooled)
-    bucket: Vec<usize>,
-    /// SSD bytes still allowed per bucket
-    budget: Vec<usize>,
-    /// gate mass per expert record, per session, in this pass
-    usage: Vec<HashMap<u32, f32>>,
-    /// (candidate uses, refined candidate uses) per session in this pass
-    cand: Vec<(u64, u64)>,
-    /// rate control: the value a read must reach to be queued (0 when off)
-    price: f64,
-    /// rate control: sum and count of candidate values in this pass
-    vsum: f64,
-    vcnt: u64,
-}
-
-/// One token's use of an expert: (token index in the batch, gate weight, rank among that
-/// token's chosen experts, 0 = highest weight).
-type ExpertUse = (usize, f32, usize);
-
-/// Refinement planes an expert runs with, and how many channel bundles they cover (all of them
-/// for a complete record).
-type Planes = (Arc<AlignedBuf>, usize);
-
-/// An expert to run in a layer, its uses, and its refinement planes if they are in RAM.
-type Planned = (usize, Vec<ExpertUse>, Option<Planes>);
-
-/// Where a dense tensor sits in [`Model::dense`].
-#[derive(Clone, Copy)]
-struct DenseRec {
-    off: usize,
-    bytes: usize,
-    rows: usize,
-    cols: usize,
-    dt: DType,
-    /// interleaved for the panel kernels (see [`crate::panel`])
-    panel: bool,
-}
-
 /// A loaded pack: dense weights in RAM, experts through the [`ExpertStore`].
 pub struct Model {
     /// Model hyperparameters.
@@ -417,64 +392,12 @@ pub struct Model {
     /// the whole forward pass on the GPU (see gpu_graph.rs)
     #[cfg(feature = "ggml-gpu")]
     pub graph: Option<crate::gpu_graph::GraphGpu>,
-    /// with the experts on the SSD, the GPU's split mode (see `graph_pass`)
+    /// the GPU's split mode, which holds only some experts (see `graph_pass`)
     #[cfg(feature = "ggml-gpu")]
     split: Option<SplitRows>,
     /// busy experts of prefill passes on the NPU (see npu/mod.rs)
     #[cfg(feature = "npu")]
     pub npu: Option<crate::npu::Experts>,
-}
-
-/// Rate control state, carried from one decode pass to the next (`RunOpts::rate_reservoir`).
-///
-/// Tidal's per-token budget used to be spent first-come in layer order, and bytes a token did
-/// not spend were lost. Early layers took most of it: on OLMoE (top-2, 300 MB cache, 25 MB per
-/// token) layer 5 ran 91% of its candidates refined and layer 15 only 47%. Video encoders solve
-/// the same problem (a bit budget over frames of uneven difficulty) with a bit reservoir and a
-/// Lagrangian price (lambda-domain rate control, Li et al., IEEE TIP 2014; JPEG2000's PCRD-opt,
-/// Taubman 2000), and ad budget pacing with one dual price over many auctions (Balseiro, Lu and
-/// Mirrokni, ICML 2020). Here: a pass may spend its own budget plus the reservoir; a read is
-/// queued only if its value is at least `lambda`; afterwards `lambda` moves by a dual step
-/// against the overspend and whatever was left (capped) becomes the next reservoir.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RateState {
-    /// Price per read: the least value (gate^2 x error score) a read must have to be queued.
-    pub lambda: f64,
-    /// Unspent bytes carried into the next decode pass.
-    pub reservoir: usize,
-    /// Running mean of candidate values, the scale of `lambda`'s steps.
-    pub vscale: f64,
-}
-
-impl RateState {
-    /// Bytes a pass whose own budget is `base` may queue.
-    pub fn allowance(&self, base: usize) -> usize {
-        base + self.reservoir
-    }
-
-    /// Fold in a finished pass: it was allowed `allowed` bytes (from [`Self::allowance`]) and
-    /// left `left` unspent; `mean_value` is the mean value of its refinement candidates.
-    pub fn update(
-        &mut self,
-        base: usize,
-        allowed: usize,
-        left: usize,
-        mean_value: Option<f64>,
-        eta: f64,
-        reservoir_tokens: f64,
-    ) {
-        if let Some(m) = mean_value {
-            self.vscale = if self.vscale == 0.0 {
-                m
-            } else {
-                0.95 * self.vscale + 0.05 * m
-            };
-        }
-        let b = base.max(1) as f64;
-        let over = (allowed.saturating_sub(left) as f64 - b) / b;
-        self.lambda = (self.lambda + eta * self.vscale * over).max(0.0);
-        self.reservoir = left.min((reservoir_tokens * b) as usize);
-    }
 }
 
 /// One expert's feed-forward, `down(silu(gate x) * up x)`, for `m` token vectors `x` (`[m,
@@ -487,25 +410,17 @@ pub fn expert_ffn(
     m: usize,
 ) -> Vec<f32> {
     let (h, inter) = (cfg.hidden, cfg.inter);
-    let (bo, lo) = PackMeta::expert_offsets(cfg);
-    let (bg, lg) = (quant::base_bytes(inter, h), quant::low_bytes(inter, h));
-    let (bd, ld) = (quant::base_bytes(h, inter), quant::low_bytes(h, inter));
-    let xq = Xq::new(x, m, h);
-    let mut g = vec![0f32; m * inter];
-    let mut u = vec![0f32; m * inter];
-    let part = |k: usize, nb: usize, nl: usize| {
-        (&base[bo[k]..bo[k] + nb], low.map(|p| &p[lo[k]..lo[k] + nl]))
+    let [gate, up, down] = expert_mats(h, inter);
+    let mul = |w: &ExpertMat, x: &Xq| {
+        let mut y = vec![0f32; m * w.rows];
+        let low = low.map(|l| w.low_in(l));
+        quant::matmul_nested(w.base_in(base), low, w.rows, w.cols, x, &mut y);
+        y
     };
-    let (b0, l0) = part(0, bg, lg);
-    quant::matmul_nested(b0, l0, inter, h, &xq, &mut g);
-    let (b1, l1) = part(1, bg, lg);
-    quant::matmul_nested(b1, l1, inter, h, &xq, &mut u);
-    quant::silu_mul(&mut g, &u);
-    let aq = Xq::new(&g, m, inter);
-    let mut y = vec![0f32; m * h];
-    let (b2, l2) = part(2, bd, ld);
-    quant::matmul_nested(b2, l2, h, inter, &aq, &mut y);
-    y
+    let xq = Xq::new(x, m, h);
+    let mut g = mul(&gate, &xq);
+    quant::silu_mul(&mut g, &mul(&up, &xq));
+    mul(&down, &Xq::new(&g, m, inter))
 }
 
 /// A device that can run some dense matmuls. Returns false to fall back to the CPU.
@@ -628,8 +543,6 @@ fn rmsnorm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
-/// RMSNorm of each `dim`-long row; in parallel only for several rows, since a parallel region
-/// costs more than normalising one row.
 /// Return freed heap memory to the system: glibc keeps freed blocks under 32 MB in its arenas,
 /// so the GPU's start-up copies would otherwise stay counted against a memory limit.
 #[cfg(feature = "ggml-gpu")]
@@ -641,6 +554,8 @@ fn give_back_memory() {
     }
 }
 
+/// RMSNorm of each `dim`-long row; in parallel only for several rows, since a parallel region
+/// costs more than normalising one row.
 fn norm_rows(x: &mut [f32], dim: usize, w: &[f32], eps: f32) {
     if x.len() > dim {
         for_chunks(x, dim, |_, r| rmsnorm(r, w, eps));
@@ -745,45 +660,18 @@ impl Model {
             "the NPU runs experts of whole models only, not of a pipeline stage"
         );
         let c = &self.cfg;
-        let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
-        let shape = crate::experts_gpu::Shape {
-            layers: c.layers,
-            experts: c.experts,
-            hidden: c.hidden,
-            inter: c.inter,
-            base_rec: self.store.base_rec,
-            low_payload: self.store.low_payload,
-            eoff_base,
-            eoff_low,
-        };
+        let shape = crate::experts_gpu::Shape::new(c.layers, c.experts, c.hidden, c.inter);
         let npu = crate::npu::Experts::new(dev, shape, bytes)?;
         if npu.holds_all() {
             // once at start, so that the first prompt does not wait for it
-            npu.load_all(|l, e| self.expert_rows(l, e, self.store.fetch_blocking(l, e)))?;
+            npu.load_all(|l, e| {
+                let low = self.store.fetch_blocking(l, e);
+                self.store.rows(l, e, low.as_deref())
+            })?;
         }
         let info = npu.info();
         self.npu = Some(npu);
         Ok(info)
-    }
-
-    /// Copies of an expert's planes, row by row (they may be interleaved in RAM).
-    #[cfg(feature = "npu")]
-    fn expert_rows(
-        &self,
-        l: usize,
-        e: usize,
-        low: Option<Arc<AlignedBuf>>,
-    ) -> (Vec<u8>, Option<Vec<u8>>) {
-        let mut base = self.store.base(l, e).to_vec();
-        let mut low = low.map(|b| b.as_slice().to_vec());
-        if self.store.panels() {
-            let (h, i) = (self.cfg.hidden, self.cfg.inter);
-            panel::expert_base(&mut base, h, i, false);
-            if let Some(low) = &mut low {
-                panel::expert_low_rows(low, h, i);
-            }
-        }
-        (base, low)
     }
 
     /// Run experts on the GPU. `backend`: "ggml" (llama.cpp's Vulkan or CUDA code, the
@@ -802,17 +690,7 @@ impl Model {
             "the GPU needs the base planes in RAM (--base ram)"
         );
         let c = &self.cfg;
-        let (eoff_base, eoff_low) = PackMeta::expert_offsets(c);
-        let shape = crate::experts_gpu::Shape {
-            layers: c.layers,
-            experts: c.experts,
-            hidden: c.hidden,
-            inter: c.inter,
-            base_rec: self.store.base_rec,
-            low_payload: self.store.low_payload,
-            eoff_base,
-            eoff_low,
-        };
+        let shape = crate::experts_gpu::Shape::new(c.layers, c.experts, c.hidden, c.inter);
         let backend = match backend {
             "auto" if cfg!(feature = "ggml-gpu") => "ggml",
             "auto" => "wgpu",
@@ -908,12 +786,7 @@ impl Model {
             qk_norm: c.qk_norm,
             routing: c.routing,
         };
-        let (eoff, _) = PackMeta::expert_offsets(c);
-        let nb = [
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.hidden, c.inter),
-        ];
+        let mats = expert_mats(c.hidden, c.inter);
         let gg_ty = |gt: crate::ggml::GgType| match gt {
             crate::ggml::GgType::Q8_0 => ty::Q8_0,
             crate::ggml::GgType::Q4K => ty::Q4_K,
@@ -980,10 +853,10 @@ impl Model {
         let store = &self.store;
         // split mode fills its slots once the run's precision is known (`graph_pass`): start
         // them empty rather than read every one twice
-        let zeros = vec![0u8; if rows.is_some() { nb[0].max(nb[2]) } else { 0 }];
+        let zeros = vec![0u8; if rows.is_some() { store.base_rec } else { 0 }];
         let base = |l: usize, e: usize, k: usize| match &rows {
-            Some(_) => &zeros[..nb[k]],
-            None => &store.base(l, e)[eoff[k]..eoff[k] + nb[k]],
+            Some(_) => mats[k].base_in(&zeros),
+            None => mats[k].base_in(store.base(l, e)),
         };
         let g = GraphGpu::new(shape, ctx_len, sessions, expert_slots, two_bit, dense, base)?;
         // one token through the whole graph now, so an op the GPU lacks shows up here; then a
@@ -1029,6 +902,20 @@ impl Model {
     #[cfg(feature = "ggml-gpu")]
     pub fn gpu_graph_stats(&self) -> Option<(usize, u64)> {
         self.graph.as_ref().map(|g| (g.bytes(), g.uploads()))
+    }
+
+    /// With the whole forward pass on the GPU, sessions keep their KV there and not in RAM, in
+    /// room for this many positions each. `None`: the KV is in RAM and grows as needed.
+    pub fn gpu_ctx(&self) -> Option<usize> {
+        #[cfg(feature = "ggml-gpu")]
+        return self.graph.as_ref().map(|g| g.ctx_len);
+        #[cfg(not(feature = "ggml-gpu"))]
+        None
+    }
+
+    /// Most tokens a session can hold: the model's own limit, or the GPU's room for KV.
+    pub fn max_ctx(&self) -> usize {
+        self.gpu_ctx().unwrap_or(usize::MAX).min(self.cfg.max_ctx)
     }
 
     /// Share full 16-token KV blocks between sessions with the same prompt prefix.
@@ -1302,17 +1189,10 @@ impl Model {
             .collect()
     }
 
-    /// The mixture-of-experts block for layer `l`. `budget` is the SSD bytes still allowed to be
-    /// queued in this pass (Tidal mode); queued reads are subtracted from it.
-    fn moe(
-        &self,
-        l: usize,
-        x: &[f32],
-        n: usize,
-        decode: bool,
-        opts: &RunOpts,
-        pc: &mut PassCtx,
-    ) -> Vec<f32> {
+    /// The mixture-of-experts block for layer `l`. `pass` decides what runs refined and what is
+    /// read for later.
+    fn moe(&self, l: usize, x: &[f32], n: usize, pass: &mut Pass<'_>) -> Vec<f32> {
+        let (opts, decode) = (pass.opts, pass.decode);
         let mut routes = self.route(l, x, n);
         if let Some(h) = &opts.hook {
             if let Some(y) = h.0.layer(self, l, x, n, decode, &mut routes) {
@@ -1322,258 +1202,71 @@ impl Model {
         if decode && opts.max_experts > 0 {
             routes.iter_mut().for_each(|r| r.truncate(opts.max_experts));
         }
-        self.moe_routes(l, x, n, routes, None, decode, opts, pc)
+        self.moe_routes(l, x, n, routes, pass)
     }
 
     /// [`Model::moe`] with the routing given: `routes[t]` is row t's (expert, gate weight),
-    /// highest weight first. `skip[e]`: expert `e` runs elsewhere (the GPU's split mode), so it
-    /// is neither run, read nor voted for here, while the others keep their ranks;
-    /// `skip[experts + e]`, where given, says the same of the next layer's.
-    #[allow(clippy::too_many_arguments)]
+    /// highest weight first. Experts the GPU holds ([`Pass::gpu_holds`]) are left to it.
     fn moe_routes(
         &self,
         l: usize,
         x: &[f32],
         n: usize,
         routes: Vec<Vec<(usize, f32)>>,
-        skip: Option<&[bool]>,
-        decode: bool,
-        opts: &RunOpts,
-        pc: &mut PassCtx,
+        pass: &mut Pass<'_>,
     ) -> Vec<f32> {
-        let cfg = &self.cfg;
-        let here = |e: usize| !skip.is_some_and(|s| s[e]);
-        // routes are sorted by gate weight; the frequency policy votes only for the top few
-        let vote = self.store.vote_top();
-        self.store.observe(
-            l,
-            routes
-                .iter()
-                .flat_map(|r| r.iter().take(vote).copied())
-                .filter(|&(e, _)| here(e)),
-        );
-        for (t, r) in routes.iter().enumerate() {
-            let u = &mut pc.usage[pc.sess[t]];
-            for &(e, w) in r {
-                *u.entry((l * cfg.experts + e) as u32).or_insert(0.0) += w;
-            }
-        }
-        let rec = self.store.low_rec;
-        let nb = self.store.nb;
-        // channel bundles: reads extend a refinement by `k` bundles, partial prefixes run
-        let k = if self.store.bundles.is_some() && opts.decode == Precision::Tidal {
-            opts.bundle_reads
-        } else {
-            0
-        };
-        #[cfg(feature = "gpu-any")]
-        let k = if self.gpu.is_some() { 0 } else { k };
-        let step = if k > 0 {
-            k.min(nb) * self.store.unit
-        } else {
-            rec
-        };
-        // queue a read for (layer, expert) charged to bucket `b`; returns true if one was queued
-        let queue = |l: usize, e: usize, b: usize, budget: &mut [usize]| -> bool {
-            if budget[b] < step {
-                return false;
-            }
-            let got = if k > 0 {
-                self.store.request_bundles(l, e, k)
-            } else if self.store.request(l, e) {
-                rec
-            } else {
-                0
-            };
-            budget[b] = budget[b].saturating_sub(got);
-            got > 0
-        };
+        let (opts, decode) = (pass.opts, pass.decode);
+        pass.observe(l, routes.iter().enumerate());
+        let next = (l + 1 < self.layers.end).then_some(l + 1);
+        let ahead = next.filter(|_| decode && opts.lookahead);
 
-        // candidate order: by gate, or by gate^2 * error score (PagedMoE's pre-I/O allocator)
-        let by_profile = opts.refine_rank == RefineRank::Profile;
-        let order = |l: usize, r: &[(usize, f32)]| -> Vec<(usize, f32)> {
-            let mut v = r.to_vec();
-            if let (true, Some(p)) = (by_profile, &self.profile) {
-                let key = |&(e, w): &(usize, f32)| w * w * p.score(l, e);
-                v.sort_by(|a, b| key(b).total_cmp(&key(a)));
-            }
-            v
-        };
-
-        // value of refining expert e at gate w; rate control prices reads by it
-        let value = |l: usize, e: usize, w: f32| -> f64 {
-            let s = match (&self.profile, by_profile) {
-                (Some(p), true) => p.score(l, e),
-                _ => 1.0,
-            };
-            (w * w * s) as f64
-        };
-
-        // the next layer's experts that run here, not on the GPU
-        let next = |e: usize| !skip.is_some_and(|s| s.get(cfg.experts + e) == Some(&true));
         // base planes on the SSD: start reading this layer's, and those the next layer probably
         // needs
         if self.store.base_on_ssd() {
             for r in &routes {
-                self.store
-                    .base_soon(l, r.iter().map(|&(e, _)| e).filter(|&e| here(e)));
+                let here = r.iter().map(|&(e, _)| e).filter(|&e| pass.here(e));
+                self.store.base_soon(l, here);
             }
-            if decode && opts.lookahead && l + 1 < self.layers.end {
-                for r in &self.route(l + 1, x, n) {
-                    self.store
-                        .base_soon(l + 1, r.iter().map(|&(e, _)| e).filter(|&e| next(e)));
+            if let Some(next) = ahead {
+                for r in &self.route(next, x, n) {
+                    let here = r.iter().map(|&(e, _)| e).filter(|&e| pass.here_next(e));
+                    self.store.base_soon(next, here);
                 }
             }
+        }
+        if let Some(next) = ahead.filter(|_| opts.decode == Precision::Tidal) {
+            pass.look_ahead(next, &self.route(next, x, n));
         }
 
-        // lookahead: queue refinements for the predicted top-R experts of the next layer
-        if decode && opts.decode == Precision::Tidal && opts.lookahead && l + 1 < self.layers.end {
-            let pred = self.route(l + 1, x, n);
-            for (t, p) in pred.iter().enumerate() {
-                let b = pc.bucket[t];
-                for &(e, w) in order(l + 1, p)
-                    .iter()
-                    .filter(|&&(e, _)| next(e))
-                    .take(opts.refine_top)
-                {
-                    if value(l + 1, e, w) >= pc.price
-                        && self.store.state(l + 1, e) == 0
-                        && queue(l + 1, e, b, &mut pc.budget)
-                    {
-                        self.stats.issued.fetch_add(1, Relaxed);
-                        self.stats.lookahead_issued.fetch_add(1, Relaxed);
-                    }
-                }
-            }
-        }
-
-        // group token uses by expert; `rank` is the position in the candidate order
-        let mut by_e: BTreeMap<usize, Vec<ExpertUse>> = BTreeMap::new();
-        for (t, r) in routes.iter().enumerate() {
-            for (rank, &(e, w)) in order(l, r).iter().enumerate() {
-                if here(e) {
-                    by_e.entry(e).or_default().push((t, w, rank));
-                }
-            }
-        }
-        let want_full_prefill = !decode && (opts.prefill_full || opts.decode == Precision::Full);
-        let blocking = want_full_prefill || (decode && opts.decode == Precision::Full);
-        // decide precision per expert. Blocking modes fetch inside the parallel loop below, so
-        // experts whose planes are ready run while other reads are still in flight (PagedMoE
-        // section 7.2) instead of every read finishing before any expert starts.
-        let mut plan: Vec<Planned> = Vec::with_capacity(by_e.len());
+        let by_e = pass.by_expert(l, &routes);
+        // Blocking modes fetch inside the parallel loop of `run_plan`, so experts whose planes
+        // are ready run while other reads are still in flight (PagedMoE section 7.2) instead of
+        // every read finishing before any expert starts.
+        let blocking = pass.blocking();
         if blocking {
             // queue every read first so the reader threads work in parallel
             for &e in by_e.keys() {
                 self.store.request(l, e);
             }
-            if !decode && opts.prefill_ahead && l + 1 < self.layers.end {
+            if let Some(next) = next.filter(|_| !decode && opts.prefill_ahead) {
                 // the SSD would sit idle while this layer computes: read what the next layer's
                 // router picks from this layer's input, if the cache has room for both
-                let next = self.route(l + 1, x, n);
-                let next: BTreeSet<usize> = next.iter().flatten().map(|u| u.0).collect();
-                if by_e.len() + next.len() <= self.store.capacity() / rec {
-                    for e in next {
-                        self.store.request(l + 1, e);
+                let picks = self.route(next, x, n);
+                let picks: BTreeSet<usize> = picks.iter().flatten().map(|u| u.0).collect();
+                if by_e.len() + picks.len() <= self.store.capacity() / self.store.low_rec {
+                    for e in picks {
+                        self.store.request(next, e);
                     }
                 }
             }
         }
-        for (e, uses) in by_e {
-            let low = if blocking {
-                None
-            } else if opts.decode == Precision::Tidal {
-                // decode, or a prefill that follows decode (APRO-MoE: never wait in prefill
-                // either; use what is cached, queue the rest within the budget)
-                let best_rank = uses.iter().map(|u| u.2).min().unwrap();
-                if best_rank < opts.refine_top {
-                    let v = uses
-                        .iter()
-                        .filter(|u| u.2 < opts.refine_top)
-                        .map(|u| value(l, e, u.1))
-                        .fold(0.0, f64::max);
-                    pc.vsum += v;
-                    pc.vcnt += 1;
-                    let have = if k > 0 {
-                        self.store.try_low_partial(l, e)
-                    } else {
-                        self.store.try_low(l, e).map(|b| (b, nb))
-                    };
-                    match have {
-                        Some(b) if b.1 == nb => Some(b),
-                        have => {
-                            // charge the candidate token's bucket with the most budget left, so
-                            // a waited-on agent's share pays for experts it shares with others
-                            let b = uses
-                                .iter()
-                                .filter(|u| u.2 < opts.refine_top)
-                                .map(|u| pc.bucket[u.0])
-                                .max_by_key(|&b| pc.budget[b]);
-                            if let Some(b) = b {
-                                if v >= pc.price && queue(l, e, b, &mut pc.budget) {
-                                    self.stats.issued.fetch_add(1, Relaxed);
-                                }
-                            }
-                            have
-                        }
-                    }
-                } else if opts.use_resident {
-                    if k > 0 {
-                        self.store.try_low_partial(l, e)
-                    } else {
-                        self.store.try_low(l, e).map(|b| (b, nb))
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if decode && !blocking {
-                let nu = uses.len() as u64;
-                let got = low.as_ref().map_or(0, |b| b.1);
-                let full = got == nb;
-                self.stats.all_uses.fetch_add(nu, Relaxed);
-                if full {
-                    self.stats.all_refined.fetch_add(nu, Relaxed);
-                }
-                let c = uses.iter().filter(|u| u.2 < opts.refine_top).count() as u64;
-                if c > 0 {
-                    let mut lc = self.stats.layer_cand.lock();
-                    if lc.len() < cfg.layers {
-                        lc.resize(cfg.layers, (0, 0));
-                    }
-                    lc[l].0 += c;
-                    if low.is_some() {
-                        lc[l].1 += c;
-                    }
-                }
-                self.stats.cand_uses.fetch_add(c, Relaxed);
-                self.stats.cand_bundles.fetch_add(c * got as u64, Relaxed);
-                if full {
-                    self.stats.cand_refined.fetch_add(c, Relaxed);
-                } else if got > 0 {
-                    self.stats.cand_partial.fetch_add(c, Relaxed);
-                }
-                for u in uses.iter().filter(|u| u.2 < opts.refine_top) {
-                    let cs = &mut pc.cand[pc.sess[u.0]];
-                    cs.0 += 1;
-                    if full {
-                        cs.1 += 1;
-                    }
-                }
-            }
-            if decode && blocking {
-                // blocking modes refine every use (a failed read is counted in the model's
-                // totals below, not here)
-                for u in &uses {
-                    let cs = &mut pc.cand[pc.sess[u.0]];
-                    cs.0 += 1;
-                    cs.1 += 1;
-                }
-            }
-            plan.push((e, uses, low));
-        }
+        let mut plan: Vec<Planned> = by_e
+            .into_iter()
+            .map(|(e, uses)| {
+                let low = pass.planes(l, e, &uses);
+                (e, uses, low)
+            })
+            .collect();
         if blocking {
             // ready experts first, so the first threads compute while the rest load. Each key is
             // read once: reads finish during the sort, and a key that changes mid-sort breaks
@@ -1582,15 +1275,14 @@ impl Model {
         }
         #[cfg(feature = "npu")]
         if let Some(npu) = self.npu.as_ref().filter(|npu| !decode && !npu.stopped()) {
-            return self.run_plan_with_npu(npu, l, plan, x, n, blocking, opts, pc);
+            return self.run_plan_with_npu(npu, l, plan, x, n, pass);
         }
-        self.run_plan(l, plan, x, n, decode, blocking, opts, pc)
+        self.run_plan(l, plan, x, n, pass)
     }
 
     /// Prefill: the busiest experts on the NPU and the others on the CPU (or GPU) at the same
     /// time. Experts on the NPU always have both planes.
     #[cfg(feature = "npu")]
-    #[allow(clippy::too_many_arguments)]
     fn run_plan_with_npu(
         &self,
         npu: &crate::npu::Experts,
@@ -1598,9 +1290,7 @@ impl Model {
         mut plan: Vec<Planned>,
         x: &[f32],
         n: usize,
-        blocking: bool,
-        opts: &RunOpts,
-        pc: &mut PassCtx,
+        pass: &mut Pass<'_>,
     ) -> Vec<f32> {
         // busiest first; of the experts the NPU has or has room for, it takes as many as keep
         // both sides equally busy
@@ -1618,7 +1308,7 @@ impl Model {
         let missing: Vec<usize> = (0..plan.len())
             .filter(|&i| !npu.has(l, plan[i].0))
             .collect();
-        if blocking {
+        if pass.blocking() {
             for &i in &missing {
                 let low = self.store.fetch_blocking(l, plan[i].0);
                 plan[i].2 = low.map(|b| (b, self.store.nb));
@@ -1627,7 +1317,7 @@ impl Model {
         let load = |&i: &usize| match &plan[i].2 {
             // complete planes only; a prefix of channel bundles stays on the CPU
             Some((low, k)) if *k == self.store.nb => {
-                let (base, low) = self.expert_rows(l, plan[i].0, Some(low.clone()));
+                let (base, low) = self.store.rows(l, plan[i].0, Some(&**low));
                 npu.load(l, plan[i].0, &base, low.as_deref())
             }
             _ => Ok(()),
@@ -1649,7 +1339,7 @@ impl Model {
         let (ys, mut out) = std::thread::scope(|sc| {
             let ys = sc.spawn(|| loaded.and_then(|_| npu.run(l, &jobs, x)));
             let t = Instant::now();
-            let out = self.run_plan(l, rest, x, n, false, blocking, opts, pc);
+            let out = self.run_plan(l, rest, x, n, pass);
             npu.cpu_took(rest_rows, t.elapsed());
             (ys.join().expect("NPU thread panicked"), out)
         });
@@ -1666,7 +1356,7 @@ impl Model {
             Err(e) => {
                 eprintln!("warning: the NPU failed ({e:#}); the CPU continues alone");
                 npu.give_up();
-                let ys = self.run_plan(l, plan, x, n, false, blocking, opts, pc);
+                let ys = self.run_plan(l, plan, x, n, pass);
                 out.iter_mut().zip(&ys).for_each(|(o, y)| *o += y);
             }
         }
@@ -1674,18 +1364,15 @@ impl Model {
     }
 
     /// Run the planned experts of layer `l` and add up each token's outputs.
-    #[allow(clippy::too_many_arguments)]
     fn run_plan(
         &self,
         l: usize,
         #[cfg_attr(not(feature = "gpu-any"), allow(unused_mut))] mut plan: Vec<Planned>,
         x: &[f32],
         n: usize,
-        decode: bool,
-        blocking: bool,
-        opts: &RunOpts,
-        pc: &mut PassCtx,
+        pass: &mut Pass<'_>,
     ) -> Vec<f32> {
+        let (opts, decode, blocking) = (pass.opts, pass.decode, pass.blocking());
         let (h, nb) = (self.cfg.hidden, self.store.nb);
         // decode counters for blocking modes, once the planes are known
         let count_blocking = |uses: &[ExpertUse], refined: bool| {
@@ -1794,11 +1481,7 @@ impl Model {
             return out;
         }
         if self.store.panels() {
-            // a plane still being read may be used if the decode rule would use it from RAM
-            let late = |uses: &[ExpertUse]| {
-                opts.decode == Precision::Tidal
-                    && (opts.use_resident || uses.iter().any(|u| u.2 < opts.refine_top))
-            };
+            let late = |uses: &[ExpertUse]| pass.may_refine(uses);
             let wait = Duration::from_micros(if decode { opts.wait_us } else { 0 });
             let blocking = blocking.then_some(&count_blocking as &dyn Fn(&[ExpertUse], bool));
             // packs with channel bundles never use panels, so every record here is complete
@@ -1807,14 +1490,7 @@ impl Model {
                 .map(|(e, u, low)| (e, u, low.map(|p| p.0)))
                 .collect();
             for uses in self.experts_panel(l, plan, x, n, blocking, (&late, wait), &mut out) {
-                // refined after all: the planes came while the layer's other experts ran
-                if decode {
-                    self.stats.all_refined.fetch_add(uses.len() as u64, Relaxed);
-                    for u in uses.iter().filter(|u| u.2 < opts.refine_top) {
-                        self.stats.cand_refined.fetch_add(1, Relaxed);
-                        pc.cand[pc.sess[u.0]].1 += 1;
-                    }
-                }
+                pass.count_late(l, &uses);
             }
             return out;
         }
@@ -1873,7 +1549,7 @@ impl Model {
         sc.g.resize(total * inter, 0.0);
         sc.u.resize(total * inter, 0.0);
         sc.y.resize(total * h, 0.0);
-        let (bo, lo) = PackMeta::expert_offsets(&self.cfg);
+        let mats = expert_mats(h, inter);
         let picks: Vec<Vec<u32>> = plan
             .iter()
             .map(|p| p.1.iter().map(|u| u.0 as u32).collect())
@@ -1917,13 +1593,8 @@ impl Model {
             }
             // the three products of expert `i`; `k` is 0 for gate, 1 for up, 2 for down
             let weights = |i: usize, k: usize| {
-                let (r, c) = if k == 2 { (h, inter) } else { (inter, h) };
-                let (nb, nl) = (quant::base_bytes(r, c), quant::low_bytes(r, c));
-                let low = plan[i].2.as_ref().map(|b| b.as_slice());
-                panel::Fmt::Nested(
-                    &self.store.base(l, plan[i].0)[bo[k]..bo[k] + nb],
-                    low.map(|b| &b[lo[k]..lo[k] + nl]),
-                )
+                let low = plan[i].2.as_ref().map(|b| mats[k].low_in(b.as_slice()));
+                panel::Fmt::Nested(mats[k].base_in(self.store.base(l, plan[i].0)), low)
             };
             let mut jobs = Vec::with_capacity(2 * now.len());
             for (k, buf) in [&mut sc.g, &mut sc.u].into_iter().enumerate() {
@@ -2004,17 +1675,7 @@ impl Model {
         if opts.decode == Precision::Base {
             return;
         }
-        let (eb, el) = PackMeta::expert_offsets(c);
-        let nb = [
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.inter, c.hidden),
-            quant::base_bytes(c.hidden, c.inter),
-        ];
-        let nl = [
-            quant::low_bytes(c.inter, c.hidden),
-            quant::low_bytes(c.inter, c.hidden),
-            quant::low_bytes(c.hidden, c.inter),
-        ];
+        let mats = expert_mats(c.hidden, c.inter);
         let refined = g.refined();
         // experts outside the GPU's cache are refined as they are loaded, not here
         let held = g.held();
@@ -2052,8 +1713,8 @@ impl Model {
                     let (b, lo) = (self.store.base(l, *e), low.as_slice());
                     (
                         *e,
-                        std::array::from_fn(|k| &b[eb[k]..eb[k] + nb[k]]),
-                        std::array::from_fn(|k| &lo[el[k]..el[k] + nl[k]]),
+                        std::array::from_fn(|k| mats[k].base_in(b)),
+                        std::array::from_fn(|k| mats[k].low_in(lo)),
                     )
                 })
                 .collect();
@@ -2068,18 +1729,16 @@ impl Model {
     /// new tokens in chunks, then does Tidal's bookkeeping from the experts the GPU chose
     /// (usage, refinement reads within the budget, counters). Logits as `forward_batch_inner`.
     #[cfg(feature = "ggml-gpu")]
-    #[allow(clippy::too_many_arguments)]
     fn graph_pass(
         &self,
         g: &crate::gpu_graph::GraphGpu,
         sessions: &mut [&mut Session],
         toks: &[(usize, u32)],
-        decode: bool,
-        opts: &RunOpts,
-        pc: &mut PassCtx,
+        pass: &mut Pass<'_>,
         all_logits: bool,
     ) -> Vec<Vec<f32>> {
         let chunk = crate::gpu_graph::prompt_chunk();
+        let opts = pass.opts;
         let c = &self.cfg;
         let h = c.hidden;
         let split = self.split.as_ref();
@@ -2091,12 +1750,7 @@ impl Model {
         // with every expert refined in full mode the routing changes nothing: skip reading it
         // (an expert cache needs it to see misses)
         let route = cached || !(opts.decode == Precision::Full && refined.iter().all(|&r| r));
-        let (eb, el) = PackMeta::expert_offsets(c);
-        let dims = [
-            (c.inter, c.hidden),
-            (c.inter, c.hidden),
-            (c.hidden, c.inter),
-        ];
+        let mats = expert_mats(c.hidden, c.inter);
         // an expert the GPU's cache lacks, as Q4_1: refined when its planes are at hand (full
         // mode reads them), else its base
         let load = |l: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
@@ -2108,12 +1762,9 @@ impl Model {
                 None
             };
             let b = self.store.base(l, e);
-            for (k, &(rows, cols)) in dims.iter().enumerate() {
-                let base = &b[eb[k]..eb[k] + quant::base_bytes(rows, cols)];
-                let lo = low
-                    .as_ref()
-                    .map(|lo| &lo.as_slice()[el[k]..el[k] + quant::low_bytes(rows, cols)]);
-                g.to_bank(base, lo, rows, cols, &mut q[k]);
+            for (m, q) in mats.iter().zip(q) {
+                let lo = low.as_ref().map(|lo| m.low_in(lo.as_slice()));
+                g.to_bank(m.base_in(b), lo, m.rows, m.cols, q);
             }
             low.is_some() && !g.two_bit()
         };
@@ -2130,10 +1781,9 @@ impl Model {
             } else {
                 Vec::new()
             };
-            for (k, &(rows, cols)) in dims.iter().enumerate() {
-                let base = &b[eb[k]..eb[k] + quant::base_bytes(rows, cols)];
-                let low = refine.then(|| &lo[el[k]..el[k] + quant::low_bytes(rows, cols)]);
-                g.to_bank(base, low, rows, cols, &mut q[k]);
+            for (m, q) in mats.iter().zip(q) {
+                let low = refine.then(|| m.low_in(&lo));
+                g.to_bank(m.base_in(&b), low, m.rows, m.cols, q);
             }
             refine
         };
@@ -2153,7 +1803,8 @@ impl Model {
             x
         };
         let fail = |e: anyhow::Error| -> ! { panic!("GPU forward pass failed: {e:#}") };
-        let mut out = vec![Vec::new(); sessions.len()];
+        let sessions_n = sessions.len();
+        let mut out = vec![Vec::new(); sessions_n];
         for (s, sess) in sessions.iter_mut().enumerate() {
             let idx: Vec<usize> = (0..toks.len()).filter(|&i| toks[i].0 == s).collect();
             if idx.is_empty() {
@@ -2168,17 +1819,8 @@ impl Model {
                 if split.is_some() {
                     // history the GPU no longer holds: redone with no SSD budget and outside
                     // this pass's counters
-                    let mut quiet = PassCtx {
-                        sess: Vec::new(),
-                        bucket: Vec::new(),
-                        budget: vec![0],
-                        usage: vec![HashMap::new(); pc.usage.len()],
-                        cand: vec![(0, 0); pc.cand.len()],
-                        price: 0.0,
-                        vsum: 0.0,
-                        vcnt: 0,
-                    };
-                    self.split_eval(g, slot, have, &x, 0, s, false, opts, &mut quiet)
+                    let mut quiet = Pass::quiet(self, opts, sessions_n);
+                    self.split_eval(g, slot, have, &x, 0, s, &mut quiet)
                         .unwrap_or_else(|e| fail(e));
                 } else if cached {
                     g.eval_cached(slot, have, &x, 0, &load)
@@ -2201,7 +1843,7 @@ impl Model {
                     0
                 };
                 let r = if split.is_some() {
-                    self.split_eval(g, slot, len + done, &embed(&ts), lr, s, decode, opts, pc)
+                    self.split_eval(g, slot, len + done, &embed(&ts), lr, s, pass)
                 } else if cached {
                     g.eval_cached(slot, len + done, &embed(&ts), lr, &load)
                 } else {
@@ -2211,15 +1853,15 @@ impl Model {
                 out[s].extend_from_slice(&r.logits);
                 if split.is_some() {
                     // the CPU's share was accounted as it ran; let hot experts move to the GPU
-                    g.promote(if decode { 4 } else { 16 }, &load_split)
+                    g.promote(if pass.decode { 4 } else { 16 }, &load_split)
                         .unwrap_or_else(|e| fail(e));
                 } else if route {
                     // with an expert cache the pass may have loaded experts: account by what ran
                     let now = if cached { g.refined() } else { Vec::new() };
                     let rf = if cached { &now } else { &refined };
-                    self.graph_account(&r, part, decode, opts, pc, rf);
-                } else if decode {
-                    self.graph_account_all_refined(part, opts, pc);
+                    self.graph_account(&r, part, pass, rf);
+                } else {
+                    pass.ran_all_refined(self.cfg.top_k, part);
                 }
                 done += m;
             }
@@ -2239,9 +1881,7 @@ impl Model {
         x: &[f32],
         logits_rows: usize,
         s: usize,
-        decode: bool,
-        opts: &RunOpts,
-        pc: &mut PassCtx,
+        pass: &mut Pass<'_>,
     ) -> Result<crate::gpu_graph::EvalOut> {
         let c = &self.cfg;
         let (h, k) = (c.hidden, c.top_k);
@@ -2256,36 +1896,26 @@ impl Model {
                         .collect()
                 })
                 .collect();
-            // the rows here are this session's, not the batch's: index them as such
-            let bucket = if pc.budget.len() == 1 { 0 } else { s };
-            let sess = std::mem::replace(&mut pc.sess, vec![s; n]);
-            let buckets = std::mem::replace(&mut pc.bucket, vec![bucket; n]);
-            let y = self.moe_routes(l, &x, n, routes, Some(held), decode, opts, pc);
-            pc.sess = sess;
-            pc.bucket = buckets;
+            pass.gpu_holds(held);
+            let y = pass.for_session(s, n, |p| self.moe_routes(l, &x, n, routes, p));
+            pass.gpu_holds(&[]);
             y
         };
         g.eval_split(slot, start, x, logits_rows, &mut cpu)
     }
 
-    /// Tidal's per-layer bookkeeping for a batch the GPU ran (what `moe` does on the CPU path,
-    /// without lookahead): `part[i]` is the batch index of row i of `r`.
+    /// Tidal's bookkeeping for a batch the GPU ran, from the experts it chose: what `moe` does on
+    /// the CPU path, without lookahead. `part[i]` is the batch index of row i of `r`.
     #[cfg(feature = "ggml-gpu")]
     fn graph_account(
         &self,
         r: &crate::gpu_graph::EvalOut,
         part: &[usize],
-        decode: bool,
-        opts: &RunOpts,
-        pc: &mut PassCtx,
+        pass: &mut Pass<'_>,
         refined: &[bool],
     ) {
         let c = &self.cfg;
         let (n, k) = (part.len(), c.top_k);
-        let rec = self.store.low_rec;
-        let vote = self.store.vote_top();
-        let by_profile = opts.refine_rank == RefineRank::Profile;
-        let tidal = opts.decode == Precision::Tidal;
         for l in 0..c.layers {
             let routes: Vec<Vec<(usize, f32)>> = (0..n)
                 .map(|i| {
@@ -2296,68 +1926,10 @@ impl Model {
                         .collect()
                 })
                 .collect();
-            self.store
-                .observe(l, routes.iter().flat_map(|r| r.iter().take(vote).copied()));
-            for (i, rt) in routes.iter().enumerate() {
-                let t = part[i];
-                let u = &mut pc.usage[pc.sess[t]];
-                for &(e, w) in rt {
-                    *u.entry((l * c.experts + e) as u32).or_insert(0.0) += w;
-                }
-                let mut ord = rt.clone();
-                if let (true, Some(p)) = (by_profile, &self.profile) {
-                    let key = |&(e, w): &(usize, f32)| w * w * p.score(l, e);
-                    ord.sort_by(|a, b| key(b).total_cmp(&key(a)));
-                }
-                let b = pc.bucket[t];
-                for (rank, &(e, _)) in ord.iter().enumerate() {
-                    let is_ref = refined[l * c.experts + e];
-                    let cand = rank < opts.refine_top;
-                    if tidal
-                        && cand
-                        && !is_ref
-                        && pc.budget[b] >= rec
-                        && self.store.state(l, e) == 0
-                        && self.store.request(l, e)
-                    {
-                        pc.budget[b] -= rec;
-                        self.stats.issued.fetch_add(1, Relaxed);
-                    }
-                    if decode {
-                        self.stats.all_uses.fetch_add(1, Relaxed);
-                        if is_ref {
-                            self.stats.all_refined.fetch_add(1, Relaxed);
-                        }
-                        if cand {
-                            self.stats.cand_uses.fetch_add(1, Relaxed);
-                            let cs = &mut pc.cand[pc.sess[t]];
-                            cs.0 += 1;
-                            if is_ref {
-                                self.stats.cand_refined.fetch_add(1, Relaxed);
-                                cs.1 += 1;
-                            }
-                        }
-                    }
-                }
+            pass.observe(l, part.iter().copied().zip(&routes));
+            for (&t, route) in part.iter().zip(&routes) {
+                pass.ran_on_gpu(l, t, route, &refined[l * c.experts..][..c.experts]);
             }
-        }
-    }
-
-    /// The counters `graph_account` keeps, for a batch where every expert is refined and the
-    /// routing was not read back: every use, and every top-`refine_top` use, was refined.
-    #[cfg(feature = "ggml-gpu")]
-    fn graph_account_all_refined(&self, part: &[usize], opts: &RunOpts, pc: &mut PassCtx) {
-        let c = &self.cfg;
-        let uses = (c.layers * c.top_k) as u64;
-        let cand = (c.layers * opts.refine_top.min(c.top_k)) as u64;
-        for &t in part {
-            self.stats.all_uses.fetch_add(uses, Relaxed);
-            self.stats.all_refined.fetch_add(uses, Relaxed);
-            self.stats.cand_uses.fetch_add(cand, Relaxed);
-            self.stats.cand_refined.fetch_add(cand, Relaxed);
-            let cs = &mut pc.cand[pc.sess[t]];
-            cs.0 += cand;
-            cs.1 += cand;
         }
     }
 
@@ -2385,9 +1957,29 @@ impl Model {
         }
     }
 
-    /// Run `tokens` through the model, appending to the session's KV cache.
+    /// Run `tokens` through the model, appending to the session's KV cache: one token as a decode
+    /// step, more as a prompt ([`Model::prefill`]). Whoever knows that it holds a prompt calls
+    /// `prefill`, since what is left of one may be a single token.
     /// Returns logits for the last token, or for every token if `all_logits`.
     pub fn forward(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        opts: &RunOpts,
+        all_logits: bool,
+    ) -> Vec<f32> {
+        if tokens.len() > 1 {
+            return self.prefill(sess, tokens, opts, all_logits);
+        }
+        let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
+        self.forward_batch(&mut [sess], &toks, opts, all_logits)
+            .pop()
+            .unwrap()
+    }
+
+    /// Read a prompt, or the rest of one, whatever its length, under the prefill precision
+    /// policy, tail prefill included. Logits as [`Model::forward`].
+    pub fn prefill(
         &self,
         sess: &mut Session,
         tokens: &[u32],
@@ -2398,34 +1990,23 @@ impl Model {
         if tail >= 2 && opts.prefill_full && tokens.len() > tail + 1 {
             // technique 4: the head never waits (decode rule), the tail runs at exact 4-bit, so
             // the tokens nearest the next decode see exact experts
-            let h = tokens.len() - tail;
-            let mut head = opts.clone();
-            head.prefill_full = false;
-            head.prefill_tail = 0;
-            let mut rest = opts.clone();
-            rest.prefill_tail = 0;
-            let mut a = self.forward(sess, &tokens[..h], &head, all_logits);
-            let b = self.forward(sess, &tokens[h..], &rest, all_logits);
-            if all_logits {
-                a.extend_from_slice(&b);
-                return a;
+            let (head, tail) = tokens.split_at(tokens.len() - tail);
+            let rest = RunOpts {
+                prefill_tail: 0,
+                ..opts.clone()
+            };
+            let decode_rule = RunOpts {
+                prefill_full: false,
+                ..rest.clone()
+            };
+            let mut a = self.prefill(sess, head, &decode_rule, all_logits);
+            let b = self.prefill(sess, tail, &rest, all_logits);
+            if !all_logits {
+                return b;
             }
-            return b;
+            a.extend(b);
+            return a;
         }
-        let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
-        let mut s = [sess];
-        let mut out = self.forward_batch(&mut s, &toks, opts, all_logits);
-        out.pop().unwrap()
-    }
-
-    /// Ingest prompt tokens, including a single token left after prefix reuse.
-    pub fn prefill(
-        &self,
-        sess: &mut Session,
-        tokens: &[u32],
-        opts: &RunOpts,
-        all_logits: bool,
-    ) -> Vec<f32> {
         let toks: Vec<(usize, u32)> = tokens.iter().map(|&t| (0, t)).collect();
         self.prefill_batch(&mut [sess], &toks, opts, all_logits)
             .pop()
@@ -2489,13 +2070,7 @@ impl Model {
         // shortcut: the session's working set (`mass`) keeps the rejected guesses' gate mass; it
         // only ranks reads ahead, and decays within some tens of tokens
         sess.rollback(len);
-        #[allow(unused_mut)]
-        let mut ctx = self.cfg.max_ctx;
-        #[cfg(feature = "ggml-gpu")]
-        if let Some(gpu) = &self.graph {
-            ctx = ctx.min(gpu.ctx_len);
-        }
-        let toks = g.plan(t, ctx.saturating_sub(len + 1));
+        let toks = g.plan(t, self.max_ctx().saturating_sub(len + 1));
         let batch: Vec<(usize, u32)> = toks.iter().map(|&t| (0, t)).collect();
         let t0 = Instant::now();
         let rows = self.decode_batch(&mut [sess], &batch, opts).pop().unwrap();
@@ -2571,51 +2146,7 @@ impl Model {
             .collect();
         // unless the caller says, one token per session is decode; anything longer is prefill
         let decode = decode.unwrap_or_else(|| count.iter().all(|&c| c <= 1));
-        // the per-token SSD budget scales with the batch in decode; prefill gets one token's worth
-        let total = if decode {
-            opts.budget_bytes.saturating_mul(n)
-        } else {
-            opts.budget_bytes
-        };
-        let sess_of: Vec<usize> = toks.iter().map(|t| t.0).collect();
-        // rate control: the pooled decode budget plus the reservoir, and this pass's price
-        let rate_on = decode
-            && opts.decode == Precision::Tidal
-            && opts.rate_reservoir > 0.0
-            && opts.priority.len() < ns;
-        let (total, price) = if rate_on {
-            let r = self.rate.lock();
-            (r.allowance(total), r.lambda)
-        } else {
-            (total, 0.0)
-        };
-        let mut pc = if opts.priority.len() >= ns && decode {
-            // technique 6: split the batch's budget by the weights of the sessions in it
-            let active: Vec<bool> = count.iter().map(|&c| c > 0).collect();
-            let w: Vec<f64> = (0..ns).map(|s| opts.priority[s] as f64).collect();
-            let sh = split_shares(&w, &active, opts.priority_floor as f64);
-            PassCtx {
-                bucket: sess_of.clone(),
-                budget: sh.iter().map(|x| (total as f64 * x) as usize).collect(),
-                sess: sess_of,
-                usage: vec![HashMap::new(); ns],
-                cand: vec![(0, 0); ns],
-                price: 0.0,
-                vsum: 0.0,
-                vcnt: 0,
-            }
-        } else {
-            PassCtx {
-                bucket: vec![0; n],
-                budget: vec![total],
-                sess: sess_of,
-                usage: vec![HashMap::new(); ns],
-                cand: vec![(0, 0); ns],
-                price,
-                vsum: 0.0,
-                vcnt: 0,
-            }
-        };
+        let mut pass = Pass::new(self, opts, toks, ns, decode);
         if decode {
             self.stats.decode_tokens.fetch_add(n as u64, Relaxed);
         } else {
@@ -2625,8 +2156,7 @@ impl Model {
         let mut gpu_logits: Option<Vec<Vec<f32>>> = None;
         #[cfg(feature = "ggml-gpu")]
         if let (Some(g), None) = (&self.graph, input) {
-            gpu_logits =
-                Some(self.graph_pass(g, sessions, toks, decode, opts, &mut pc, all_logits));
+            gpu_logits = Some(self.graph_pass(g, sessions, toks, &mut pass, all_logits));
         }
         let mut hs = match input {
             Some(x) => {
@@ -2744,71 +2274,12 @@ impl Model {
             let mut x = hs.clone();
             let fnorm = self.vecf(&format!("l{l}.ffn_norm"));
             norm_rows(&mut x, hdim, fnorm, cfg.rms_eps);
-            let y = self.moe(l, &x, n, decode, opts, &mut pc);
+            let y = self.moe(l, &x, n, &mut pass);
             for i in 0..n * hdim {
                 hs[i] += y[i];
             }
         }
-        self.store.tick(n);
-        // fold this pass into each session's working set; after a prefill, forecast its decode
-        let decay = |c: usize| (-(c as f32) * std::f32::consts::LN_2 / WS_HALF_LIFE).exp();
-        for (s, sess) in sessions.iter_mut().enumerate() {
-            let (cu, cr) = pc.cand[s];
-            sess.cand_uses += cu;
-            sess.cand_refined += cr;
-            if count[s] == 0 {
-                continue;
-            }
-            let f = decay(count[s]);
-            sess.mass.retain(|_, m| {
-                *m *= f;
-                *m > 1e-3
-            });
-            for (&k, &w) in &pc.usage[s] {
-                *sess.mass.entry(k).or_insert(0.0) += w;
-            }
-            if !decode && opts.forecast_slots > 0 && opts.decode == Precision::Tidal {
-                // technique 5: this prefill's heaviest experts are the forecast of the session's
-                // next decode; keep their refinements resident and fetch the evicted ones now
-                let mut v: Vec<(f32, u32)> = pc.usage[s].iter().map(|(&k, &m)| (m, k)).collect();
-                v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-                let keys: Vec<u32> = v
-                    .into_iter()
-                    .take(opts.forecast_slots)
-                    .map(|(_, k)| k)
-                    .collect();
-                self.store.protect(&keys, opts.forecast_tokens as u64);
-                for &k in &keys {
-                    let (l, e) = (k as usize / cfg.experts, k as usize % cfg.experts);
-                    if self.store.request(l, e) {
-                        self.stats.issued.fetch_add(1, Relaxed);
-                        self.stats.forecast_issued.fetch_add(1, Relaxed);
-                    }
-                }
-            }
-        }
-        let mut left: usize = pc.budget.iter().sum();
-        if rate_on {
-            let mean = (pc.vcnt > 0).then(|| pc.vsum / pc.vcnt as f64);
-            self.rate.lock().update(
-                opts.budget_bytes * n,
-                total,
-                left,
-                mean,
-                opts.rate_eta as f64,
-                opts.rate_reservoir as f64,
-            );
-            // the leftover is carried in the reservoir, so it is not spent on hot experts too
-            left = 0;
-        }
-        if opts.decode == Precision::Tidal && opts.prefetch_hot {
-            for (l, e) in self.store.hot_missing(left / self.store.low_rec.max(1)) {
-                if self.store.request_if_heavier(l, e) {
-                    self.stats.issued.fetch_add(1, Relaxed);
-                    self.stats.hot_issued.fetch_add(1, Relaxed);
-                }
-            }
-        }
+        pass.finish(sessions);
         for (s, c) in count.iter().enumerate() {
             sessions[s].kv.len += c;
         }
@@ -2860,55 +2331,6 @@ impl Model {
             out[s].extend_from_slice(&lg[k * vsz..(k + 1) * vsz]);
         }
         StageOut::Logits(out)
-    }
-}
-
-/// Budget shares for agent priority: each active entry gets `w / sum(w)`, raised to at least
-/// `floor` times an equal share (a starvation cap), with the rest of the budget split among the
-/// others by weight. Inactive entries get 0. Shares of active entries sum to 1.
-///
-/// ```
-/// use tidal_core::model::split_shares;
-/// let s = split_shares(&[3.0, 1.0, 0.0], &[true, true, true], 0.5);
-/// assert!((s[2] - 1.0 / 6.0).abs() < 1e-9); // half of an equal third
-/// assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-9);
-/// ```
-pub fn split_shares(w: &[f64], active: &[bool], floor: f64) -> Vec<f64> {
-    let n = active.iter().filter(|&&a| a).count();
-    let mut out = vec![0.0; w.len()];
-    if n == 0 {
-        return out;
-    }
-    let min = floor.clamp(0.0, 1.0) / n as f64;
-    // entries pinned at the floor; the rest share what is left by weight
-    let mut pinned = vec![false; w.len()];
-    loop {
-        let free: f64 = 1.0 - min * pinned.iter().filter(|&&p| p).count() as f64;
-        let sum: f64 = (0..w.len())
-            .filter(|&i| active[i] && !pinned[i])
-            .map(|i| w[i].max(0.0))
-            .sum();
-        let k = (0..w.len()).filter(|&i| active[i] && !pinned[i]).count() as f64;
-        let mut changed = false;
-        for i in 0..w.len() {
-            if !active[i] {
-                continue;
-            }
-            out[i] = if pinned[i] {
-                min
-            } else if sum > 0.0 {
-                free * w[i].max(0.0) / sum
-            } else {
-                free / k.max(1.0)
-            };
-            if !pinned[i] && out[i] < min {
-                pinned[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            return out;
-        }
     }
 }
 
@@ -2973,28 +2395,6 @@ mod tests {
         assert!(logprob(&l, 3).abs() < 1e-9);
         let u = [0.5f32; 8];
         assert!((logprob(&u, 2) + (8f64).ln()).abs() < 1e-12);
-    }
-
-    #[test]
-    fn rate_state_tracks_the_budget() {
-        let mut r = RateState::default();
-        assert_eq!(r.allowance(100), 100);
-        // a pass that left 40 of 100: price stays at 0, 40 carried
-        r.update(100, 100, 40, Some(2.0), 0.5, 3.0);
-        assert_eq!((r.lambda, r.reservoir, r.vscale), (0.0, 40, 2.0));
-        assert_eq!(r.allowance(100), 140);
-        // spending 140 of a 100 budget raises the price by eta * vscale * 0.4
-        r.update(100, 140, 0, Some(2.0), 0.5, 3.0);
-        assert!((r.lambda - 0.4).abs() < 1e-9, "{}", r.lambda);
-        assert_eq!(r.reservoir, 0);
-        // the reservoir is capped at reservoir_tokens budgets
-        r.update(100, 100, 100, None, 0.5, 0.5);
-        assert_eq!(r.reservoir, 50);
-        // underspending lowers the price, never below 0
-        for _ in 0..10 {
-            r.update(100, 100, 100, None, 0.5, 0.5);
-        }
-        assert_eq!(r.lambda, 0.0);
     }
 
     #[test]

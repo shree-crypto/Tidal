@@ -71,6 +71,63 @@ fn gpu_experts_match_cpu() {
     }
 }
 
+/// The refinement policy is the same whichever device runs the experts: the same candidates, the
+/// same reads within the budget, the same counters, and rate control prices them alike.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_refines_by_the_cpu_rules() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    }
+    let root = temp_dir("gpu-graph-policy");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    write_checkpoint(&src, &Tiny::new(Family::Olmoe), 7);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let run = |gpu: bool| {
+        let mut m = Model::load(&out, 64 << 20, 1, false).unwrap();
+        if gpu {
+            m.enable_gpu_graph(256, 1, 0, false).unwrap();
+        }
+        let opts = RunOpts {
+            decode: Precision::Tidal,
+            budget_bytes: m.store.low_rec, // one read per token, plus what was saved up
+            rate_reservoir: 2.0,
+            // no reads ahead or waiting on the CPU, where the GPU graph has neither
+            lookahead: false,
+            wait_us: 0,
+            prefetch_hot: false,
+            ..Default::default()
+        };
+        let mut s = m.new_session(KvMode::F32);
+        let mut seen = Vec::new();
+        for t in [5u32, 99, 200, 7] {
+            m.forward(&mut s, &[t], &opts, false);
+            m.store.drain();
+            let r = *m.rate.lock();
+            let st = &m.stats;
+            let counts = [&st.issued, &st.cand_uses, &st.cand_refined, &st.all_refined];
+            let layers = st.layer_cand.lock().clone();
+            let counts = counts.map(|c| c.load(Relaxed));
+            seen.push(((counts, layers, r.reservoir), r.vscale));
+        }
+        seen
+    };
+    let (cpu, gpu) = (run(false), run(true));
+    for ((a, va), (b, vb)) in cpu.iter().zip(&gpu) {
+        assert_eq!(a, b);
+        // the gate weights, and so the candidates' values, differ by the GPU's rounding
+        assert!(*va > 0.0 && (va - vb).abs() < 0.02 * va, "{va} {vb}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// The whole forward pass on the GPU (`enable_gpu_graph`) matches the CPU: a prefill, then
 /// single-token decode steps, and a second session that takes over the only GPU KV cache, so the
 /// first session's history is replayed. Also with an expert cache of 2 slots for 4 experts, so
@@ -189,6 +246,64 @@ fn gpu_graph_matches_cpu() {
     }
     std::env::remove_var("TIDAL_GPU_FLASH_ATTN");
     assert!(failed.is_empty(), "GPU vs CPU: {failed:#?}");
+}
+
+/// With the KV on the GPU, a paused agent keeps it there: nothing is spilled or lent (there is
+/// no copy in RAM to write), and the agent goes on as if it had not paused.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_graph_sessions_pause_without_a_spill() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    }
+    let root = temp_dir("gpu-graph-pause");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    write_checkpoint(&src, &Tiny::new(Family::Olmoe), 7);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let opts = RunOpts {
+        decode: Precision::Full,
+        ..Default::default()
+    };
+    let mut m = Model::load(&out, 64 << 20, 1, false).unwrap();
+    m.enable_gpu_graph(256, 1, 0, false).unwrap();
+    assert_eq!(
+        m.max_ctx(),
+        256,
+        "the GPU's room for KV, below the model's 512"
+    );
+    let toks = [5u32, 99, 200];
+    let mut s = m.new_session(KvMode::F32);
+    m.prefill(&mut s, &toks, &opts, false);
+    let want = m.forward(&mut s, &[7], &opts, false);
+    let mut eng = tidal_core::sched::Engine::new(
+        m,
+        1,
+        KvMode::F32,
+        64,
+        256 << 20,
+        0,
+        true,
+        0.25,
+        root.join("spill"),
+    )
+    .unwrap();
+    eng.model
+        .prefill(&mut eng.agents[0].sess, &toks, &opts, false);
+    let cache = eng.model.store.capacity();
+    eng.pause(0).unwrap();
+    assert_eq!(eng.model.store.capacity(), cache, "nothing was lent");
+    assert_eq!(eng.stats.spill_bytes, 0);
+    eng.resume(0).unwrap();
+    let got = eng
+        .model
+        .forward(&mut eng.agents[0].sess, &[7], &opts, false);
+    assert_eq!(got, want);
 }
 
 /// Experts on the SSD (`--base ssd`) with the GPU: the GPU holds some experts at full 4 bits

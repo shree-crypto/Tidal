@@ -38,7 +38,7 @@ use tidal_core::config::ModelConfig;
 use tidal_core::dio::{AlignedBuf, DirectFile};
 use tidal_core::kv::KvMode;
 use tidal_core::model::{expert_ffn, Hook, Model, MoeHook, Precision, RunOpts};
-use tidal_core::pack::PackMeta;
+use tidal_core::pack::expert_mats;
 use tidal_core::quant::{self, dot_nested, matmul_nested, Xq, BASE_GROUP, G, LOW_GROUP};
 
 // ------------------------------------------------------------------ args
@@ -441,7 +441,7 @@ impl Lab {
         let nb = cfg.inter / G;
         let low = self.low(k);
         let (h, inter) = (cfg.hidden, cfg.inter);
-        let (bo, lo) = PackMeta::expert_offsets(cfg);
+        let mats = expert_mats(h, inter);
         let chans: Vec<usize> = (0..nb)
             .filter(|c| mask & (1 << c) != 0)
             .flat_map(|c| match &self.order {
@@ -456,12 +456,12 @@ impl Lab {
         let (bpr, lpr) = ((h / G) * BASE_GROUP, (h / G) * LOW_GROUP);
         let mut g = vec![0f32; inter];
         let mut u = vec![0f32; inter];
-        let bg = &base[bo[0]..bo[1]];
-        let bu = &base[bo[1]..bo[2]];
+        let bg = mats[0].base_in(base);
+        let bu = mats[1].base_in(base);
         matmul_nested(bg, None, inter, h, &xq, &mut g);
         matmul_nested(bu, None, inter, h, &xq, &mut u);
-        let lg = &low[lo[0]..lo[1]];
-        let lu = &low[lo[1]..lo[2]];
+        let lg = mats[0].low_in(low);
+        let lu = mats[1].low_in(low);
         for &j in &chans {
             g[j] = dot_nested(
                 &bg[j * bpr..(j + 1) * bpr],
@@ -483,10 +483,10 @@ impl Lab {
             .collect();
         let aq = Xq::new(&a, 1, inter);
         let mut y = vec![0f32; h];
-        let bd = &base[bo[2]..bo[2] + quant::base_bytes(h, inter)];
+        let bd = mats[2].base_in(base);
         matmul_nested(bd, None, h, inter, &aq, &mut y);
         // down: refined columns add scale * (lo - 1.5) * a_j on top of the base midpoint
-        let ld = &low[lo[2]..lo[2] + quant::low_bytes(h, inter)];
+        let ld = mats[2].low_in(low);
         let gpr = inter / G;
         for (r, yr) in y.iter_mut().enumerate() {
             let mut acc = 0f32;
@@ -631,12 +631,13 @@ impl MoeHook for Lab {
 
 fn load(a: &Args, cache_mb: f64) -> Result<(Model, PathBuf)> {
     let pack = PathBuf::from(a.req("pack")?);
-    let m = Model::load(
+    let mut m = Model::load(
         &pack,
         (cache_mb * 1e6) as usize,
         a.n("readers", 4usize)?,
         true,
     )?;
+    m.store.use_panels(false); // the lab reads the planes itself, row by row
     Ok((m, pack))
 }
 
@@ -744,7 +745,7 @@ fn cmd_calib(a: &Args) -> Result<()> {
     let calib = std::mem::take(&mut lab.st.lock().unwrap().calib);
     let cfg = &m.cfg;
     let (h, inter, ex) = (cfg.hidden, cfg.inter, cfg.experts);
-    let (bo, lo) = PackMeta::expert_offsets(cfg);
+    let mats = expert_mats(h, inter);
     let keys = cfg.layers * ex;
     let covered = calib.len();
     let scores: Vec<Vec<f64>> = (0..keys)
@@ -757,7 +758,9 @@ fn cmd_calib(a: &Args) -> Result<()> {
             };
             let base = m.store.base(l, e);
             let low = lab.low(k);
-            let deq = |bofs: usize, lofs: usize, rows: usize, cols: usize, full: bool| {
+            let deq = |k: usize, full: bool| {
+                let (rows, cols) = (mats[k].rows, mats[k].cols);
+                let (bofs, lofs) = (mats[k].base.start, mats[k].low.start);
                 let (bpr, lpr) = ((cols / G) * BASE_GROUP, (cols / G) * LOW_GROUP);
                 let mut w = vec![0f32; rows * cols];
                 for r in 0..rows {
@@ -773,18 +776,9 @@ fn cmd_calib(a: &Args) -> Result<()> {
                 }
                 w
             };
-            let (gf, gb) = (
-                deq(bo[0], lo[0], inter, h, true),
-                deq(bo[0], lo[0], inter, h, false),
-            );
-            let (uf, ub) = (
-                deq(bo[1], lo[1], inter, h, true),
-                deq(bo[1], lo[1], inter, h, false),
-            );
-            let (df, db) = (
-                deq(bo[2], lo[2], h, inter, true),
-                deq(bo[2], lo[2], h, inter, false),
-            );
+            let (gf, gb) = (deq(0, true), deq(0, false));
+            let (uf, ub) = (deq(1, true), deq(1, false));
+            let (df, db) = (deq(2, true), deq(2, false));
             // column stats of down: |Wf_j|^2, <Wf_j, Wb_j>, |Wb_j|^2
             let mut sff = vec![0f64; inter];
             let mut sfb = vec![0f64; inter];

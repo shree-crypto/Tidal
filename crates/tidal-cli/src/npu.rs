@@ -13,7 +13,7 @@ use tidal_core::experts_gpu::Shape;
 use tidal_core::kv::KvMode;
 use tidal_core::model::{argmax, Model, Precision, RunOpts};
 use tidal_core::npu::{self, layout, soft::Soft, Call, Device, Experts, Job};
-use tidal_core::quant::{base_bytes, low_bytes, quantize_matrix_nested};
+use tidal_core::quant::quantize_matrix_nested;
 
 const H: usize = 2048;
 const I: usize = 1024;
@@ -70,17 +70,7 @@ pub fn cmd_npu(a: &Args) -> Result<()> {
         base.extend(b);
         low.extend(l);
     }
-    let (b0, l0) = (base_bytes(I, H), low_bytes(I, H));
-    let shape = Shape {
-        layers: 1,
-        experts: 8,
-        hidden: H,
-        inter: I,
-        base_rec: base.len(),
-        low_payload: low.len(),
-        eoff_base: [0, b0, 2 * b0],
-        eoff_low: [0, l0, 2 * l0],
-    };
+    let shape = Shape::new(1, 8, H, I);
 
     // each kind of call against the CPU's arithmetic, on the same bytes
     let mut calls = Vec::new();
