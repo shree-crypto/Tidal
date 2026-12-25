@@ -259,10 +259,14 @@ pub struct GraphGpu {
     expert_bytes: [usize; 3],
     /// experts are held as Q2_K from their base planes alone (base-only runs), not Q4_1
     two_bit: bool,
-    /// split mode: batches of at least this many rows run the experts the GPU lacks on the GPU,
-    /// loading them in rounds, not on the CPU (`TIDAL_GPU_PROMPT_ROWS`; off by default: on an
-    /// L4 it read Qwen3.6's longest prompt at 10 tok/s against 22 without, Dec 25)
+    /// split mode: batches of at least this many rows run the busiest experts the GPU lacks on
+    /// the GPU, loading them in rounds, not on the CPU (`TIDAL_GPU_PROMPT_ROWS`, default 64;
+    /// moving every such expert read Qwen3.6's longest prompt at 10 tok/s against 22 without
+    /// on an L4, Dec 25)
     pub prompt_rows: std::sync::atomic::AtomicUsize,
+    /// and of those experts only the ones that many of the batch's rows chose move to the GPU;
+    /// the CPU runs the rest (`TIDAL_GPU_PROMPT_MIN_USES`, default 32)
+    pub prompt_min_uses: std::sync::atomic::AtomicUsize,
 }
 
 unsafe impl Send for GraphGpu {}
@@ -398,7 +402,12 @@ impl GraphGpu {
             prompt_rows: std::env::var("TIDAL_GPU_PROMPT_ROWS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(usize::MAX)
+                .unwrap_or(64)
+                .into(),
+            prompt_min_uses: std::env::var("TIDAL_GPU_PROMPT_MIN_USES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32)
                 .into(),
             shape: s,
         };
@@ -1075,15 +1084,19 @@ impl GraphGpu {
             let r = l * n * k..(l + 1) * n * k;
             let (mid, end) = st.split_at(n * h);
             let prompt = n >= self.prompt_rows.load(std::sync::atomic::Ordering::Relaxed);
+            let (sel_l, wts_l) = (&out.sel[r.clone()], &out.wts[r.clone()]);
+            let mut moved = Vec::new();
             let y = if prompt {
-                // a prompt: the experts the GPU lacks run there too, loaded in rounds; the CPU
-                // keeps Tidal's bookkeeping (it is told the GPU ran them all)
-                let mut all_held = held.to_vec();
-                all_held[..ne].iter_mut().for_each(|b| *b = true);
-                cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], &all_held);
-                self.missing_on_gpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], held, load)?
+                // a prompt: the experts the GPU lacks that many rows chose run there too, loaded
+                // in rounds; the CPU runs the others (it is told the GPU holds the moved ones)
+                let (y_gpu, m) = self.missing_on_gpu(l, mid, sel_l, wts_l, held, load)?;
+                moved = m;
+                let mut now_held = held.to_vec();
+                moved.iter().for_each(|&e| now_held[e] = true);
+                let y_cpu = cpu(l, mid, sel_l, wts_l, &now_held);
+                y_gpu.iter().zip(&y_cpu).map(|(a, b)| a + b).collect()
             } else {
-                cpu(l, mid, &out.sel[r.clone()], &out.wts[r.clone()], held)
+                cpu(l, mid, sel_l, wts_l, held)
             };
             for i in 0..n * h {
                 x[i] = end[i] + y[i];
@@ -1104,7 +1117,7 @@ impl GraphGpu {
                         c.used[l * c.slots + b] = now;
                         c.on_gpu += 1;
                     }
-                    Err(_) if prompt => c.on_gpu += 1,
+                    Err(_) if moved.binary_search(&e).is_ok() => c.on_gpu += 1,
                     Err(_) => c.on_cpu += 1,
                 }
             }
@@ -1127,8 +1140,9 @@ impl GraphGpu {
     }
 
     /// Split mode, a prompt: the output of layer `l`'s chosen experts that `held` (the bank at
-    /// the batch's start) lacks, run on the GPU in rounds of at most `slots` experts loaded
-    /// through `load`, each round with the other experts weighted 0.
+    /// the batch's start) lacks and at least `prompt_min_uses` rows chose, run on the GPU in
+    /// rounds of at most `slots` experts loaded through `load` (read and converted in parallel),
+    /// each round with the other experts weighted 0; and those experts, sorted.
     fn missing_on_gpu(
         &self,
         l: usize,
@@ -1137,23 +1151,40 @@ impl GraphGpu {
         wts: &[f32],
         held: &[bool],
         load: &LoadExpert<'_>,
-    ) -> Result<Vec<f32>> {
-        let h = self.shape.hidden;
+    ) -> Result<(Vec<f32>, Vec<usize>)> {
+        use rayon::prelude::*;
+        let (h, ne) = (self.shape.hidden, self.shape.experts);
         let n = mid.len() / h;
-        let mut need: Vec<usize> = sel
-            .iter()
-            .map(|&e| e as usize)
-            .filter(|&e| !held[e])
+        let min = self
+            .prompt_min_uses
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut uses = vec![0usize; ne];
+        sel.iter().for_each(|&e| uses[e as usize] += 1);
+        let need: Vec<usize> = (0..ne)
+            .filter(|&e| !held[e] && uses[e] >= min.max(1))
             .collect();
-        need.sort_unstable();
-        need.dedup();
         let slots = self.inner.lock().cache.as_ref().unwrap().slots;
         let mut q: [Vec<u8>; 3] = std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
         let mut acc = vec![0f32; n * h];
         let mut y = vec![0f32; n * h];
         let mut err = vec![0u8; 512];
         for chunk in need.chunks(slots) {
-            self.load_into(l, chunk, &mut q, load, true)?;
+            // read and convert the round's experts at once, then upload them one by one
+            let ready: Vec<([Vec<u8>; 3], bool)> = chunk
+                .par_iter()
+                .map(|&e| {
+                    let mut q: [Vec<u8>; 3] =
+                        std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
+                    let refined = load(l, e, &mut q);
+                    (q, refined)
+                })
+                .collect();
+            let from_ready = |_: usize, e: usize, q: &mut [Vec<u8>; 3]| -> bool {
+                let (r, refined) = &ready[chunk.binary_search(&e).expect("in the round")];
+                q.iter_mut().zip(r).for_each(|(a, b)| a.copy_from_slice(b));
+                *refined
+            };
+            self.load_into(l, chunk, &mut q, &from_ready, true)?;
             let w: Vec<f32> = sel
                 .iter()
                 .zip(wts)
@@ -1189,7 +1220,7 @@ impl GraphGpu {
                 .filter(|&&e| chunk.binary_search(&(e as usize)).is_ok())
                 .count() as u64;
         }
-        Ok(acc)
+        Ok((acc, need))
     }
 
     /// Split mode: load into the GPU, over the least recently used one, each layer's most used

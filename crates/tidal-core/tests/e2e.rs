@@ -1038,6 +1038,7 @@ fn full_mode_reads_the_next_layers_refinements_ahead_with_no_change() {
         let m = Model::load(&pack, slots * rec, 2, true).unwrap();
         let opts = RunOpts {
             lookahead,
+            full_ahead: lookahead,
             ..full()
         };
         let mut s = m.new_session(KvMode::F32);

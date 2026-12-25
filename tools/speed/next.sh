@@ -2,18 +2,11 @@
 # Which rows the rented test machine times when it picks up a new commit of this branch; its run.sh
 # sources this file, with RND = the round's number. "tidal-off" is the same build with the new change
 # switched off: with each speed change, put its switch below.
-OFF="TIDAL_FULL_AHEAD=0"
-sw_() { [ $1 = tidal-off ] && echo "env $OFF "; }
+OFF="TIDAL_GPU_PROMPT_ROWS=1000000000" # the busiest-experts prompt path off (on by default from this commit)
+# round 12: reading refinements a layer ahead cost 8-19% on this disk (0.38 GB/s), so it is off in every row
+sw_() { case $1 in tidal-off) echo "env TIDAL_FULL_AHEAD=0 $OFF ";; *) echo "env TIDAL_FULL_AHEAD=0 ";; esac; }
 echo "== round $RND: $(git -C src/tidal log -1 --format=%h), tidal-off = $OFF" >> $R/live.txt
-TEX="{68/52}" # as in the first rounds
-three_ $R/ram.jsonl 48 8 "$(opt 8)" tidal-gpu tidal-off
-three_ $R/ram.jsonl 48 16 "$(opt 16)" tidal-off tidal-gpu
-# how the RAM is shared between base planes (10 GB in all) and refinements (8 GB in all)
-three_ $R/ram.jsonl 48 8 "--base ssd --cache-mb 3000" tidal-c3000
-three_ $R/ram.jsonl 48 8 "--base ssd --cache-mb 2000" tidal-c2000
-# with the base planes on the SSD, RAM need not hold those of the experts on the GPU
-three_ $R/ram.jsonl 48 16 "--base ssd --cache-mb 6200" tidal-ssd6200
-three_ $R/ram.jsonl 48 16 "--base ssd --cache-mb 5000" tidal-ssd5000
-TEX="{75/68}" # the most that fits in 8 GB, where llama.cpp also takes the most that fits
-three_ $R/ram.jsonl 48 8 "$(opt 8)" tidal-gpu
-three_ $R/ram.jsonl 48 16 "$(opt 16)" tidal-gpu
+TEX="{75/68}" # round 12's best settings
+three_ $R/ram.jsonl 48 16 "--base ssd --cache-mb 6200" tidal-off tidal-gpu
+three_ $R/ram.jsonl 48 8 "--base ssd --cache-mb 3000" tidal-gpu tidal-off
+three_ $R/ram.jsonl 48 8 "--base ssd --cache-mb 4000" tidal-c4000

@@ -94,6 +94,10 @@ pub struct RunOpts {
     /// predict the next layer's experts with its router on the current hidden state and queue
     /// their refinements one layer early (pre-gating; prior art, used here to hide read latency)
     pub lookahead: bool,
+    /// exact decode: queue the next layer's likely refinements while a layer runs. Off by
+    /// default: on an L4 whose SSD holds 0.38 GB/s it read more than it used and cost 7-20%
+    /// (Dec 25); it may pay on a faster SSD
+    pub full_ahead: bool,
     /// exact prefill: while a layer computes, read the experts its input predicts for the next
     /// layer. Changes when planes are read, never what is computed.
     pub prefill_ahead: bool,
@@ -179,6 +183,7 @@ impl Default for RunOpts {
             budget_bytes: 25_000_000,
             wait_us: 2000,
             lookahead: true,
+            full_ahead: false,
             prefill_ahead: true,
             prefetch_hot: true,
             refine_rank: RefineRank::Profile,
@@ -909,14 +914,16 @@ impl Model {
         0
     }
 
-    /// Set how many rows a batch needs to run the experts the GPU lacks on the GPU (split mode).
-    pub fn set_gpu_prompt_rows(&self, rows: usize) {
+    /// Set how many rows a batch needs to run the experts the GPU lacks on the GPU, and how
+    /// many of its rows must choose such an expert for it to move (split mode).
+    pub fn set_gpu_prompt_rows(&self, rows: usize, min_uses: usize) {
         #[cfg(feature = "ggml-gpu")]
         if let Some(g) = &self.graph {
             g.prompt_rows.store(rows, Relaxed);
+            g.prompt_min_uses.store(min_uses, Relaxed);
         }
         #[cfg(not(feature = "ggml-gpu"))]
-        let _ = rows;
+        let _ = (rows, min_uses);
     }
 
     /// Split mode (the GPU holds only some experts): expert uses the GPU ran and the CPU ran.
@@ -1279,11 +1286,8 @@ impl Model {
         }
         // exact decode waits for every refinement it uses, one SSD round trip per layer: start
         // the next layer's likely ones now (never pushing out a heavier one), so that wait
-        // overlaps this layer's work (TIDAL_FULL_AHEAD=0: not, to compare)
-        static FULL_AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let full_ahead =
-            *FULL_AHEAD.get_or_init(|| std::env::var("TIDAL_FULL_AHEAD").as_deref() != Ok("0"));
-        if let Some(next) = ahead.filter(|_| opts.decode == Precision::Full && full_ahead) {
+        // overlaps this layer's work (RunOpts::full_ahead, off by default)
+        if let Some(next) = ahead.filter(|_| opts.decode == Precision::Full && opts.full_ahead) {
             for r in self.route(next, x, n) {
                 for (e, _) in r {
                     if pass.here_next(e) && self.store.request_if_heavier(next, e) {

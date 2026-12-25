@@ -69,6 +69,7 @@
 //!                              per read and run experts on the bundles that have arrived (tidal);
 //!                              0 reads whole records (default)
 //!   --lookahead on|off         queue next-layer refinements early (default on)
+//!   --full-ahead on|off        also in exact (full) decode (default off, or TIDAL_FULL_AHEAD=1)
 //!   --max-experts N            decode with only the N experts each token's router weighs most
 //!                              (default 0: all it picks); faster, less exact, not with --gpu-graph
 //!   --prefill-ahead on|off     exact prefill: read the next layer's experts while a layer computes
@@ -225,6 +226,10 @@ fn run_opts(a: &Args) -> Result<RunOpts> {
         budget_bytes: (a.n("budget-mb", 25.0f64)? * 1e6) as usize,
         wait_us: a.n("wait-us", 2000u64)?,
         lookahead: a.on("lookahead", true),
+        full_ahead: a.on(
+            "full-ahead",
+            std::env::var("TIDAL_FULL_AHEAD").as_deref() == Ok("1"),
+        ),
         prefill_ahead: a.on("prefill-ahead", true),
         prefetch_hot: a.on("prefetch-hot", true),
         refine_rank: RefineRank::parse(&a.s("refine-rank", "profile"))

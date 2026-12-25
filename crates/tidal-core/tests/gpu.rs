@@ -331,11 +331,13 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
         let toks: Vec<u32> = (0..12).map(|i| (i * 37 % 256) as u32).collect();
         let more: Vec<u32> = [5u32, 99, 200, 7].repeat(4);
         // the prompt's missing experts on the CPU, then on the GPU (loaded in rounds)
-        for (decode, prompt_rows) in [
-            (Precision::Full, 64),
-            (Precision::Base, 64),
-            (Precision::Full, 2),
-            (Precision::Base, 2),
+        // (and with only the experts 7 or more rows chose moved, the CPU running the others)
+        for (decode, prompt_rows, min_uses) in [
+            (Precision::Full, 64, 1),
+            (Precision::Base, 64, 1),
+            (Precision::Full, 2, 1),
+            (Precision::Base, 2, 1),
+            (Precision::Full, 2, 7),
         ] {
             let opts = RunOpts {
                 decode,
@@ -345,8 +347,8 @@ fn gpu_graph_with_base_on_ssd_matches_cpu() {
             let cpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
             let mut gpu = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
             let info = gpu.enable_gpu_graph(64, 1, 2, false).unwrap();
-            gpu.set_gpu_prompt_rows(prompt_rows);
-            let decode = (decode, prompt_rows);
+            gpu.set_gpu_prompt_rows(prompt_rows, min_uses);
+            let decode = (decode, prompt_rows, min_uses);
             eprintln!("{fam:?} {decode:?} on {info}");
             // the CPU keeps only the dense tensors it still uses (embedding, norms, routers):
             // the GPU holds the attention and the output head
@@ -463,7 +465,7 @@ fn gpu_graph_runs_qwen3_5_as_transformers_does() {
             Model::load(&out, 64 << 20, 1, false).unwrap()
         };
         let info = m.enable_gpu_graph(64, 1, slots, false).unwrap();
-        m.set_gpu_prompt_rows(prompt_rows);
+        m.set_gpu_prompt_rows(prompt_rows, 1);
         eprintln!("{name}: {info}");
         let mut s = m.new_session(KvMode::F32);
         let mut got = m.forward(&mut s, &toks[..prompt], &opts, true);
