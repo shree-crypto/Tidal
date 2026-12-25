@@ -432,10 +432,21 @@ fn load_model(a: &Args) -> Result<Model> {
     // RAM's free room follow earlier runs' counts
     if m.store.profile().is_some() {
         if let Ok(o) = run_opts(a) {
+            // the GPU's experts first (a plain start loads them at the first prompt anyway),
+            // then RAM's free room, up to TIDAL_FILL_LIMIT experts (default: all that fit; the
+            // rest are read one at a time while it writes)
+            let limit = std::env::var("TIDAL_FILL_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(usize::MAX);
             let t = std::time::Instant::now();
-            let n = m.warm(o.decode, usize::MAX);
+            m.warm(o.decode, 0);
+            let gpu = t.elapsed();
+            let t = std::time::Instant::now();
+            let n = m.warm(o.decode, limit);
             eprintln!(
-                "fill: {n} experts read ahead from earlier runs' counts in {:.1?}",
+                "fill: {n} experts read ahead from earlier runs' counts in {:.1?} (the GPU's \
+                 in {gpu:.1?} before)",
                 t.elapsed()
             );
         }

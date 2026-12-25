@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Rows for the up-front fill (TIDAL_FILL=1) on the rented test machine; its run.sh sources this file,
-# RND = the round's number. The counts the fill goes by come from an untimed run on other prompts of
-# the same kinds as the timed ones (two questions, two coding asks, two summaries): the favourable case.
-sw_() { [ $1 = tidal-fill ] && echo "env TIDAL_FILL=1 "; }
+# How many experts a token may swap into the GPU (TIDAL_GPU_PROMOTE_MAX: 4 by default, 1, 0), with the
+# up-front fill on; the rented test machine's run.sh sources this file, RND = the round's number.
+# The fill goes by round 16's counts (untimed prompts of the same kinds as the timed: the favourable case).
+sw_() { echo "env TIDAL_FILL=1 TIDAL_GPU_PROMOTE_MAX=${1#tidal-swap} "; }
 U=packs/q36/usage.u32 N=$RND TEX="{75/68}" T8="--base ssd --cache-mb 3000" T16="--base ssd --cache-mb 6200"
-echo "== round $RND: $(git -C src/tidal log -1 --format=%h), up-front fill" >> $R/live.txt
+echo "== round $RND: $(git -C src/tidal log -1 --format=%h), experts swapped in per token: 4, 1, 0" >> $R/live.txt
 counts_() { # answers six prompts with the whole machine and keeps the counts they leave
   local p; rm -f $U; pkill -9 -x tidal; sleep 1
   TIDAL_FILL=1 $T serve --slots 1 --lending off --deadline-s 3600 --ctx 2048 --kv f32 --threads $TH --pack packs/q36 --port 18099 ${COUNT_OPTS:---mode full --gpu-graph on --gpu-ctx 2048 --gpu-experts 75 --base ssd --cache-mb 6200} > $R/counts.log 2>&1 & p=$!
@@ -28,9 +28,12 @@ for i in range(120):
 print("counts from", sum(ask(x, 250) for x in asks), "written tokens")
 P
   kill $p; wait $p; cp $U counts.u32 && ls -l counts.u32; }
-row_() { # RAM ENGINE: each filled start gets the untimed run's counts, not those of an earlier timed one
-  rm -f $U; [ $2 = tidal-fill ] && cp counts.u32 $U
+row_() { # RAM ENGINE: every start gets the same counts; none starts too late to finish
+  [ ${LEFT_OK:-$(left)} -ge 4 ] || { echo "SKIP $1 GB $2: no time left" >> $R/live.txt; return 0; }
+  cp counts.u32 $U
   three_ $R/ram.jsonl 48 $1 "$([ $1 = 8 ] && echo "$T8" || echo "$T16")" $2; grep -h "^fill:" $R/ram.jsonl.$2.log | tail -n 1 >> $R/live.txt; }
-counts_ >> $R/live.txt 2>&1 || { echo "no counts, no round" >> $R/live.txt; tail -n 5 $R/counts.log >> $R/live.txt; return 1; }
-row_ 8 tidal-gpu; row_ 8 tidal-fill; row_ 16 tidal-gpu; row_ 16 tidal-fill
-RND=${N}2; row_ 8 tidal-fill; row_ 16 tidal-fill
+[ -s counts.u32 ] || counts_ >> $R/live.txt 2>&1 || { echo "no counts, no round" >> $R/live.txt; return 1; }
+ls -l counts.u32 >> $R/live.txt
+row_ 16 tidal-swap4; row_ 16 tidal-swap1; row_ 16 tidal-swap0
+RND=${N}2; row_ 16 tidal-swap0
+RND=$N; row_ 8 tidal-swap0; row_ 8 tidal-swap4

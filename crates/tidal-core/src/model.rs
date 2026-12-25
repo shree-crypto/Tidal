@@ -1909,7 +1909,7 @@ impl Model {
                 out[s].extend_from_slice(&r.logits);
                 if split.is_some() {
                     // the CPU's share was accounted as it ran; let hot experts move to the GPU
-                    g.promote(if pass.decode { 4 } else { 16 }, &load_split)
+                    g.promote(if pass.decode { promote_max() } else { 16 }, &load_split)
                         .unwrap_or_else(|e| fail(e));
                 } else if route {
                     // with an expert cache the pass may have loaded experts: account by what ran
@@ -2508,6 +2508,18 @@ pub fn logprob(logits: &[f32], target: u32) -> f64 {
     let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
     let z: f64 = logits.iter().map(|&v| ((v as f64) - mx).exp()).sum();
     logits[target as usize] as f64 - mx - z.ln()
+}
+
+// shortcut: experiment switch read once from the environment; an option if kept
+#[cfg(feature = "ggml-gpu")]
+fn promote_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("TIDAL_GPU_PROMOTE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+    })
 }
 
 #[cfg(test)]

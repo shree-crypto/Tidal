@@ -217,6 +217,28 @@ struct Cache {
 /// Tokens over which an expert's use count halves, for admission in split mode.
 const FREQ_HALF_LIFE: f32 = 64.0;
 
+/// Add a batch's expert choices (`sel`, `k` a row, rows in order) to one layer's decaying use
+/// counts. Uses decay row by row, inside a batch too, so a long prompt counts like its last
+/// hundred or so rows, as that many written tokens would, and not like all of them at once: the
+/// experts it read early do not hold the GPU long after it (`TIDAL_GPU_PROMPT_FREQ=flat`: every
+/// row of a batch counts in full, as before).
+fn add_uses(freq: &mut [f32], sel: &[i32], k: usize) {
+    let n = sel.len() / k.max(1);
+    freq.iter_mut()
+        .for_each(|f| *f *= 0.5f32.powf(n as f32 / FREQ_HALF_LIFE));
+    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let flat =
+        *FLAT.get_or_init(|| std::env::var("TIDAL_GPU_PROMPT_FREQ").as_deref() == Ok("flat"));
+    for (i, row) in sel.chunks(k.max(1)).enumerate() {
+        let w = if flat {
+            1.0
+        } else {
+            0.5f32.powf((n - 1 - i) as f32 / FREQ_HALF_LIFE)
+        };
+        row.iter().for_each(|&e| freq[e as usize] += w);
+    }
+}
+
 /// What the CPU adds for the experts the GPU lacks in one layer of a split pass:
 /// `(layer, mid, sel, wts, held)` with `mid` the rows' hidden state after attention
 /// (`[n, hidden]`), `sel`/`wts` the rows' routing (`[n, top_k]`) and `held[e]` whether the GPU
@@ -1105,13 +1127,9 @@ impl GraphGpu {
             let c = g.cache.as_mut().unwrap();
             c.clock += 1;
             let now = c.clock;
-            let decay = 0.5f32.powf(n as f32 / FREQ_HALF_LIFE);
-            c.freq[l * ne..(l + 1) * ne]
-                .iter_mut()
-                .for_each(|f| *f *= decay);
+            add_uses(&mut c.freq[l * ne..(l + 1) * ne], &out.sel[r.clone()], k);
             for &e in &out.sel[r] {
                 let e = e as usize;
-                c.freq[l * ne + e] += 1.0;
                 match usize::try_from(c.slot_of[l * ne + e]) {
                     Ok(b) => {
                         c.used[l * c.slots + b] = now;
@@ -1238,9 +1256,16 @@ impl GraphGpu {
                     let e = (0..ne)
                         .filter(|&e| c.slot_of[l * ne + e] < 0)
                         .max_by(|&a, &b| f[a].total_cmp(&f[b]))?;
-                    let b = (0..c.slots).min_by_key(|&b| c.used[l * c.slots + b])?;
+                    let b = if victim_freq() {
+                        // the held expert with the fewest expected uses, not the least recent
+                        (0..c.slots).min_by(|&a, &b| {
+                            f[c.held[l * c.slots + a]].total_cmp(&f[c.held[l * c.slots + b]])
+                        })?
+                    } else {
+                        (0..c.slots).min_by_key(|&b| c.used[l * c.slots + b])?
+                    };
                     let gap = f[e] - f[c.held[l * c.slots + b]];
-                    (gap > 1.0).then_some((gap, l, e))
+                    (gap > promote_gap()).then_some((gap, l, e))
                 })
                 .collect();
             m.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1460,5 +1485,40 @@ impl GraphGpu {
 impl Drop for GraphGpu {
     fn drop(&mut self) {
         unsafe { tt_close(self.ctx) }
+    }
+}
+
+// shortcut: experiment switches read once from the environment; promote them to options if kept
+fn victim_freq() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("TIDAL_GPU_VICTIM").as_deref() == Ok("freq"))
+}
+fn promote_gap() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("TIDAL_GPU_PROMOTE_GAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.0)
+    })
+}
+
+#[cfg(test)]
+mod freq_tests {
+    use super::add_uses;
+
+    #[test]
+    fn a_long_prompts_early_experts_count_less_than_its_last() {
+        // 1000 rows: expert 0 in the first 900, expert 1 in the last 100
+        let sel: Vec<i32> = (0..1000).map(|i| if i < 900 { 0 } else { 1 }).collect();
+        let mut f = vec![0.0f32; 4];
+        add_uses(&mut f, &sel, 1);
+        // as if written one token at a time: expert 0 last chosen 100 rows ago weighs about a
+        // third of its ~92 steady uses, not 900, and less than expert 1
+        assert!(f[0] < 40.0 && f[1] > f[0], "{f:?}");
+        // a written token (one row) adds one use, as before
+        let mut g = vec![0.0f32; 4];
+        add_uses(&mut g, &[2], 1);
+        assert_eq!(g[2], 1.0);
     }
 }
