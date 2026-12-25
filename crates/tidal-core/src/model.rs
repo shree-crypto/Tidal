@@ -921,6 +921,16 @@ impl Model {
     /// many of its rows must choose such an expert for it to move (split mode).
     /// Split mode: while writing, swap into the GPU only experts RAM lacks, and only on a large
     /// lead in use (`TIDAL_GPU_SWAP=sure`); see [`crate::gpu_graph::GraphGpu::promote`].
+    /// Split mode: experts the GPU's refill reads at once (see `GraphGpu::refill_batch`).
+    pub fn set_gpu_refill_batch(&self, batch: usize) {
+        #[cfg(feature = "ggml-gpu")]
+        if let Some(g) = &self.graph {
+            g.refill_batch.store(batch.max(1), Relaxed);
+        }
+        #[cfg(not(feature = "ggml-gpu"))]
+        let _ = batch;
+    }
+
     pub fn set_gpu_swap_sure(&self, sure: bool) {
         #[cfg(feature = "ggml-gpu")]
         if let Some(g) = &self.graph {

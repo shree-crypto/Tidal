@@ -289,6 +289,12 @@ pub struct GraphGpu {
     /// and of those experts only the ones that many of the batch's rows chose move to the GPU;
     /// the CPU runs the rest (`TIDAL_GPU_PROMPT_MIN_USES`, default 32)
     pub prompt_min_uses: std::sync::atomic::AtomicUsize,
+    /// split mode: experts [`GraphGpu::refill`] reads and converts at once, in parallel
+    /// (`TIDAL_REFILL_BATCH`, default 1: one at a time keeps the SSD at a queue depth of 1, and
+    /// on an L4 a start with no counts read 44 GB at 1.4 GB/s where llama.cpp and Magnitude
+    /// read at 2.1, Dec 25; on a 4-core VM with the pack in its cache, 16 at a time took 4.3 s
+    /// against 3.5, so it waits for a real card's numbers)
+    pub refill_batch: std::sync::atomic::AtomicUsize,
     /// split mode, writing: the sure swap rule (`TIDAL_GPU_SWAP=sure`): see [`GraphGpu::promote`]
     pub swap_sure: std::sync::atomic::AtomicBool,
     /// written tokens since the sure rule last allowed a swap
@@ -441,6 +447,11 @@ impl GraphGpu {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(32)
                 .into(),
+            refill_batch: std::env::var("TIDAL_REFILL_BATCH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1)
+                .into(),
             swap_sure: (std::env::var("TIDAL_GPU_SWAP").as_deref() == Ok("sure")).into(),
             swap_wait: 0.into(),
             shape: s,
@@ -548,8 +559,14 @@ impl GraphGpu {
         let kv_b =
             2 * attn_layers * s.kv_heads * s.head_dim * 2 * self.ctx_len * sessions + state_b;
         let free = unsafe { tt_free_mem(c) };
-        // activations for a prompt pass, the backend's own buffers, and room to spare
-        let room = (512usize << 20).max(free / 25);
+        // activations for a prompt pass, the backend's own buffers, and room to spare;
+        // `TIDAL_GPU_ROOM_MB` sets it (a 512-row prompt pass over Qwen3.5-122B's layers took
+        // 109 MB of activations in Vulkan, Dec 25, where free / 25 keeps 0.9 GB of an L4 back,
+        // more than one step of 4 experts a layer)
+        let room = std::env::var("TIDAL_GPU_ROOM_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or((512usize << 20).max(free / 25), |m| m << 20);
         let need = dense_b + banks_b + kv_b + room;
         // an integrated GPU's reported free memory is often only its small reserved part
         if free > 0 && need > free && unsafe { tt_shared_mem(c) } == 0 {
@@ -1349,22 +1366,42 @@ impl GraphGpu {
     /// Load every expert the GPU holds again through `load` (split mode fills its slots at the
     /// precision its policy gives, instead of the base planes `new` starts from).
     pub fn refill(&self, load: &LoadExpert<'_>) -> Result<()> {
-        let mut q: [Vec<u8>; 3] = std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]);
+        use rayon::prelude::*;
+        let batch = self
+            .refill_batch
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1);
         let mut guard = self.inner.lock();
         let inn = &mut *guard;
         let cache = inn
             .cache
             .as_ref()
             .expect("refill needs the GPU expert cache");
+        let mut q: Vec<[Vec<u8>; 3]> = (0..batch.min(cache.slots))
+            .map(|_| std::array::from_fn(|i| vec![0u8; self.expert_bytes[i]]))
+            .collect();
         for l in 0..self.shape.layers {
-            for b in 0..cache.slots {
-                let e = cache.held[l * cache.slots + b];
-                inn.refined[l * self.shape.experts + e] = load(l, e, &mut q);
-                for (i, qi) in q.iter().enumerate() {
-                    let off = b * self.expert_bytes[i];
-                    let kd = kind::GATE + i as i32;
-                    let rc = unsafe { tt_set(self.ctx, l as i32, kd, qi.as_ptr(), off, qi.len()) };
-                    ensure!(rc == 0, "expert upload failed");
+            let held = &cache.held[l * cache.slots..(l + 1) * cache.slots];
+            for (c, es) in held.chunks(batch).enumerate() {
+                let refined: Vec<bool> = if batch == 1 {
+                    vec![load(l, es[0], &mut q[0])]
+                } else {
+                    q[..es.len()]
+                        .par_iter_mut()
+                        .zip(es.par_iter())
+                        .map(|(q, &e)| load(l, e, q))
+                        .collect()
+                };
+                for (k, (&e, q)) in es.iter().zip(&q).enumerate() {
+                    let b = c * batch + k;
+                    inn.refined[l * self.shape.experts + e] = refined[k];
+                    for (i, qi) in q.iter().enumerate() {
+                        let off = b * self.expert_bytes[i];
+                        let kd = kind::GATE + i as i32;
+                        let rc =
+                            unsafe { tt_set(self.ctx, l as i32, kd, qi.as_ptr(), off, qi.len()) };
+                        ensure!(rc == 0, "expert upload failed");
+                    }
                 }
             }
         }

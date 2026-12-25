@@ -477,6 +477,48 @@ fn gpu_split_starts_on_the_experts_earlier_runs_used() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Reading the GPU's experts several at a time at its start (`TIDAL_REFILL_BATCH`) loads the
+/// same experts into the same slots as one at a time, also when the batch does not divide them.
+#[cfg(feature = "ggml-gpu")]
+#[test]
+fn gpu_refill_in_batches_loads_what_one_at_a_time_does() {
+    if tidal_core::ggml_gpu::devices().is_empty() {
+        assert!(
+            std::env::var_os("TIDAL_REQUIRE_GPU").is_none(),
+            "TIDAL_REQUIRE_GPU is set but no GPU adapter was found"
+        );
+        return;
+    }
+    let root = temp_dir("gpu-refill-batch");
+    let (src, out) = (root.join("src"), root.join("pack"));
+    std::fs::create_dir_all(&src).unwrap();
+    let t = Tiny::new(Family::Olmoe);
+    write_checkpoint(&src, &t, 9);
+    pack(&src, &out, DType::GgQ8_0).unwrap();
+    let toks: Vec<u32> = vec![3, 140, 9, 77];
+    let opts = RunOpts {
+        decode: Precision::Full,
+        prefill_full: true,
+        ..Default::default()
+    };
+    let run = |batch: usize| {
+        let mut m = Model::load_base_on_ssd(&out, 64 << 20, 1, false).unwrap();
+        m.enable_gpu_graph(64, 1, 3, false).unwrap();
+        m.set_gpu_refill_batch(batch);
+        let mut s = m.new_session(KvMode::F32);
+        let mut l = m.forward(&mut s, &toks, &opts, true);
+        for t in [5u32, 99, 200] {
+            l.extend(m.forward(&mut s, &[t], &opts, false));
+        }
+        l
+    };
+    let one = run(1);
+    for batch in [2, 16] {
+        assert_eq!(run(batch), one, "batch {batch} gave other answers");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// The sure swap rule: while writing, the GPU takes in from the SSD only experts RAM lacks, and
 /// only on a large lead in use; with every expert in RAM it swaps none. Answers stay the same.
 #[cfg(feature = "ggml-gpu")]
