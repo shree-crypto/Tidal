@@ -1248,7 +1248,8 @@ impl Model {
             };
             self.store
                 .base_soon(l, used(&routes).filter(|&e| pass.here(e)));
-            if let Some(next) = ahead {
+            // in a prompt too: the next layer's reads then overlap this layer's work
+            if let Some(next) = next.filter(|_| opts.lookahead) {
                 let r = self.route(next, x, n);
                 self.store
                     .base_soon(next, used(&r).filter(|&e| pass.here_next(e)));
